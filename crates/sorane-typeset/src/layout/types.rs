@@ -1271,7 +1271,7 @@ fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, inner: &str) {
         } else if (225.0..315.0).contains(&norm) {
             horizontal = true;
             reverse = true;
-        } else if norm < 45.0 || norm >= 315.0 {
+        } else if !(45.0..315.0).contains(&norm) {
             reverse = true;
         }
     }
