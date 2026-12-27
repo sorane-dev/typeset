@@ -291,6 +291,94 @@ struct BoxBuilder<'a> {
 }
 
 impl BoxBuilder<'_> {
+    fn push_footnote_pseudos(
+        &mut self,
+        node_id: NodeId,
+        pseudo_set: &crate::style::PseudoStyles,
+        out: &mut Vec<BoxId>,
+    ) {
+        if let Some(ref call_style) = pseudo_set.footnote_call
+            && matches!(call_style.content, ContentValue::Items(ref items) if !items.is_empty())
+        {
+            out.push(self.alloc(LayoutBox {
+                id: BoxId(0),
+                dom_node: Some(node_id),
+                tag: None,
+                html_id: None,
+                role: None,
+                kind: BoxKind::Generated {
+                    pseudo: PseudoElement::FootnoteCall,
+                    content: call_style.content.clone(),
+                },
+                style: call_style.clone(),
+                children: Vec::new(),
+            }));
+        }
+        if let Some(ref marker_style) = pseudo_set.footnote_marker
+            && matches!(marker_style.content, ContentValue::Items(ref items) if !items.is_empty())
+        {
+            out.push(self.alloc(LayoutBox {
+                id: BoxId(0),
+                dom_node: Some(node_id),
+                tag: None,
+                html_id: None,
+                role: None,
+                kind: BoxKind::Generated {
+                    pseudo: PseudoElement::FootnoteMarker,
+                    content: marker_style.content.clone(),
+                },
+                style: marker_style.clone(),
+                children: Vec::new(),
+            }));
+        }
+    }
+
+    fn push_generated_box(
+        &mut self,
+        node_id: NodeId,
+        pseudo: PseudoElement,
+        gen_style: &ComputedStyle,
+        pseudo_set: &crate::style::PseudoStyles,
+        raw_children: &mut Vec<BoxId>,
+    ) {
+        let ContentValue::Items(ref items) = gen_style.content else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let gen_id = self.alloc(LayoutBox {
+            id: BoxId(0),
+            dom_node: Some(node_id),
+            tag: None,
+            html_id: None,
+            role: None,
+            kind: BoxKind::Generated {
+                pseudo,
+                content: gen_style.content.clone(),
+            },
+            style: gen_style.clone(),
+            children: Vec::new(),
+        });
+        if gen_style.float == FloatValue::Footnote {
+            let mut fn_children = Vec::new();
+            self.push_footnote_pseudos(node_id, pseudo_set, &mut fn_children);
+            fn_children.push(gen_id);
+            raw_children.push(self.alloc(LayoutBox {
+                id: BoxId(0),
+                dom_node: Some(node_id),
+                tag: None,
+                html_id: None,
+                role: None,
+                kind: BoxKind::Footnote,
+                style: gen_style.clone(),
+                children: fn_children,
+            }));
+        } else {
+            raw_children.push(gen_id);
+        }
+    }
+
     fn alloc(&mut self, mut b: LayoutBox) -> BoxId {
         let id = BoxId(self.boxes.len());
         b.id = id;
@@ -440,110 +528,18 @@ impl BoxBuilder<'_> {
                 let mut raw_children = Vec::new();
                 let pseudo_set = self.styled.pseudo(node_id);
 
-                if let Some(ref before_style) = pseudo_set.before
-                    && let ContentValue::Items(ref items) = before_style.content
-                    && !items.is_empty()
-                {
-                    let gen_id = self.alloc(LayoutBox {
-                        id: BoxId(0),
-                        dom_node: Some(node_id),
-                        tag: None,
-                        html_id: None,
-                        role: None,
-                        kind: BoxKind::Generated {
-                            pseudo: PseudoElement::Before,
-                            content: before_style.content.clone(),
-                        },
-                        style: before_style.clone(),
-                        children: Vec::new(),
-                    });
-                    if before_style.float == FloatValue::Footnote {
-                        let mut fn_children = Vec::new();
-                        if let Some(ref call_style) = pseudo_set.footnote_call
-                            && matches!(call_style.content, ContentValue::Items(ref ci) if !ci.is_empty())
-                        {
-                            fn_children.push(self.alloc(LayoutBox {
-                                id: BoxId(0),
-                                dom_node: Some(node_id),
-                                tag: None,
-                                html_id: None,
-                                role: None,
-                                kind: BoxKind::Generated {
-                                    pseudo: PseudoElement::FootnoteCall,
-                                    content: call_style.content.clone(),
-                                },
-                                style: call_style.clone(),
-                                children: Vec::new(),
-                            }));
-                        }
-                        if let Some(ref marker_style) = pseudo_set.footnote_marker
-                            && matches!(marker_style.content, ContentValue::Items(ref mi) if !mi.is_empty())
-                        {
-                            fn_children.push(self.alloc(LayoutBox {
-                                id: BoxId(0),
-                                dom_node: Some(node_id),
-                                tag: None,
-                                html_id: None,
-                                role: None,
-                                kind: BoxKind::Generated {
-                                    pseudo: PseudoElement::FootnoteMarker,
-                                    content: marker_style.content.clone(),
-                                },
-                                style: marker_style.clone(),
-                                children: Vec::new(),
-                            }));
-                        }
-                        fn_children.push(gen_id);
-                        raw_children.push(self.alloc(LayoutBox {
-                            id: BoxId(0),
-                            dom_node: Some(node_id),
-                            tag: None,
-                            html_id: None,
-                            role: None,
-                            kind: BoxKind::Footnote,
-                            style: before_style.clone(),
-                            children: fn_children,
-                        }));
-                    } else {
-                        raw_children.push(gen_id);
-                    }
+                if let Some(ref before_style) = pseudo_set.before {
+                    self.push_generated_box(
+                        node_id,
+                        PseudoElement::Before,
+                        before_style,
+                        pseudo_set,
+                        &mut raw_children,
+                    );
                 }
 
                 if matches!(kind, BoxKind::Footnote) {
-                    if let Some(ref call_style) = pseudo_set.footnote_call
-                        && matches!(call_style.content, ContentValue::Items(ref items) if !items.is_empty())
-                    {
-                        raw_children.push(self.alloc(LayoutBox {
-                            id: BoxId(0),
-                            dom_node: Some(node_id),
-                            tag: None,
-                            html_id: None,
-                            role: None,
-                            kind: BoxKind::Generated {
-                                pseudo: PseudoElement::FootnoteCall,
-                                content: call_style.content.clone(),
-                            },
-                            style: call_style.clone(),
-                            children: Vec::new(),
-                        }));
-                    }
-                    if let Some(ref marker_style) = pseudo_set.footnote_marker
-                        && matches!(marker_style.content, ContentValue::Items(ref items) if !items.is_empty())
-                    {
-                        raw_children.push(self.alloc(LayoutBox {
-                            id: BoxId(0),
-                            dom_node: Some(node_id),
-                            tag: None,
-                            html_id: None,
-                            role: None,
-                            kind: BoxKind::Generated {
-                                pseudo: PseudoElement::FootnoteMarker,
-                                content: marker_style.content.clone(),
-                            },
-                            style: marker_style.clone(),
-                            children: Vec::new(),
-                        }));
-                    }
+                    self.push_footnote_pseudos(node_id, pseudo_set, &mut raw_children);
                 }
 
                 for &child_id in &node.children {
@@ -552,73 +548,14 @@ impl BoxBuilder<'_> {
                     }
                 }
 
-                if let Some(ref after_style) = pseudo_set.after
-                    && let ContentValue::Items(ref items) = after_style.content
-                    && !items.is_empty()
-                {
-                    let gen_id = self.alloc(LayoutBox {
-                        id: BoxId(0),
-                        dom_node: Some(node_id),
-                        tag: None,
-                        html_id: None,
-                        role: None,
-                        kind: BoxKind::Generated {
-                            pseudo: PseudoElement::After,
-                            content: after_style.content.clone(),
-                        },
-                        style: after_style.clone(),
-                        children: Vec::new(),
-                    });
-                    if after_style.float == FloatValue::Footnote {
-                        let mut fn_children = Vec::new();
-                        if let Some(ref call_style) = pseudo_set.footnote_call
-                            && matches!(call_style.content, ContentValue::Items(ref ci) if !ci.is_empty())
-                        {
-                            fn_children.push(self.alloc(LayoutBox {
-                                id: BoxId(0),
-                                dom_node: Some(node_id),
-                                tag: None,
-                                html_id: None,
-                                role: None,
-                                kind: BoxKind::Generated {
-                                    pseudo: PseudoElement::FootnoteCall,
-                                    content: call_style.content.clone(),
-                                },
-                                style: call_style.clone(),
-                                children: Vec::new(),
-                            }));
-                        }
-                        if let Some(ref marker_style) = pseudo_set.footnote_marker
-                            && matches!(marker_style.content, ContentValue::Items(ref mi) if !mi.is_empty())
-                        {
-                            fn_children.push(self.alloc(LayoutBox {
-                                id: BoxId(0),
-                                dom_node: Some(node_id),
-                                tag: None,
-                                html_id: None,
-                                role: None,
-                                kind: BoxKind::Generated {
-                                    pseudo: PseudoElement::FootnoteMarker,
-                                    content: marker_style.content.clone(),
-                                },
-                                style: marker_style.clone(),
-                                children: Vec::new(),
-                            }));
-                        }
-                        fn_children.push(gen_id);
-                        raw_children.push(self.alloc(LayoutBox {
-                            id: BoxId(0),
-                            dom_node: Some(node_id),
-                            tag: None,
-                            html_id: None,
-                            role: None,
-                            kind: BoxKind::Footnote,
-                            style: after_style.clone(),
-                            children: fn_children,
-                        }));
-                    } else {
-                        raw_children.push(gen_id);
-                    }
+                if let Some(ref after_style) = pseudo_set.after {
+                    self.push_generated_box(
+                        node_id,
+                        PseudoElement::After,
+                        after_style,
+                        pseudo_set,
+                        &mut raw_children,
+                    );
                 }
 
                 let children = match kind {
