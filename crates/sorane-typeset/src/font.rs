@@ -12,6 +12,7 @@ use serde::Serialize;
 use skrifa::{
     FontRef, MetadataProvider,
     instance::{LocationRef, Size},
+    raw::TableProvider as _,
     string::StringId,
 };
 
@@ -366,7 +367,7 @@ impl FontFaceEntry {
 }
 
 /// Maximum memoized shaped runs kept in [`FontBundle`]'s deterministic cache.
-const MAX_SHAPE_CACHE_ENTRIES: usize = 16_384;
+const MAX_SHAPE_CACHE_ENTRIES: usize = 32_768;
 /// Maximum memoized charmap lookups kept in [`FontBundle`]'s deterministic cache.
 const MAX_CHARMAP_CACHE_ENTRIES: usize = 65_536;
 
@@ -820,6 +821,14 @@ impl FontBundle {
         let bytes = decode_font_container(bytes)?;
         let font_ref = FontRef::from_index(&bytes, face_index)
             .map_err(|e| TypesetError::FontLoad(format!("invalid font face {face_index}: {e}")))?;
+        if font_ref.head().is_err()
+            || font_ref.maxp().is_err()
+            || rustybuzz::Face::from_slice(&bytes, face_index).is_none()
+        {
+            return Err(TypesetError::FontLoad(format!(
+                "corrupted or incomplete font tables in face {face_index}"
+            )));
+        }
         let metrics = font_ref.metrics(Size::unscaled(), LocationRef::default());
         let upem = f32::from(metrics.units_per_em).max(1.0);
         let ascent_em = (metrics.ascent / upem).max(0.5);

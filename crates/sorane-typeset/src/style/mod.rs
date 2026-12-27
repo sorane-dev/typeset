@@ -23,8 +23,14 @@ pub use types::{
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.
 pub fn ua_print_stylesheet() -> Stylesheet {
-    parse_stylesheet(
-        "\
+    ua_print_stylesheet_cached().clone()
+}
+
+pub(crate) fn ua_print_stylesheet_cached() -> &'static Stylesheet {
+    static UA_SHEET: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
+    UA_SHEET.get_or_init(|| {
+        parse_stylesheet(
+            "\
 head, style, script, meta, link, title, rp, template { display: none; }
 html, body, main, section, article, aside, nav, header, footer, div, p, blockquote, figure, figcaption, pre, hr, ul, ol, dl, dt, dd, details, summary, address { display: block; }
 li { display: list-item; }
@@ -57,5 +63,6 @@ del { color: #9a2c2c; }
 sup, sub { font-size: 0.72em; }
 small { font-size: 0.833em; }
 ",
-    )
+        )
+    })
 }

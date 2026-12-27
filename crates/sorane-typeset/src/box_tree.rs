@@ -204,18 +204,21 @@ impl LogicalBoxTree {
     /// Collect all [`BoxKind::Text`] payloads in pre-order traversal (preserving IVS verbatim).
     pub fn collect_text(&self) -> String {
         let mut out = String::new();
-        self.append_text(self.root, &mut out);
+        self.append_text(self.root, &mut out, 0);
         out
     }
 
-    fn append_text(&self, id: BoxId, out: &mut String) {
+    fn append_text(&self, id: BoxId, out: &mut String, depth: usize) {
+        if depth >= 256 {
+            return;
+        }
         let b = &self.boxes[id.0];
         if let BoxKind::Text(ref t) = b.kind {
             out.push_str(t);
             return;
         }
         for &child in &b.children {
-            self.append_text(child, out);
+            self.append_text(child, out, depth + 1);
         }
     }
 }
@@ -232,7 +235,7 @@ pub fn build_box_tree(dom: &Dom, styled: &StyledTree) -> LogicalBoxTree {
         .or_else(|| dom.document_element())
         .unwrap_or(dom.root);
     let root = builder
-        .lower_node(root_dom, &ComputedStyle::default())
+        .lower_node(root_dom, &ComputedStyle::default(), 0)
         .unwrap_or_else(|| {
             builder.alloc(LayoutBox {
                 id: BoxId(0),
@@ -295,7 +298,16 @@ impl BoxBuilder<'_> {
         id
     }
 
-    fn lower_node(&mut self, node_id: NodeId, parent_style: &ComputedStyle) -> Option<BoxId> {
+    fn lower_node(
+        &mut self,
+        node_id: NodeId,
+        parent_style: &ComputedStyle,
+        depth: usize,
+    ) -> Option<BoxId> {
+        const MAX_BOX_TREE_DEPTH: usize = 64;
+        if depth >= MAX_BOX_TREE_DEPTH {
+            return None;
+        }
         let node = self.dom.node(node_id);
         match &node.kind {
             NodeKind::Text(text) => {
@@ -389,8 +401,8 @@ impl BoxBuilder<'_> {
                         "tfoot" => BoxKind::TableSection(TableSectionKind::Footer),
                         "tr" => BoxKind::TableRow,
                         "td" | "th" => BoxKind::TableCell {
-                            colspan: parse_span_attr(el.attr("colspan")),
-                            rowspan: parse_span_attr(el.attr("rowspan")),
+                            colspan: parse_span_attr(el.attr("colspan"), 256),
+                            rowspan: parse_span_attr(el.attr("rowspan"), 1024),
                         },
                         "ruby" => BoxKind::Ruby,
                         "rb" => BoxKind::RubyBase,
@@ -485,7 +497,7 @@ impl BoxBuilder<'_> {
                 }
 
                 for &child_id in &node.children {
-                    if let Some(b_id) = self.lower_node(child_id, &style) {
+                    if let Some(b_id) = self.lower_node(child_id, &style, depth + 1) {
                         raw_children.push(b_id);
                     }
                 }
@@ -657,7 +669,7 @@ impl BoxBuilder<'_> {
     }
 }
 
-fn parse_span_attr(raw: Option<&str>) -> u16 {
+fn parse_span_attr(raw: Option<&str>, max_span: u16) -> u16 {
     raw.and_then(|s| s.trim().parse::<u16>().ok())
-        .map_or(1, |n| n.max(1))
+        .map_or(1, |n| n.clamp(1, max_span))
 }

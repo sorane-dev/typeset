@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use crate::{
     css::{
-        RawDeclaration, Stylesheet, parse_inline_style,
-        selector::{PseudoElement, Specificity, matches_selector},
+        RawDeclaration, StyleRule, Stylesheet, parse_inline_style,
+        selector::{ComplexSelector, PseudoElement, SimpleSelector, Specificity, matches_selector},
         values::{
             eval_calc_pt, parse_box_shorthand_2, parse_box_shorthand_4, parse_content_value,
             parse_counter_ops, parse_length_percentage, parse_string_set, resolve_vars,
@@ -30,8 +30,10 @@ use super::{
         TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim,
         TextWrap, UnicodeBidi, WritingMode,
     },
-    ua_print_stylesheet,
+    ua_print_stylesheet_cached,
 };
+
+const MAX_CASCADE_DEPTH: usize = 256;
 
 #[derive(Clone, Copy)]
 struct DeclPriority {
@@ -57,25 +59,262 @@ struct MatchedDecl<'a> {
     priority: DeclPriority,
 }
 
+#[derive(Clone, Copy)]
+struct IndexedSelector<'a> {
+    rule: &'a StyleRule,
+    sel: &'a ComplexSelector,
+    is_ua: bool,
+    normal_layer_rank: usize,
+    important_layer_rank: usize,
+}
+
+#[derive(Default)]
+struct RuleBucket<'a> {
+    by_id: BTreeMap<&'a str, Vec<IndexedSelector<'a>>>,
+    by_class: BTreeMap<&'a str, Vec<IndexedSelector<'a>>>,
+    by_tag: BTreeMap<&'a str, Vec<IndexedSelector<'a>>>,
+    universal: Vec<IndexedSelector<'a>>,
+    count: usize,
+}
+
+impl<'a> RuleBucket<'a> {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn insert(&mut self, item: IndexedSelector<'a>) {
+        // Skip selectors that can never match in print media (`:hover`, `:focus`, etc.).
+        if item.sel.parts.iter().any(|(comp, _)| {
+            comp.simples
+                .iter()
+                .any(|s| matches!(s, SimpleSelector::NeverMatchInPrint))
+        }) {
+            return;
+        }
+        self.count += 1;
+        let Some((rightmost, _)) = item.sel.parts.last() else {
+            self.universal.push(item);
+            return;
+        };
+        for simple in &rightmost.simples {
+            if let SimpleSelector::Id(id) = simple {
+                self.by_id.entry(id.as_str()).or_default().push(item);
+                return;
+            }
+        }
+        for simple in &rightmost.simples {
+            if let SimpleSelector::Class(cls) = simple {
+                self.by_class.entry(cls.as_str()).or_default().push(item);
+                return;
+            }
+        }
+        for simple in &rightmost.simples {
+            if let SimpleSelector::Type(tag) = simple {
+                self.by_tag.entry(tag.as_str()).or_default().push(item);
+                return;
+            }
+        }
+        self.universal.push(item);
+    }
+
+    fn collect_into(&self, dom: &Dom, node_id: NodeId, matched: &mut Vec<MatchedDecl<'a>>) {
+        if self.is_empty() {
+            return;
+        }
+        let Some(el) = dom.element(node_id) else {
+            return;
+        };
+        let mut visit = |candidates: &[IndexedSelector<'a>]| {
+            for &item in candidates {
+                if matches_selector(dom, node_id, item.sel) {
+                    for decl in &item.rule.declarations {
+                        let (important_origin, layer_rank) = if item.is_ua {
+                            (if decl.important { 3 } else { 0 }, 0)
+                        } else if decl.important {
+                            (2, item.important_layer_rank)
+                        } else {
+                            (1, item.normal_layer_rank)
+                        };
+                        matched.push(MatchedDecl {
+                            decl,
+                            priority: DeclPriority {
+                                important_origin,
+                                layer_rank,
+                                specificity: item.sel.specificity,
+                                source_order: item.rule.source_order,
+                            },
+                        });
+                    }
+                }
+            }
+        };
+
+        if let Some(ref id) = el.id
+            && let Some(cands) = self.by_id.get(id.as_str())
+        {
+            visit(cands);
+        }
+        for (idx, cls) in el.classes.iter().enumerate() {
+            // Avoid double-visiting when an element repeats the same class token.
+            if el.classes[..idx].iter().any(|prev| prev == cls) {
+                continue;
+            }
+            if let Some(cands) = self.by_class.get(cls.as_str()) {
+                visit(cands);
+            }
+        }
+        if let Some(cands) = self.by_tag.get(el.tag.as_str()) {
+            visit(cands);
+        }
+        if !self.universal.is_empty() {
+            visit(&self.universal);
+        }
+    }
+}
+
+struct SelectorIndex<'a> {
+    normal: RuleBucket<'a>,
+    before: RuleBucket<'a>,
+    after: RuleBucket<'a>,
+    footnote_call: RuleBucket<'a>,
+    footnote_marker: RuleBucket<'a>,
+    author_layer_len: usize,
+    author_rule_len: usize,
+}
+
+impl<'a> SelectorIndex<'a> {
+    fn build(ua: &'a Stylesheet, author: &'a Stylesheet) -> Self {
+        let mut idx = Self {
+            normal: RuleBucket::default(),
+            before: RuleBucket::default(),
+            after: RuleBucket::default(),
+            footnote_call: RuleBucket::default(),
+            footnote_marker: RuleBucket::default(),
+            author_layer_len: author.layer_order.len(),
+            author_rule_len: author.style_rules.len(),
+        };
+        for rule in &ua.style_rules {
+            for sel in &rule.selectors.0 {
+                idx.insert(IndexedSelector {
+                    rule,
+                    sel,
+                    is_ua: true,
+                    normal_layer_rank: 0,
+                    important_layer_rank: 0,
+                });
+            }
+        }
+        for rule in &author.style_rules {
+            let normal_layer_rank = layer_rank(author, rule.layer.as_deref(), false);
+            let important_layer_rank = layer_rank(author, rule.layer.as_deref(), true);
+            for sel in &rule.selectors.0 {
+                idx.insert(IndexedSelector {
+                    rule,
+                    sel,
+                    is_ua: false,
+                    normal_layer_rank,
+                    important_layer_rank,
+                });
+            }
+        }
+        idx
+    }
+
+    fn insert(&mut self, item: IndexedSelector<'a>) {
+        match item.sel.pseudo_element {
+            None => self.normal.insert(item),
+            Some(PseudoElement::Before) => self.before.insert(item),
+            Some(PseudoElement::After) => self.after.insert(item),
+            Some(PseudoElement::FootnoteCall) => self.footnote_call.insert(item),
+            Some(PseudoElement::FootnoteMarker) => self.footnote_marker.insert(item),
+            _ => {}
+        }
+    }
+
+    fn bucket(&self, pseudo: Option<PseudoElement>) -> Option<&RuleBucket<'a>> {
+        match pseudo {
+            None => Some(&self.normal),
+            Some(PseudoElement::Before) => Some(&self.before),
+            Some(PseudoElement::After) => Some(&self.after),
+            Some(PseudoElement::FootnoteCall) => Some(&self.footnote_call),
+            Some(PseudoElement::FootnoteMarker) => Some(&self.footnote_marker),
+            _ => None,
+        }
+    }
+}
+
 /// Run CSS cascade and logical-axis normalization over `dom` using UA + author `stylesheet`.
 pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
-    let ua = ua_print_stylesheet();
+    let ua = ua_print_stylesheet_cached();
+    let index = SelectorIndex::build(ua, author);
     let count = dom.nodes.len();
     let mut styles = vec![ComputedStyle::default(); count];
     let mut pseudos = vec![PseudoStyles::default(); count];
 
     if let Some(html_id) = dom.document_element() {
         let base = ComputedStyle::default();
-        compute_subtree(
-            dom,
-            html_id,
-            &base,
-            12.0,
-            &ua,
-            author,
-            &mut styles,
-            &mut pseudos,
-        );
+        // Iterative pre-order stack: `(node_id, parent_node_id, root_font_size_pt, depth)`.
+        let mut stack: Vec<(NodeId, Option<NodeId>, f32, usize)> = vec![(html_id, None, 12.0, 0)];
+        while let Some((node_id, parent_id, root_font_size_pt, depth)) = stack.pop() {
+            if depth >= MAX_CASCADE_DEPTH || dom.element(node_id).is_none() {
+                continue;
+            }
+            let is_root = dom.document_element() == Some(node_id);
+            let parent_style = match parent_id {
+                Some(pid) => &styles[pid.0],
+                None => &base,
+            };
+            let style =
+                resolve_element_style(dom, node_id, parent_style, root_font_size_pt, &index, None);
+            let next_root_fs = if is_root {
+                style.font_size_pt
+            } else {
+                root_font_size_pt
+            };
+
+            let pseudo_set = PseudoStyles {
+                before: resolve_pseudo_if_matched(
+                    dom,
+                    node_id,
+                    &style,
+                    next_root_fs,
+                    &index,
+                    PseudoElement::Before,
+                ),
+                after: resolve_pseudo_if_matched(
+                    dom,
+                    node_id,
+                    &style,
+                    next_root_fs,
+                    &index,
+                    PseudoElement::After,
+                ),
+                footnote_call: resolve_pseudo_if_matched(
+                    dom,
+                    node_id,
+                    &style,
+                    next_root_fs,
+                    &index,
+                    PseudoElement::FootnoteCall,
+                ),
+                footnote_marker: resolve_pseudo_if_matched(
+                    dom,
+                    node_id,
+                    &style,
+                    next_root_fs,
+                    &index,
+                    PseudoElement::FootnoteMarker,
+                ),
+            };
+
+            styles[node_id.0] = style;
+            pseudos[node_id.0] = pseudo_set;
+
+            let children = &dom.node(node_id).children;
+            for &child in children.iter().rev() {
+                stack.push((child, Some(node_id), next_root_fs, depth + 1));
+            }
+        }
     }
 
     StyledTree { styles, pseudos }
@@ -99,137 +338,16 @@ fn layer_rank(sheet: &Stylesheet, layer: Option<&str>, important: bool) -> usize
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_subtree(
-    dom: &Dom,
-    node_id: NodeId,
-    parent_style: &ComputedStyle,
-    root_font_size_pt: f32,
-    ua: &Stylesheet,
-    author: &Stylesheet,
-    styles: &mut [ComputedStyle],
-    pseudos: &mut [PseudoStyles],
-) {
-    if dom.element(node_id).is_none() {
-        return;
-    }
-    let is_root = dom.document_element() == Some(node_id);
-
-    let style = resolve_element_style(
-        dom,
-        node_id,
-        parent_style,
-        root_font_size_pt,
-        ua,
-        author,
-        None,
-    );
-    let next_root_fs = if is_root {
-        style.font_size_pt
-    } else {
-        root_font_size_pt
-    };
-
-    let pseudo_set = PseudoStyles {
-        before: resolve_pseudo_if_matched(
-            dom,
-            node_id,
-            &style,
-            next_root_fs,
-            ua,
-            author,
-            PseudoElement::Before,
-        ),
-        after: resolve_pseudo_if_matched(
-            dom,
-            node_id,
-            &style,
-            next_root_fs,
-            ua,
-            author,
-            PseudoElement::After,
-        ),
-        footnote_call: resolve_pseudo_if_matched(
-            dom,
-            node_id,
-            &style,
-            next_root_fs,
-            ua,
-            author,
-            PseudoElement::FootnoteCall,
-        ),
-        footnote_marker: resolve_pseudo_if_matched(
-            dom,
-            node_id,
-            &style,
-            next_root_fs,
-            ua,
-            author,
-            PseudoElement::FootnoteMarker,
-        ),
-    };
-
-    styles[node_id.0] = style.clone();
-    pseudos[node_id.0] = pseudo_set;
-
-    for &child in &dom.node(node_id).children {
-        compute_subtree(
-            dom,
-            child,
-            &style,
-            next_root_fs,
-            ua,
-            author,
-            styles,
-            pseudos,
-        );
-    }
-}
-
 fn collect_matching_decls<'a>(
     dom: &Dom,
     node_id: NodeId,
-    ua: &'a Stylesheet,
-    author: &'a Stylesheet,
+    index: &SelectorIndex<'a>,
     inline_decls: &'a [RawDeclaration],
     pseudo: Option<PseudoElement>,
 ) -> Vec<MatchedDecl<'a>> {
     let mut matched = Vec::new();
-
-    for rule in &ua.style_rules {
-        for sel in &rule.selectors.0 {
-            if sel.pseudo_element == pseudo && matches_selector(dom, node_id, sel) {
-                for decl in &rule.declarations {
-                    matched.push(MatchedDecl {
-                        decl,
-                        priority: DeclPriority {
-                            important_origin: if decl.important { 3 } else { 0 },
-                            layer_rank: 0,
-                            specificity: sel.specificity,
-                            source_order: rule.source_order,
-                        },
-                    });
-                }
-            }
-        }
-    }
-
-    for rule in &author.style_rules {
-        for sel in &rule.selectors.0 {
-            if sel.pseudo_element == pseudo && matches_selector(dom, node_id, sel) {
-                for decl in &rule.declarations {
-                    matched.push(MatchedDecl {
-                        decl,
-                        priority: DeclPriority {
-                            important_origin: if decl.important { 2 } else { 1 },
-                            layer_rank: layer_rank(author, rule.layer.as_deref(), decl.important),
-                            specificity: sel.specificity,
-                            source_order: rule.source_order,
-                        },
-                    });
-                }
-            }
-        }
+    if let Some(bucket) = index.bucket(pseudo) {
+        bucket.collect_into(dom, node_id, &mut matched);
     }
 
     if pseudo.is_none() {
@@ -238,9 +356,9 @@ fn collect_matching_decls<'a>(
                 decl,
                 priority: DeclPriority {
                     important_origin: if decl.important { 2 } else { 1 },
-                    layer_rank: author.layer_order.len() + 3,
+                    layer_rank: index.author_layer_len + 3,
                     specificity: Specificity(u16::MAX, 0, 0),
-                    source_order: author.style_rules.len() + idx,
+                    source_order: index.author_rule_len + idx,
                 },
             });
         }
@@ -255,11 +373,13 @@ fn resolve_pseudo_if_matched(
     node_id: NodeId,
     parent_style: &ComputedStyle,
     root_font_size_pt: f32,
-    ua: &Stylesheet,
-    author: &Stylesheet,
+    index: &SelectorIndex<'_>,
     pseudo: PseudoElement,
 ) -> Option<ComputedStyle> {
-    let matched = collect_matching_decls(dom, node_id, ua, author, &[], Some(pseudo));
+    if index.bucket(Some(pseudo)).is_none_or(RuleBucket::is_empty) {
+        return None;
+    }
+    let matched = collect_matching_decls(dom, node_id, index, &[], Some(pseudo));
     if matched.is_empty() {
         return None;
     }
@@ -275,8 +395,7 @@ fn resolve_element_style(
     node_id: NodeId,
     parent_style: &ComputedStyle,
     root_font_size_pt: f32,
-    ua: &Stylesheet,
-    author: &Stylesheet,
+    index: &SelectorIndex<'_>,
     pseudo: Option<PseudoElement>,
 ) -> ComputedStyle {
     let inline_decls = if pseudo.is_none() {
@@ -286,7 +405,7 @@ fn resolve_element_style(
     } else {
         Vec::new()
     };
-    let matched = collect_matching_decls(dom, node_id, ua, author, &inline_decls, pseudo);
+    let matched = collect_matching_decls(dom, node_id, index, &inline_decls, pseudo);
     let mut style = apply_matched_decls(parent_style, root_font_size_pt, &matched);
     if pseudo.is_none() {
         if let Some(lang) = dom.attr(node_id, "lang").filter(|l| !l.trim().is_empty()) {

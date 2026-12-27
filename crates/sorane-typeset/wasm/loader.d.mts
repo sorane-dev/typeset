@@ -9,7 +9,13 @@ export type FontRole =
   | "cjk"
   | "cjk-fallback";
 
-export type PdfStandard = "default" | "pdf-a2b" | "pdf-ua1" | "pdf-a2b-ua1";
+export type PdfStandard =
+  | "default"
+  | "pdf-a2b"
+  | "pdf-a4"
+  | "pdf-x4"
+  | "pdf-ua1"
+  | "pdf-a2b-ua1";
 
 export type TypesetVariant = "full" | "compact";
 
@@ -49,6 +55,8 @@ export interface RenderPdfOptions extends InitOptions {
   tagged?: boolean;
   standard?: PdfStandard | string;
   enableLinks?: boolean;
+  cmykProfile?: Uint8Array | ArrayBuffer;
+  outputIntentName?: string;
 }
 
 export interface RenderFragmentOptions extends InitOptions {
@@ -81,6 +89,10 @@ export interface WebPubManifest {
 }
 
 export function initTypeset(options?: InitOptions): Promise<unknown>;
+
+export function getEngineVersion(options?: InitOptions): Promise<string>;
+
+export function getIrSchemaVersion(options?: InitOptions): Promise<number>;
 
 export function createFontBundle(
   fonts?: FontInput[],

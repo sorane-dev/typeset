@@ -9,7 +9,8 @@ A browser-independent, deterministic, Pure Rust CSS Paged Media typesetting engi
 - **Permissive license (`MIT OR Apache-2.0`)**: safe for embedding in CLIs, libraries, desktop apps, and WebAssembly bundles.
 - **Byte-identical determinism**: identical inputs, stylesheets, and explicit font bytes produce byte-identical `FragmentTree` JSON and PDF output across native and `wasm32-unknown-unknown`.
 - **No implicit system font scanning**: fonts are supplied explicitly via `FontBundle`, inline `@font-face` (`data:` base64 URIs / `local(...)`), or CLI `--auto-fonts` at the binary boundary only.
-- **Hardened offline parsing**: embedded SVGs block local filesystem reads via `<image href>` and nested SVG/SVGZ data URIs (allowing bounded inline raster images up to 8 MiB), WebPub manifest file resolution enforces `canonicalize`-based directory containment against symlink escapes, and MathML recursion is bounded (`MAX_MATHML_DEPTH = 128`).
+- **Hardened offline parsing**: embedded SVGs block local filesystem reads via `<image href>` and nested SVG/SVGZ data URIs (allowing bounded inline raster images up to 8 MiB), WebPub manifest file resolution enforces `canonicalize`-based directory containment against symlink escapes, font registration validates OpenType `head`/`maxp`/shaper integrity up front, and DOM/CSS/MathML/box-tree/layout traversals enforce bounded recursion depth, table-span clamping, and page-count caps.
+- **Long-book scalability & stable IR**: indexed CSS selector bucketing, `OnceLock`-cached UA styles, 32k shaping cache, and $O(1)$ speculative snapshot undo scale cleanly to 300–1,000+ page books with a versioned `FragmentTree` schema (`IR_SCHEMA_VERSION = 1`).
 - **WASM-first**: ships both `full` (SVG + `sea-line-break`) and `compact` (`--no-default-features --features wasm`) builds with a TypeScript/JS wrapper in [`wasm/`](wasm/README.md).
 
 ## Capabilities

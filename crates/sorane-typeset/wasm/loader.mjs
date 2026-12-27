@@ -56,6 +56,18 @@ function isFontBundleHandle(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) && "raw" in value;
 }
 
+function bytesToBase64(bytes) {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function toPdfOptionsJson(options) {
   if (!options) return undefined;
   const payload = {};
@@ -64,6 +76,11 @@ function toPdfOptionsJson(options) {
   if (options.tagged !== undefined) payload.tagged = options.tagged;
   if (options.standard !== undefined) payload.standard = options.standard;
   if (options.enableLinks !== undefined) payload.enable_links = options.enableLinks;
+  if (options.outputIntentName !== undefined) payload.output_intent_name = options.outputIntentName;
+  if (options.cmykProfile !== undefined) {
+    const view = toUint8Array(options.cmykProfile, "options.cmykProfile");
+    payload.cmyk_profile_base64 = bytesToBase64(view);
+  }
   return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined;
 }
 
@@ -213,4 +230,20 @@ export async function renderWebPubToPdf(manifest, resources, fonts, options = {}
   return withFontBundle(mod, fonts, (bundle) =>
     mod.renderWebPubToPdf(manifestJson, resourcesJson, bundle, optionsJson),
   );
+}
+
+/**
+ * Return the compiled `sorane-typeset` engine version string.
+ */
+export async function getEngineVersion(options = {}) {
+  const mod = await initTypeset(options);
+  return mod.engineVersion();
+}
+
+/**
+ * Return the stable `FragmentTree` IR schema version number.
+ */
+export async function getIrSchemaVersion(options = {}) {
+  const mod = await initTypeset(options);
+  return mod.irSchemaVersion();
 }

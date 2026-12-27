@@ -45,6 +45,12 @@ use crate::{
     style::{PageMasterSet, WritingMode, compute_styles},
 };
 
+/// Stable schema version of the serialized [`FragmentTree`] intermediate representation.
+pub const IR_SCHEMA_VERSION: u32 = 1;
+
+/// Crate package version string of the `sorane-typeset` engine.
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Errors returned by font loading, layout, PDF serialization, or WebPub loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypesetError {

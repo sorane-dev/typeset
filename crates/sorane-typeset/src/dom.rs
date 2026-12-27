@@ -181,21 +181,20 @@ impl Dom {
     /// Collect the text contents of all `style` elements in document order.
     pub fn extract_style_texts(&self) -> Vec<String> {
         let mut out = Vec::new();
-        self.collect_styles_recursive(self.root, &mut out);
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            if let Some(el) = self.element(id)
+                && el.tag == "style"
+                && el.namespace == NamespaceKind::Html
+            {
+                out.push(self.text_content(id));
+                continue;
+            }
+            for &child in self.nodes[id.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
         out
-    }
-
-    fn collect_styles_recursive(&self, id: NodeId, out: &mut Vec<String>) {
-        if let Some(el) = self.element(id)
-            && el.tag == "style"
-            && el.namespace == NamespaceKind::Html
-        {
-            out.push(self.text_content(id));
-            return;
-        }
-        for &child in &self.nodes[id.0].children {
-            self.collect_styles_recursive(child, out);
-        }
     }
 
     /// Return the attribute value of an element node, if present.
@@ -211,16 +210,20 @@ impl Dom {
     /// Concatenate all descendant text nodes in tree order.
     pub fn text_content(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.append_text_content(id, &mut out);
+        self.append_text_content(id, &mut out, 0);
         out
     }
 
-    fn append_text_content(&self, id: NodeId, out: &mut String) {
+    fn append_text_content(&self, id: NodeId, out: &mut String, depth: usize) {
+        const MAX_DOM_TRAVERSAL_DEPTH: usize = 256;
+        if depth >= MAX_DOM_TRAVERSAL_DEPTH {
+            return;
+        }
         match &self.nodes[id.0].kind {
             NodeKind::Text(t) => out.push_str(t),
             NodeKind::Element(_) | NodeKind::Document => {
                 for &child in &self.nodes[id.0].children {
-                    self.append_text_content(child, out);
+                    self.append_text_content(child, out, depth + 1);
                 }
             }
             NodeKind::Doctype { .. } | NodeKind::Comment(_) => {}
@@ -230,11 +233,15 @@ impl Dom {
     /// Serialize an element subtree (such as embedded SVG or MathML) as well-formed XML.
     pub fn serialize_element_xml(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.write_xml_node(id, &mut out);
+        self.write_xml_node(id, &mut out, 0);
         out
     }
 
-    fn write_xml_node(&self, id: NodeId, out: &mut String) {
+    fn write_xml_node(&self, id: NodeId, out: &mut String, depth: usize) {
+        const MAX_DOM_TRAVERSAL_DEPTH: usize = 256;
+        if depth >= MAX_DOM_TRAVERSAL_DEPTH {
+            return;
+        }
         let node = &self.nodes[id.0];
         match &node.kind {
             NodeKind::Text(t) => push_xml_escaped(t, out),
@@ -258,7 +265,7 @@ impl Dom {
                 } else {
                     out.push('>');
                     for &child in &node.children {
-                        self.write_xml_node(child, out);
+                        self.write_xml_node(child, out, depth + 1);
                     }
                     out.push_str("</");
                     out.push_str(&el.tag);
@@ -267,7 +274,7 @@ impl Dom {
             }
             NodeKind::Document | NodeKind::Doctype { .. } => {
                 for &child in &node.children {
-                    self.write_xml_node(child, out);
+                    self.write_xml_node(child, out, depth + 1);
                 }
             }
         }

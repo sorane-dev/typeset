@@ -5,6 +5,7 @@
 //! All font bytes are passed explicitly through `WasmFontBundle` on `wasm32-unknown-unknown`
 //! so execution stays deterministic and free of system font scanning.
 
+use base64::Engine as _;
 use serde::Deserialize;
 
 use crate::{
@@ -28,13 +29,19 @@ pub struct WasmPdfOptions {
     /// Emit Tagged PDF structure tree (`/StructTreeRoot`). Defaults to `true`.
     #[serde(default = "default_true")]
     pub tagged: bool,
-    /// Optional archival/accessibility conformance standard
-    /// (`"default"`, `"pdf-a2b"`, `"pdf-ua1"`, or `"pdf-a2b-ua1"`).
+    /// Optional archival/accessibility/prepress conformance standard
+    /// (`"default"`, `"pdf-a2b"`, `"pdf-a4"`, `"pdf-x4"`, `"pdf-ua1"`, or `"pdf-a2b-ua1"`).
     #[serde(default)]
     pub standard: Option<String>,
     /// Emit clickable PDF link annotations. Defaults to `true`.
     #[serde(default = "default_true")]
     pub enable_links: bool,
+    /// Optional base64-encoded 4-channel CMYK ICC profile bytes for `pdf-x4` or CMYK PDF/A.
+    #[serde(default)]
+    pub cmyk_profile_base64: Option<String>,
+    /// Optional ICC OutputConditionIdentifier name for `pdf-x4` `/OutputIntents`.
+    #[serde(default)]
+    pub output_intent_name: Option<String>,
 }
 
 impl Default for WasmPdfOptions {
@@ -45,6 +52,8 @@ impl Default for WasmPdfOptions {
             tagged: true,
             standard: None,
             enable_links: true,
+            cmyk_profile_base64: None,
+            output_intent_name: None,
         }
     }
 }
@@ -94,14 +103,22 @@ pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> 
         Some(s) => parse_pdf_standard(s)?,
         None => PdfStandard::Default,
     };
+    let cmyk_profile = match parsed.cmyk_profile_base64.as_deref().map(str::trim) {
+        Some(b64) if !b64.is_empty() => Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("invalid base64 in cmyk_profile_base64: {e}"))?,
+        ),
+        _ => None,
+    };
     Ok(PdfOptions {
         title: parsed.title,
         lang: parsed.lang,
         tagged: parsed.tagged,
         standard,
         enable_links: parsed.enable_links,
-        cmyk_profile: None,
-        output_intent_name: None,
+        cmyk_profile,
+        output_intent_name: parsed.output_intent_name,
     })
 }
 
@@ -113,6 +130,7 @@ mod bindings {
 
     use super::{parse_font_role, parse_pdf_options_json};
     use crate::{
+        ENGINE_VERSION, IR_SCHEMA_VERSION,
         font::FontBundle,
         layout::paginate_document,
         prepare_document, render_html_to_pdf,
@@ -184,6 +202,18 @@ mod bindings {
         fn default() -> Self {
             Self::new()
         }
+    }
+
+    /// Return the `sorane-typeset` engine version string.
+    #[wasm_bindgen(js_name = engineVersion)]
+    pub fn engine_version_js() -> String {
+        ENGINE_VERSION.to_owned()
+    }
+
+    /// Return the stable `FragmentTree` IR schema version number.
+    #[wasm_bindgen(js_name = irSchemaVersion)]
+    pub fn ir_schema_version_js() -> u32 {
+        IR_SCHEMA_VERSION
     }
 
     /// Render HTML5 + optional extra CSS directly into deterministic PDF bytes.

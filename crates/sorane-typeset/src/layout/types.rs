@@ -961,6 +961,13 @@ pub(in crate::layout) fn eval_margin_box_spans(
 }
 
 pub(super) fn contains_replaced(tree: &LogicalBoxTree, box_id: BoxId) -> bool {
+    contains_replaced_depth(tree, box_id, 0)
+}
+
+fn contains_replaced_depth(tree: &LogicalBoxTree, box_id: BoxId, depth: usize) -> bool {
+    if depth >= 256 {
+        return false;
+    }
     let b = tree.get(box_id);
     if matches!(b.kind, BoxKind::Replaced(_)) {
         return true;
@@ -968,16 +975,21 @@ pub(super) fn contains_replaced(tree: &LogicalBoxTree, box_id: BoxId) -> bool {
     if b.kind.is_block_level() {
         return false;
     }
-    b.children.iter().any(|&cid| contains_replaced(tree, cid))
+    b.children
+        .iter()
+        .any(|&cid| contains_replaced_depth(tree, cid, depth + 1))
 }
 
 pub(super) fn collect_plain_text(tree: &LogicalBoxTree, box_id: BoxId) -> String {
     let mut out = String::new();
-    append_plain_text(tree, box_id, &mut out);
+    append_plain_text_depth(tree, box_id, &mut out, 0);
     out
 }
 
-pub(super) fn append_plain_text(tree: &LogicalBoxTree, box_id: BoxId, out: &mut String) {
+fn append_plain_text_depth(tree: &LogicalBoxTree, box_id: BoxId, out: &mut String, depth: usize) {
+    if depth >= 256 {
+        return;
+    }
     let b = tree.get(box_id);
     match &b.kind {
         BoxKind::Text(t) => out.push_str(t),
@@ -986,7 +998,7 @@ pub(super) fn append_plain_text(tree: &LogicalBoxTree, box_id: BoxId, out: &mut 
         BoxKind::Footnote | BoxKind::Sidenote | BoxKind::Generated { .. } => {}
         _ => {
             for &cid in &b.children {
-                append_plain_text(tree, cid, out);
+                append_plain_text_depth(tree, cid, out, depth + 1);
             }
         }
     }

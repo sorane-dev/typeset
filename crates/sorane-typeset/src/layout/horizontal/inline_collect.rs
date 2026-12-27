@@ -136,6 +136,20 @@ impl Paginator<'_> {
         out: &mut Vec<InlineSpan>,
         ctx: &InlineStyleCtx,
     ) {
+        if self.inline_collect_depth >= 96 {
+            return;
+        }
+        self.inline_collect_depth += 1;
+        self.collect_inline_spans_styled_inner(box_id, out, ctx);
+        self.inline_collect_depth -= 1;
+    }
+
+    fn collect_inline_spans_styled_inner(
+        &mut self,
+        box_id: BoxId,
+        out: &mut Vec<InlineSpan>,
+        ctx: &InlineStyleCtx,
+    ) {
         let b = self.tree.get(box_id).clone();
         if b.html_id.is_some() {
             self.record_anchor(&b);

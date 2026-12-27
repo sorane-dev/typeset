@@ -422,6 +422,9 @@ struct CompletedPage {
     page_counters: BTreeMap<String, Vec<i32>>,
 }
 
+const MAX_LAYOUT_DEPTH: usize = 64;
+const MAX_PAGES: usize = 10_000;
+
 struct Paginator<'a> {
     doc: &'a TypesetDocument,
     tree: &'a LogicalBoxTree,
@@ -445,7 +448,11 @@ struct Paginator<'a> {
     known_index_entries: &'a [IndexEntry],
     collected_index_entries: Vec<IndexEntry>,
     recorded_index_boxes: BTreeSet<BoxId>,
+    recorded_index_order: Vec<BoxId>,
     index_anchor_seq: usize,
+    speculative_depth: usize,
+    anchor_undo: Vec<(String, Option<AnchorTarget>)>,
+    anchor_text_undo: Vec<(String, Option<AnchorText>)>,
     prev_total_pages: usize,
     used_forward_refs: bool,
     pending_break: Option<BreakValue>,
@@ -457,6 +464,8 @@ struct Paginator<'a> {
     active_frames: Vec<ActiveContainerFrame>,
     right_inset_pt: f32,
     in_avoid_retry: bool,
+    layout_depth: usize,
+    pub(in crate::layout) inline_collect_depth: usize,
 }
 
 #[derive(Clone)]
@@ -469,10 +478,10 @@ struct PaginatorSnapshot {
     counter_depth: usize,
     diagnostics_len: usize,
     outlines_len: usize,
-    anchors: BTreeMap<String, AnchorTarget>,
-    collected_anchor_texts: BTreeMap<String, AnchorText>,
-    collected_index_entries: Vec<IndexEntry>,
-    recorded_index_boxes: BTreeSet<BoxId>,
+    anchor_undo_len: usize,
+    anchor_text_undo_len: usize,
+    collected_index_entries_len: usize,
+    recorded_index_order_len: usize,
     index_anchor_seq: usize,
     used_forward_refs: bool,
     pending_break: Option<BreakValue>,
@@ -563,7 +572,11 @@ impl<'a> Paginator<'a> {
             known_index_entries,
             collected_index_entries: Vec::new(),
             recorded_index_boxes: BTreeSet::new(),
+            recorded_index_order: Vec::new(),
             index_anchor_seq: 0,
+            speculative_depth: 0,
+            anchor_undo: Vec::new(),
+            anchor_text_undo: Vec::new(),
             prev_total_pages,
             used_forward_refs: false,
             pending_break: None,
@@ -575,11 +588,33 @@ impl<'a> Paginator<'a> {
             active_frames: Vec::new(),
             right_inset_pt: 0.0,
             in_avoid_retry: false,
+            layout_depth: 0,
+            inline_collect_depth: 0,
         }
     }
 
     pub(super) fn effective_content_w(&self) -> f32 {
         (self.current.content_w() - self.right_inset_pt).max(48.0)
+    }
+
+    fn set_anchor(&mut self, id: String, target: AnchorTarget, overwrite: bool) {
+        if !overwrite && self.anchors.contains_key(&id) {
+            return;
+        }
+        let prev = self.anchors.insert(id.clone(), target);
+        if self.speculative_depth > 0 {
+            self.anchor_undo.push((id, prev));
+        }
+    }
+
+    fn set_anchor_text(&mut self, id: String, text: AnchorText) {
+        if self.collected_anchor_texts.contains_key(&id) {
+            return;
+        }
+        let prev = self.collected_anchor_texts.insert(id.clone(), text);
+        if self.speculative_depth > 0 {
+            self.anchor_text_undo.push((id, prev));
+        }
     }
 
     pub(in crate::layout) fn next_footnote_seq(&mut self, stream: Option<&str>) -> usize {
@@ -631,7 +666,8 @@ impl<'a> Paginator<'a> {
         }
     }
 
-    fn snapshot(&self) -> PaginatorSnapshot {
+    fn begin_speculative(&mut self) -> PaginatorSnapshot {
+        self.speculative_depth += 1;
         PaginatorSnapshot {
             completed_len: self.completed.len(),
             current: self.current.clone(),
@@ -641,10 +677,10 @@ impl<'a> Paginator<'a> {
             counter_depth: self.counter_depth,
             diagnostics_len: self.diagnostics.len(),
             outlines_len: self.outlines.len(),
-            anchors: self.anchors.clone(),
-            collected_anchor_texts: self.collected_anchor_texts.clone(),
-            collected_index_entries: self.collected_index_entries.clone(),
-            recorded_index_boxes: self.recorded_index_boxes.clone(),
+            anchor_undo_len: self.anchor_undo.len(),
+            anchor_text_undo_len: self.anchor_text_undo.len(),
+            collected_index_entries_len: self.collected_index_entries.len(),
+            recorded_index_order_len: self.recorded_index_order.len(),
             index_anchor_seq: self.index_anchor_seq,
             used_forward_refs: self.used_forward_refs,
             pending_break: self.pending_break,
@@ -658,6 +694,14 @@ impl<'a> Paginator<'a> {
         }
     }
 
+    fn end_speculative(&mut self) {
+        self.speculative_depth = self.speculative_depth.saturating_sub(1);
+        if self.speculative_depth == 0 {
+            self.anchor_undo.clear();
+            self.anchor_text_undo.clear();
+        }
+    }
+
     fn restore(&mut self, snap: PaginatorSnapshot) {
         self.completed.truncate(snap.completed_len);
         self.current = snap.current;
@@ -667,10 +711,37 @@ impl<'a> Paginator<'a> {
         self.counter_depth = snap.counter_depth;
         self.diagnostics.truncate(snap.diagnostics_len);
         self.outlines.truncate(snap.outlines_len);
-        self.anchors = snap.anchors;
-        self.collected_anchor_texts = snap.collected_anchor_texts;
-        self.collected_index_entries = snap.collected_index_entries;
-        self.recorded_index_boxes = snap.recorded_index_boxes;
+        while self.anchor_undo.len() > snap.anchor_undo_len {
+            if let Some((key, prev)) = self.anchor_undo.pop() {
+                match prev {
+                    Some(v) => {
+                        self.anchors.insert(key, v);
+                    }
+                    None => {
+                        self.anchors.remove(&key);
+                    }
+                }
+            }
+        }
+        while self.anchor_text_undo.len() > snap.anchor_text_undo_len {
+            if let Some((key, prev)) = self.anchor_text_undo.pop() {
+                match prev {
+                    Some(v) => {
+                        self.collected_anchor_texts.insert(key, v);
+                    }
+                    None => {
+                        self.collected_anchor_texts.remove(&key);
+                    }
+                }
+            }
+        }
+        self.collected_index_entries
+            .truncate(snap.collected_index_entries_len);
+        while self.recorded_index_order.len() > snap.recorded_index_order_len {
+            if let Some(bid) = self.recorded_index_order.pop() {
+                self.recorded_index_boxes.remove(&bid);
+            }
+        }
         self.index_anchor_seq = snap.index_anchor_seq;
         self.used_forward_refs = snap.used_forward_refs;
         self.pending_break = snap.pending_break;
@@ -896,6 +967,9 @@ impl<'a> Paginator<'a> {
     }
 
     fn start_new_page(&mut self, next_page_name: Option<String>, is_blank: bool) {
+        if self.completed.len() >= MAX_PAGES {
+            return;
+        }
         self.close_active_frames_for_break();
 
         let next_phys = self.current.page_number + 1;
@@ -1144,11 +1218,15 @@ impl<'a> Paginator<'a> {
 
     fn record_anchor(&mut self, b: &LayoutBox) {
         if let Some(ref id) = b.html_id {
-            self.anchors.entry(id.clone()).or_insert(AnchorTarget {
-                page_index: self.current.page_number - 1,
-                display_page_number: self.current.display_page_number,
-                y_pt: self.current.cursor_y,
-            });
+            self.set_anchor(
+                id.clone(),
+                AnchorTarget {
+                    page_index: self.current.page_number - 1,
+                    display_page_number: self.current.display_page_number,
+                    y_pt: self.current.cursor_y,
+                },
+                false,
+            );
             self.capture_anchor_text(b);
         }
     }
@@ -1168,6 +1246,7 @@ impl<'a> Paginator<'a> {
         if !self.recorded_index_boxes.insert(b.id) {
             return;
         }
+        self.recorded_index_order.push(b.id);
         let term = if raw_term.trim().is_empty() {
             types::collect_plain_text(self.tree, b.id).trim().to_owned()
         } else {
@@ -1192,22 +1271,27 @@ impl<'a> Paginator<'a> {
             .map(str::to_owned)
             .unwrap_or_else(|| term.to_lowercase());
         let anchor_id = if let Some(ref id) = b.html_id {
-            self.anchors.entry(id.clone()).or_insert(AnchorTarget {
-                page_index: self.current.page_number - 1,
-                display_page_number: self.current.display_page_number,
-                y_pt: self.current.cursor_y,
-            });
-            id.clone()
-        } else {
-            self.index_anchor_seq += 1;
-            let id = format!("sorane-idx-{}", self.index_anchor_seq);
-            self.anchors.insert(
+            self.set_anchor(
                 id.clone(),
                 AnchorTarget {
                     page_index: self.current.page_number - 1,
                     display_page_number: self.current.display_page_number,
                     y_pt: self.current.cursor_y,
                 },
+                false,
+            );
+            id.clone()
+        } else {
+            self.index_anchor_seq += 1;
+            let id = format!("sorane-idx-{}", self.index_anchor_seq);
+            self.set_anchor(
+                id.clone(),
+                AnchorTarget {
+                    page_index: self.current.page_number - 1,
+                    display_page_number: self.current.display_page_number,
+                    y_pt: self.current.cursor_y,
+                },
+                true,
             );
             id
         };
@@ -1443,7 +1527,7 @@ impl<'a> Paginator<'a> {
             .next()
             .map(|c| c.to_string())
             .unwrap_or_default();
-        self.collected_anchor_texts.insert(
+        self.set_anchor_text(
             id.clone(),
             AnchorText {
                 content,
@@ -1475,13 +1559,14 @@ impl<'a> Paginator<'a> {
 
     fn update_anchor(&mut self, b: &LayoutBox) {
         if let Some(ref id) = b.html_id {
-            self.anchors.insert(
+            self.set_anchor(
                 id.clone(),
                 AnchorTarget {
                     page_index: self.current.page_number - 1,
                     display_page_number: self.current.display_page_number,
                     y_pt: self.current.cursor_y,
                 },
+                true,
             );
             for entry in &mut self.collected_index_entries {
                 if entry.anchor_id == *id {
@@ -1662,10 +1747,15 @@ impl<'a> Paginator<'a> {
     }
 
     fn layout_box(&mut self, box_id: BoxId, indent_pt: f32) {
+        if self.layout_depth >= MAX_LAYOUT_DEPTH || self.completed.len() >= MAX_PAGES {
+            return;
+        }
+        self.layout_depth += 1;
         let b = self.tree.get(box_id).clone();
         let counter_depth = self.enter_box_counters(&b);
         self.layout_box_scoped(&b, indent_pt);
         self.leave_box_counters(counter_depth);
+        self.layout_depth -= 1;
     }
 
     fn layout_box_scoped(&mut self, b: &LayoutBox, indent_pt: f32) {
@@ -1876,22 +1966,7 @@ impl<'a> Paginator<'a> {
             && b.kind.is_block_level();
 
         if should_guard_avoid {
-            let snap = self.snapshot();
-            let start_page = self.current.page_number;
-            let start_col = self.current.col_index;
-            self.layout_box_inner(b, indent_pt);
-            if self.current.page_number > start_page || self.current.col_index != start_col {
-                self.restore(snap);
-                if self.doc.reading_progression.is_vertical() {
-                    let pn = self.current.page_name.clone();
-                    self.start_new_page(pn, false);
-                } else {
-                    self.advance_column_or_page();
-                }
-                self.in_avoid_retry = true;
-                self.layout_box_inner(b, indent_pt);
-                self.in_avoid_retry = false;
-            }
+            self.layout_box_guarded(b, indent_pt);
         } else {
             self.layout_box_inner(b, indent_pt);
         }
@@ -1912,6 +1987,29 @@ impl<'a> Paginator<'a> {
 
         if changed_page_name {
             self.switch_page_name(prev_page_name);
+        }
+    }
+
+    #[inline(never)]
+    fn layout_box_guarded(&mut self, b: &LayoutBox, indent_pt: f32) {
+        let snap = self.begin_speculative();
+        let start_page = self.current.page_number;
+        let start_col = self.current.col_index;
+        self.layout_box_inner(b, indent_pt);
+        if self.current.page_number > start_page || self.current.col_index != start_col {
+            self.restore(snap);
+            self.end_speculative();
+            if self.doc.reading_progression.is_vertical() {
+                let pn = self.current.page_name.clone();
+                self.start_new_page(pn, false);
+            } else {
+                self.advance_column_or_page();
+            }
+            self.in_avoid_retry = true;
+            self.layout_box_inner(b, indent_pt);
+            self.in_avoid_retry = false;
+        } else {
+            self.end_speculative();
         }
     }
 
@@ -2197,7 +2295,7 @@ impl<'a> Paginator<'a> {
         rule: Option<(PaintColor, f32)>,
         indent_pt: f32,
     ) {
-        let base_snap = self.snapshot();
+        let base_snap = self.begin_speculative();
         let start_pages = self.completed.len();
         let start_y = self.current.cursor_y;
 
@@ -2216,6 +2314,7 @@ impl<'a> Paginator<'a> {
         let natural_end_y = self.current.col_max_y.max(self.current.cursor_y);
         let fits_one_page = self.completed.len() == start_pages;
         if !fits_one_page || natural_end_y <= start_y + 18.0 {
+            self.end_speculative();
             self.current.mark_col_progress();
             self.current.emit_column_rules();
             self.current.cursor_y = natural_end_y;
@@ -2254,6 +2353,7 @@ impl<'a> Paginator<'a> {
 
         // Final commit pass at the converged balanced column ceiling `hi`.
         self.restore(base_snap);
+        self.end_speculative();
         self.current.col_count = cols;
         self.current.col_gap_pt = gap;
         self.current.col_rule = rule;
