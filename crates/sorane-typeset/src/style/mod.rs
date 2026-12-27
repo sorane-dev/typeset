@@ -15,9 +15,10 @@ pub use page::{
 pub use types::{
     AlignItemsStyle, BoxDecorationBreak, BreakInside, BreakValue, ColumnSpan, ComputedStyle,
     Display, FlexDirectionStyle, FlexWrapStyle, FloatValue, FootnoteDisplay, FootnotePolicy,
-    HangingPunctuation, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim, PhysicalEdges,
-    PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign, TextAlignLast,
-    TextCombineUpright, TextOrientation, WritingMode,
+    HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
+    PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign,
+    TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim, TextWrap,
+    WritingMode,
 };
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.

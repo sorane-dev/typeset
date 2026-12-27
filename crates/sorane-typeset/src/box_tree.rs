@@ -71,6 +71,8 @@ pub enum BoxKind {
     RubyBase,
     /// Ruby annotation text (`rt`).
     RubyText,
+    /// Ruby text container (`rtc`) for secondary/dual-sided ruby annotations.
+    RubyTextContainer,
     /// Table container (`table`).
     Table,
     /// Table row group (`thead`, `tbody`, `tfoot`).
@@ -86,6 +88,8 @@ pub enum BoxKind {
     },
     /// GCPM floating footnote box (`float: footnote`).
     Footnote,
+    /// Outer-margin sidenote box (`float: sidenote`).
+    Sidenote,
     /// Non-fragmented Flexbox container (eligible for `taffy` sub-layout).
     FlexContainer,
     /// Non-fragmented Grid container (eligible for `taffy` sub-layout).
@@ -375,6 +379,8 @@ impl BoxBuilder<'_> {
 
                 let kind = if style.float == FloatValue::Footnote {
                     BoxKind::Footnote
+                } else if style.float == FloatValue::Sidenote {
+                    BoxKind::Sidenote
                 } else {
                     match el.tag.as_str() {
                         "table" => BoxKind::Table,
@@ -389,6 +395,7 @@ impl BoxBuilder<'_> {
                         "ruby" => BoxKind::Ruby,
                         "rb" => BoxKind::RubyBase,
                         "rt" => BoxKind::RubyText,
+                        "rtc" => BoxKind::RubyTextContainer,
                         _ => match style.display {
                             Display::Flex => BoxKind::FlexContainer,
                             Display::Grid => BoxKind::GridContainer,
@@ -506,7 +513,8 @@ impl BoxBuilder<'_> {
                     BoxKind::Block
                     | BoxKind::InlineBlock
                     | BoxKind::TableCell { .. }
-                    | BoxKind::Footnote => self.wrap_anonymous_blocks(raw_children, &style),
+                    | BoxKind::Footnote
+                    | BoxKind::Sidenote => self.wrap_anonymous_blocks(raw_children, &style),
                     BoxKind::Ruby => self.normalize_ruby_children(raw_children, &style),
                     _ => raw_children,
                 };
@@ -540,7 +548,10 @@ impl BoxBuilder<'_> {
         let mut out = Vec::with_capacity(raw_children.len());
         let mut pending_base = Vec::new();
         for cid in raw_children {
-            if matches!(self.boxes[cid.0].kind, BoxKind::RubyText) {
+            if matches!(
+                self.boxes[cid.0].kind,
+                BoxKind::RubyText | BoxKind::RubyTextContainer
+            ) {
                 if !pending_base.is_empty() {
                     let base_id = self.alloc(LayoutBox {
                         id: BoxId(0),

@@ -9,6 +9,7 @@ use base64::Engine as _;
 use crate::{
     box_tree::{BoxId, BoxKind, LayoutBox, ReplacedKind, TableSectionKind},
     css::{selector::PseudoElement, values::ContentValue},
+    font::OpenTypeFeature,
     inline::{ColorRgba, PaintColor, layout_inline_spans, parse_css_color},
     ja::parse_emphasis_mark,
     math::{
@@ -35,6 +36,7 @@ struct VerticalStyleCtx {
     bold: bool,
     mono: bool,
     font_family: Option<String>,
+    font_features: Vec<OpenTypeFeature>,
     emphasis: Option<char>,
     href: Option<String>,
     underline: bool,
@@ -52,6 +54,12 @@ impl VerticalStyleCtx {
         color: ColorRgba,
         out: &mut Vec<VerticalInlineItem>,
     ) {
+        let own_features = b.style.resolved_font_features();
+        let eff_features = if own_features.is_empty() {
+            &self.font_features
+        } else {
+            &own_features
+        };
         let mut emit = |slice: &str, combined: bool| {
             if slice.is_empty() {
                 return;
@@ -69,6 +77,24 @@ impl VerticalStyleCtx {
                     underline: self.underline,
                     line_through: self.line_through,
                     inline_bg: self.inline_bg,
+                }
+            } else if !eff_features.is_empty() {
+                VerticalInlineItem::StyledText {
+                    text: slice.into(),
+                    font_size_pt: fs,
+                    bold: self.bold,
+                    mono: self.mono,
+                    font_family: self.font_family.clone(),
+                    font_features: eff_features.clone(),
+                    color,
+                    orientation: b.style.text_orientation,
+                    emphasis: self.emphasis,
+                    href: self.href.clone(),
+                    footnote_call: None,
+                    underline: self.underline,
+                    line_through: self.line_through,
+                    inline_bg: self.inline_bg,
+                    letter_spacing_pt: self.letter_spacing_pt,
                 }
             } else {
                 VerticalInlineItem::Text {
@@ -121,8 +147,7 @@ impl VerticalStyleCtx {
 impl Paginator<'_> {
     // has_content also includes earlier bands on this page.
     fn vertical_band_started(&self) -> bool {
-        self.current.cursor_x + 0.001
-            < self.current.master.size.width_pt - self.current.master.margin_pt.right
+        self.current.vertical_band_started()
     }
 
     pub(super) fn advance_vertical_column(&mut self) {
@@ -133,7 +158,7 @@ impl Paginator<'_> {
         self.close_active_frames_for_break();
         let page = &mut self.current;
         page.grid.index += 1;
-        page.cursor_x = page.master.size.width_pt - page.master.margin_pt.right;
+        page.cursor_x = page.vertical_start_x();
         page.island_x = None;
         page.cursor_y = page.vertical_top();
         let y = page.vertical_top() - page.grid.gap * 0.5;
@@ -142,7 +167,7 @@ impl Paginator<'_> {
                 tag: SemanticTag::Artifact,
                 item: DrawItem::Line {
                     x1: page.page_content_x(),
-                    x2: page.cursor_x,
+                    x2: page.master.size.width_pt - page.master.margin_pt.right,
                     y1: y,
                     y2: y,
                     color: color.clone(),
@@ -197,7 +222,7 @@ impl Paginator<'_> {
                         .is_some_and(|nid| self.doc.dom.has_class(nid, "sorane-pagebreak"))
                     {
                         self.current.island_x = None;
-                        self.current.cursor_x -= 12.0;
+                        self.current.advance_vertical_cursor(12.0);
                     }
                 }
                 "p" | "dt" | "dd" | "figcaption" | "summary" | "li" => {
@@ -302,14 +327,14 @@ impl Paginator<'_> {
             },
         );
 
-        self.current.cursor_x -= pad_right;
+        self.current.advance_vertical_cursor(pad_right);
         for &cid in &b.children {
             self.layout_box(cid, inner_top_indent);
         }
-        self.current.cursor_x -= pad_left;
+        self.current.advance_vertical_cursor(pad_left);
 
         self.pop_container_frame();
-        self.current.cursor_x -= 8.0;
+        self.current.advance_vertical_cursor(8.0);
     }
 
     pub(super) fn layout_vertical_heading(&mut self, b: &LayoutBox, level: u8, top_indent_pt: f32) {
@@ -337,20 +362,28 @@ impl Paginator<'_> {
             }
         }
         let display_title = format!("{prefix}{plain_title}{suffix}");
-        let fs = match level {
-            1 => 18.0_f32,
-            2 => 14.0,
-            3 => 12.0,
-            _ => 10.5,
-        };
-        let mut items = Vec::new();
-        VerticalStyleCtx {
-            bold: true,
+        let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+        let heading_bold = b.style.font_weight >= 600;
+        let heading_color = b
+            .style
+            .color
+            .as_deref()
+            .and_then(parse_css_color)
+            .unwrap_or(ColorRgba::BLACK);
+        let base_ctx = VerticalStyleCtx {
+            bold: heading_bold,
             font_family: b.style.font_family.clone(),
+            font_features: b.style.resolved_font_features(),
             letter_spacing_pt: b.style.letter_spacing_pt,
             ..Default::default()
+        };
+        let mut items = Vec::new();
+        for &cid in &b.children {
+            self.collect_vertical_items(cid, &mut items, &base_ctx);
         }
-        .push_text(&display_title, b, fs, ColorRgba::BLACK, &mut items);
+        if items.is_empty() {
+            base_ctx.push_text(&display_title, b, fs, heading_color, &mut items);
+        }
         let max_h = (self.current.vertical_inline_h() - top_indent_pt).max(24.0);
         let lh_mult = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.65);
         let lines = layout_vertical_with_spacing(
@@ -382,11 +415,19 @@ impl Paginator<'_> {
 
         let tag = SemanticTag::Heading(level);
         self.emit_vertical_lines_paginated(&lines, &tag, top_indent_pt);
-        self.current.cursor_x -= match level {
+        let default_gap = match level {
             1 => 12.0,
             2 => 8.0,
             _ => 6.0,
         };
+        let after_gap = b
+            .style
+            .margin
+            .block_end
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(default_gap)
+            .clamp(0.0, 48.0);
+        self.current.advance_vertical_cursor(after_gap);
     }
 
     pub(super) fn layout_vertical_paragraph(
@@ -423,6 +464,7 @@ impl Paginator<'_> {
         let ctx = VerticalStyleCtx {
             bold,
             font_family: b.style.font_family.clone(),
+            font_features: b.style.resolved_font_features(),
             ..Default::default()
         };
         self.collect_vertical_items(b.id, &mut items, &ctx);
@@ -519,7 +561,7 @@ impl Paginator<'_> {
             }
         }
         if self.current.grid.lines.is_none() {
-            self.current.cursor_x -= 6.0;
+            self.current.advance_vertical_cursor(6.0);
         }
     }
 
@@ -580,6 +622,7 @@ impl Paginator<'_> {
             Some(c) => Some(c),
             None => chip_bg.or(ctx.inline_bg),
         };
+        let next_features = b.style.resolved_font_features();
         let next_ctx = VerticalStyleCtx {
             bold: next_bold,
             mono: next_mono,
@@ -588,6 +631,11 @@ impl Paginator<'_> {
                 .font_family
                 .clone()
                 .or_else(|| ctx.font_family.clone()),
+            font_features: if next_features.is_empty() {
+                ctx.font_features.clone()
+            } else {
+                next_features
+            },
             emphasis: cur_emph,
             href: next_href.clone(),
             underline: ctx.underline
@@ -675,6 +723,7 @@ impl Paginator<'_> {
         if matches!(b.kind, BoxKind::Ruby) {
             let mut bases = Vec::new();
             let mut readings = Vec::new();
+            let mut rtcs: Vec<(String, crate::style::RubyPosition)> = Vec::new();
             for &cid in &b.children {
                 let child = self.tree.get(cid);
                 if child.tag.as_deref() == Some("rp") {
@@ -684,11 +733,61 @@ impl Paginator<'_> {
                 if text.trim().is_empty() {
                     continue;
                 }
-                if matches!(child.kind, BoxKind::RubyText) {
-                    readings.push(text);
-                } else {
-                    bases.push(text);
+                match child.kind {
+                    BoxKind::RubyText => readings.push(text),
+                    BoxKind::RubyTextContainer => rtcs.push((text, child.style.ruby_position)),
+                    _ => bases.push(text),
                 }
+            }
+            if !rtcs.is_empty() {
+                let full_base = bases.concat();
+                let fs = b.style.font_size_pt.clamp(6.0, 36.0);
+                if !full_base.is_empty() {
+                    if !readings.is_empty() {
+                        let (sec_text, sec_pos) = rtcs.remove(0);
+                        out.push(VerticalInlineItem::DoubleRuby {
+                            base: full_base,
+                            ruby_text: readings.concat(),
+                            secondary_ruby_text: sec_text,
+                            font_size_pt: fs,
+                            bold: next_bold,
+                            color,
+                            ruby_position: b.style.ruby_position,
+                            secondary_ruby_position: sec_pos,
+                            ruby_align: b.style.ruby_align,
+                            href: next_href.clone(),
+                        });
+                    } else {
+                        let (pri_text, pri_pos) = rtcs.remove(0);
+                        if !rtcs.is_empty() {
+                            let (sec_text, sec_pos) = rtcs.remove(0);
+                            out.push(VerticalInlineItem::DoubleRuby {
+                                base: full_base,
+                                ruby_text: pri_text,
+                                secondary_ruby_text: sec_text,
+                                font_size_pt: fs,
+                                bold: next_bold,
+                                color,
+                                ruby_position: pri_pos,
+                                secondary_ruby_position: sec_pos,
+                                ruby_align: b.style.ruby_align,
+                                href: next_href.clone(),
+                            });
+                        } else {
+                            out.push(VerticalInlineItem::Ruby {
+                                base: full_base,
+                                ruby_text: pri_text,
+                                font_size_pt: fs,
+                                bold: next_bold,
+                                color,
+                                ruby_position: pri_pos,
+                                ruby_align: b.style.ruby_align,
+                                href: next_href.clone(),
+                            });
+                        }
+                    }
+                }
+                return;
             }
             // Preserve mono-ruby pairs. A single gloss spanning multiple
             // bases stays a group; never discard unpaired text.
@@ -764,7 +863,7 @@ impl Paginator<'_> {
                     }
                 }
             }
-            let col_center_x = self.current.cursor_x - pitch * 0.5;
+            let col_center_x = self.current.vertical_col_center_x(pitch);
             let top_y = self.current.vertical_top() + top_indent_pt;
             for run in &line.runs {
                 let rx = col_center_x + run.cross_offset_pt;
@@ -840,7 +939,7 @@ impl Paginator<'_> {
                     }
                 }
             }
-            self.current.cursor_x -= pitch;
+            self.current.advance_vertical_cursor(pitch);
             self.current.has_content = true;
         }
     }
@@ -853,8 +952,18 @@ impl Paginator<'_> {
         if band_w > self.current.remaining_block_w() && self.current.has_content {
             self.advance_vertical_column();
         }
-        let band_x = (self.current.cursor_x - band_w).max(self.current.content_x());
-        self.current.cursor_x = band_x - 8.0;
+        let band_x = if self.current.vertical_lr {
+            let max_x =
+                (self.current.master.size.width_pt - self.current.master.margin_pt.right - band_w)
+                    .max(self.current.content_x());
+            let bx = self.current.cursor_x.min(max_x);
+            self.current.cursor_x = bx + band_w + 8.0;
+            bx
+        } else {
+            let bx = (self.current.cursor_x - band_w).max(self.current.content_x());
+            self.current.cursor_x = bx - 8.0;
+            bx
+        };
         self.current.island_x = Some(band_x);
         self.current.island_w = band_w;
         self.current.island_y = self.current.vertical_top();

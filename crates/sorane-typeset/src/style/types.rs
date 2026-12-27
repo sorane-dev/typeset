@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::{
     css::values::{ContentValue, CounterOp, LengthPercentage, StringSetEntry},
     dom::NodeId,
+    font::{OpenTypeFeature, canonicalize_features},
 };
 
 /// Writing mode controlling logical-to-physical axis projection.
@@ -70,6 +71,72 @@ pub enum LineBreak {
     Anywhere,
 }
 
+/// CSS Text 4 `text-spacing-trim` policy for fullwidth CJK punctuation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextSpacingTrim {
+    /// Default JLREQ consecutive punctuation compression and line-start opening bracket trim (`normal`).
+    #[default]
+    Normal,
+    /// Preserve fullwidth punctuation without trimming (`space-all`).
+    SpaceAll,
+    /// Preserve fullwidth at line start, while compressing consecutive punctuation (`space-first`).
+    SpaceFirst,
+    /// Always trim line-start opening brackets and consecutive punctuation (`trim-start`).
+    TrimStart,
+}
+
+/// CSS Text 4 `text-autospace` policy for automatic CJK-Latin / CJK-numeric spacing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextAutospace {
+    /// Automatically insert quarter-em spacing between CJK ideographs and ASCII letters/digits (`normal`).
+    #[default]
+    Normal,
+    /// Disable automatic CJK-Latin and CJK-numeric spacing (`no-autospace`).
+    NoAutospace,
+    /// Space only between CJK ideographs and ASCII alphabetic letters (`ideograph-alpha`).
+    IdeographAlpha,
+    /// Space only between CJK ideographs and ASCII digits (`ideograph-numeric`).
+    IdeographNumeric,
+}
+
+impl TextAutospace {
+    /// Return whether automatic spacing applies between a CJK ideograph and an ASCII character `other`.
+    pub fn spaces_ideograph_and(self, other: char) -> bool {
+        match self {
+            Self::Normal => other.is_ascii_alphanumeric(),
+            Self::NoAutospace => false,
+            Self::IdeographAlpha => other.is_ascii_alphabetic(),
+            Self::IdeographNumeric => other.is_ascii_digit(),
+        }
+    }
+}
+
+/// CSS Text 4 `text-wrap` / `text-wrap-style` paragraph line-breaking policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextWrap {
+    /// Default greedy line wrapping (`wrap` / `auto`, preserves exact legislation compatibility).
+    #[default]
+    Wrap,
+    /// Paragraph-wide Knuth-Plass optimal line breaking (`pretty`).
+    Pretty,
+    /// Balanced line lengths minimizing raggedness while preserving minimum line count (`balance`).
+    Balance,
+    /// Disable soft line wrapping (`nowrap`).
+    NoWrap,
+}
+
+/// CSS Text 3 `hyphens` policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum Hyphens {
+    /// Suppress automatic and soft-hyphenation breaks (`none`).
+    None,
+    /// Break only at explicit hyphens and soft hyphens `&shy;` (`manual`, default).
+    #[default]
+    Manual,
+    /// Automatic language-aware Liang hyphenation plus `&shy;` (`auto`).
+    Auto,
+}
+
 /// Hanging punctuation policy (`hanging-punctuation`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum HangingPunctuation {
@@ -84,6 +151,40 @@ pub enum HangingPunctuation {
     Last,
     /// Force end punctuation to hang (`force-end`).
     ForceEnd,
+    /// Hang opening punctuation at line start AND allow end punctuation to hang (`first allow-end`).
+    FirstAllowEnd,
+    /// Hang opening punctuation at line start AND force end punctuation to hang (`first force-end`).
+    FirstForceEnd,
+    /// Hang opening punctuation at line start AND closing punctuation at block end (`first last`).
+    FirstLast,
+}
+
+impl HangingPunctuation {
+    /// Returns `true` if opening punctuation may hang at inline start (`first`).
+    pub const fn hangs_first(self) -> bool {
+        matches!(
+            self,
+            Self::First | Self::FirstAllowEnd | Self::FirstForceEnd | Self::FirstLast
+        )
+    }
+
+    /// Returns `true` if end punctuation may hang (`allow-end` / `force-end`).
+    pub const fn hangs_end(self) -> bool {
+        matches!(
+            self,
+            Self::AllowEnd | Self::ForceEnd | Self::FirstAllowEnd | Self::FirstForceEnd
+        )
+    }
+
+    /// Returns `true` if end punctuation is forced to hang (`force-end`).
+    pub const fn forces_end(self) -> bool {
+        matches!(self, Self::ForceEnd | Self::FirstForceEnd)
+    }
+
+    /// Returns `true` if closing punctuation may hang at last line end (`last`).
+    pub const fn hangs_last(self) -> bool {
+        matches!(self, Self::Last | Self::FirstLast)
+    }
 }
 
 /// Container block margin trimming policy (`margin-trim`).
@@ -237,6 +338,8 @@ pub enum FloatValue {
     Bottom,
     /// GCPM footnote float (`footnote`).
     Footnote,
+    /// Margin sidenote float (`sidenote` / `margin-note`).
+    Sidenote,
     /// Logical block-start float (`block-start`).
     BlockStart,
     /// Logical block-end float (`block-end`).
@@ -446,8 +549,16 @@ pub struct ComputedStyle {
     pub text_emphasis: Option<String>,
     /// Line-break strictness (JLREQ).
     pub line_break: LineBreak,
-    /// Preserve full-width punctuation in vertical paragraphs (text-spacing-trim: space-all).
+    /// Preserve full-width punctuation in vertical paragraphs (`text-spacing-trim: space-all`).
     pub space_all: bool,
+    /// CSS Text 4 `text-spacing-trim` policy (`normal`, `space-all`, `space-first`, `trim-start`).
+    pub text_spacing_trim: TextSpacingTrim,
+    /// CSS Text 4 `text-autospace` policy (`normal`, `no-autospace`, `ideograph-alpha`, `ideograph-numeric`).
+    pub text_autospace: TextAutospace,
+    /// CSS Text 4 `text-wrap` / `text-wrap-style` policy (`wrap`, `pretty`, `balance`, `nowrap`).
+    pub text_wrap: TextWrap,
+    /// CSS Text 3 `hyphens` policy (`none`, `manual`, `auto`).
+    pub hyphens: Hyphens,
     /// Hanging punctuation rule.
     pub hanging_punctuation: HangingPunctuation,
     /// Ruby placement.
@@ -463,6 +574,10 @@ pub struct ComputedStyle {
     pub font_style: String,
     /// Font family stack string.
     pub font_family: Option<String>,
+    /// OpenType features derived from `font-variant-*` descriptors.
+    pub font_variant_features: Vec<OpenTypeFeature>,
+    /// Explicit OpenType features from `font-feature-settings` (takes precedence over `font-variant-*`).
+    pub font_feature_settings: Vec<OpenTypeFeature>,
     /// Line height multiplier or raw length string.
     pub line_height: Option<String>,
     /// Inline text alignment.
@@ -591,6 +706,10 @@ impl Default for ComputedStyle {
             text_emphasis: None,
             line_break: LineBreak::Auto,
             space_all: false,
+            text_spacing_trim: TextSpacingTrim::Normal,
+            text_autospace: TextAutospace::Normal,
+            text_wrap: TextWrap::Wrap,
+            hyphens: Hyphens::Manual,
             hanging_punctuation: HangingPunctuation::None,
             ruby_position: RubyPosition::Over,
             ruby_align: RubyAlign::SpaceAround,
@@ -598,6 +717,8 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_style: "normal".to_owned(),
             font_family: None,
+            font_variant_features: Vec::new(),
+            font_feature_settings: Vec::new(),
             line_height: None,
             text_align: TextAlign::Start,
             text_align_last: TextAlignLast::Auto,
@@ -660,6 +781,19 @@ impl Default for ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Merge `font-variant-*` and `font-feature-settings` into a canonical OpenType feature list
+    /// where explicit `font-feature-settings` takes precedence per CSS Fonts Level 3/4.
+    pub fn resolved_font_features(&self) -> Vec<OpenTypeFeature> {
+        if self.font_variant_features.is_empty() && self.font_feature_settings.is_empty() {
+            return Vec::new();
+        }
+        let mut combined =
+            Vec::with_capacity(self.font_variant_features.len() + self.font_feature_settings.len());
+        combined.extend_from_slice(&self.font_variant_features);
+        combined.extend_from_slice(&self.font_feature_settings);
+        canonicalize_features(&combined)
+    }
+
     pub(super) fn inherit_from(parent: &Self) -> Self {
         Self {
             writing_mode: parent.writing_mode,
@@ -668,6 +802,10 @@ impl ComputedStyle {
             text_emphasis: parent.text_emphasis.clone(),
             line_break: parent.line_break,
             space_all: parent.space_all,
+            text_spacing_trim: parent.text_spacing_trim,
+            text_autospace: parent.text_autospace,
+            text_wrap: parent.text_wrap,
+            hyphens: parent.hyphens,
             hanging_punctuation: parent.hanging_punctuation,
             ruby_position: parent.ruby_position,
             ruby_align: parent.ruby_align,
@@ -675,6 +813,8 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_style: parent.font_style.clone(),
             font_family: parent.font_family.clone(),
+            font_variant_features: parent.font_variant_features.clone(),
+            font_feature_settings: parent.font_feature_settings.clone(),
             line_height: parent.line_height.clone(),
             text_align: parent.text_align,
             text_align_last: parent.text_align_last,

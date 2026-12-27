@@ -95,6 +95,7 @@ struct ActivePage {
     master: ResolvedPageMaster,
     cursor_y: f32,
     cursor_x: f32,
+    vertical_lr: bool,
     island_x: Option<f32>,
     island_w: f32,
     island_y: f32,
@@ -113,6 +114,8 @@ struct ActivePage {
     footnote_area_h: f32,
     bottom_floats: Vec<PreparedPageFloat>,
     bottom_float_h: f32,
+    sidenote_next_y_left: f32,
+    sidenote_next_y_right: f32,
     has_content: bool,
 }
 
@@ -201,8 +204,44 @@ impl ActivePage {
             .max(0.0)
     }
 
+    fn vertical_start_x(&self) -> f32 {
+        if self.vertical_lr {
+            self.master.margin_pt.left
+        } else {
+            self.master.size.width_pt - self.master.margin_pt.right
+        }
+    }
+
+    fn vertical_band_started(&self) -> bool {
+        if self.vertical_lr {
+            self.cursor_x > self.master.margin_pt.left + 0.001
+        } else {
+            self.cursor_x + 0.001 < self.master.size.width_pt - self.master.margin_pt.right
+        }
+    }
+
+    fn advance_vertical_cursor(&mut self, delta: f32) {
+        if self.vertical_lr {
+            self.cursor_x += delta;
+        } else {
+            self.cursor_x -= delta;
+        }
+    }
+
+    fn vertical_col_center_x(&self, pitch: f32) -> f32 {
+        if self.vertical_lr {
+            self.cursor_x + pitch * 0.5
+        } else {
+            self.cursor_x - pitch * 0.5
+        }
+    }
+
     fn remaining_block_w(&self) -> f32 {
-        (self.cursor_x - self.page_content_x()).max(0.0)
+        if self.vertical_lr {
+            (self.master.size.width_pt - self.master.margin_pt.right - self.cursor_x).max(0.0)
+        } else {
+            (self.cursor_x - self.page_content_x()).max(0.0)
+        }
     }
 
     fn band_geometry(&self) -> (u8, f32) {
@@ -392,9 +431,14 @@ impl<'a> Paginator<'a> {
         prev_total_pages: usize,
     ) -> Self {
         let rtl_progression = doc.reading_progression == WritingMode::VerticalRl;
+        let vertical_lr = doc.reading_progression == WritingMode::VerticalLr;
         let master = doc.page_masters.resolve(None, 1, false, rtl_progression);
         let cursor_y = master.margin_pt.top;
-        let cursor_x = master.size.width_pt - master.margin_pt.right;
+        let cursor_x = if vertical_lr {
+            master.margin_pt.left
+        } else {
+            master.size.width_pt - master.margin_pt.right
+        };
         let counter_styles = CounterStyleRegistry::from_rules(&doc.stylesheet.counter_styles);
         #[cfg(feature = "svg")]
         let usvg_fontdb = fonts.build_usvg_fontdb();
@@ -416,6 +460,7 @@ impl<'a> Paginator<'a> {
                 master,
                 cursor_y,
                 cursor_x,
+                vertical_lr,
                 island_x: None,
                 island_w: 0.0,
                 island_y: cursor_y,
@@ -435,6 +480,8 @@ impl<'a> Paginator<'a> {
                 footnote_area_h: 0.0,
                 bottom_floats: Vec::new(),
                 bottom_float_h: 0.0,
+                sidenote_next_y_left: cursor_y,
+                sidenote_next_y_right: cursor_y,
                 has_content: false,
             },
             running_strings: BTreeMap::new(),
@@ -594,7 +641,11 @@ impl<'a> Paginator<'a> {
                 start_x,
                 top_indent_pt,
             } => {
-                let raw_w = *start_x - self.current.cursor_x;
+                let raw_w = if self.current.vertical_lr {
+                    self.current.cursor_x - *start_x
+                } else {
+                    *start_x - self.current.cursor_x
+                };
                 if !is_last_fragment && raw_w <= 0.5 {
                     return;
                 }
@@ -606,7 +657,11 @@ impl<'a> Paginator<'a> {
                 } else {
                     raw_w.max(8.0)
                 };
-                let x = *start_x - w;
+                let x = if self.current.vertical_lr {
+                    *start_x
+                } else {
+                    *start_x - w
+                };
                 let y = self.current.vertical_top() + *top_indent_pt;
                 let h = (self.current.vertical_inline_h() - *top_indent_pt).max(24.0);
                 let radius = if (frame.is_first_fragment && is_last_fragment)
@@ -632,12 +687,17 @@ impl<'a> Paginator<'a> {
                     );
                 }
                 if let Some((ref bar_color, bar_w)) = frame.spec.accent_bar {
+                    let bar_x = if self.current.vertical_lr {
+                        *start_x + bar_w * 0.5
+                    } else {
+                        *start_x - bar_w * 0.5
+                    };
                     self.current.items.push(TaggedDrawItem {
                         tag: frame.spec.tag.clone(),
                         item: DrawItem::Line {
-                            x1: *start_x - bar_w * 0.5,
+                            x1: bar_x,
                             y1: y,
-                            x2: *start_x - bar_w * 0.5,
+                            x2: bar_x,
                             y2: y + h,
                             color: bar_color.clone(),
                             width_pt: bar_w,
@@ -677,7 +737,7 @@ impl<'a> Paginator<'a> {
                 }
                 ActiveContainerAxis::Vertical { start_x, .. } => {
                     *start_x = self.current.cursor_x;
-                    self.current.cursor_x -= 6.0;
+                    self.current.advance_vertical_cursor(6.0);
                 }
             }
         }
@@ -694,8 +754,13 @@ impl<'a> Paginator<'a> {
             is_blank,
             self.rtl_progression,
         );
+        let vertical_lr = self.current.vertical_lr;
         let next_y = next_master.margin_pt.top;
-        let next_x = next_master.size.width_pt - next_master.margin_pt.right;
+        let next_x = if vertical_lr {
+            next_master.margin_pt.left
+        } else {
+            next_master.size.width_pt - next_master.margin_pt.right
+        };
 
         let seeded_strings = self
             .running_strings
@@ -735,6 +800,7 @@ impl<'a> Paginator<'a> {
                 master: next_master,
                 cursor_y: next_y,
                 cursor_x: next_x,
+                vertical_lr,
                 island_x: None,
                 island_w: 0.0,
                 island_y: next_y,
@@ -753,6 +819,8 @@ impl<'a> Paginator<'a> {
                 footnote_area_h: 0.0,
                 bottom_floats: Vec::new(),
                 bottom_float_h: 0.0,
+                sidenote_next_y_left: next_y,
+                sidenote_next_y_right: next_y,
                 has_content: false,
             },
         );
@@ -866,11 +934,13 @@ impl<'a> Paginator<'a> {
             );
             self.current.page_name = target_page_name.clone();
             self.current.cursor_y = master.margin_pt.top;
-            self.current.cursor_x = master.size.width_pt - master.margin_pt.right;
             self.current.col_top_y = master.margin_pt.top;
             self.current.col_max_y = master.margin_pt.top;
+            self.current.sidenote_next_y_left = master.margin_pt.top;
+            self.current.sidenote_next_y_right = master.margin_pt.top;
             self.current.island_x = None;
             self.current.master = master;
+            self.current.cursor_x = self.current.vertical_start_x();
         }
         // Satisfy LTR (:right = odd, :left = even) or RTL (:left = odd, :right = even) parity.
         let is_right_page = if self.rtl_progression {
@@ -907,11 +977,13 @@ impl<'a> Paginator<'a> {
             );
             self.current.page_name = next_name;
             self.current.cursor_y = master.margin_pt.top;
-            self.current.cursor_x = master.size.width_pt - master.margin_pt.right;
             self.current.col_top_y = master.margin_pt.top;
             self.current.col_max_y = master.margin_pt.top;
+            self.current.sidenote_next_y_left = master.margin_pt.top;
+            self.current.sidenote_next_y_right = master.margin_pt.top;
             self.current.island_x = None;
             self.current.master = master;
+            self.current.cursor_x = self.current.vertical_start_x();
         }
     }
 
@@ -1366,6 +1438,18 @@ impl<'a> Paginator<'a> {
             }
             BoxKind::Table => {
                 self.layout_table(b, indent_pt);
+            }
+            BoxKind::Sidenote => {
+                self.footnote_seq += 1;
+                let seq = self.footnote_seq;
+                let anchor_y = self.current.cursor_y;
+                if let Some(fallback) = self.place_sidenote(seq, b.id, anchor_y) {
+                    if fallback.height_pt <= self.current.remaining_h() {
+                        self.current.push_footnote(fallback);
+                    } else {
+                        self.deferred_footnotes.push(fallback);
+                    }
+                }
             }
             _ => match tag {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {

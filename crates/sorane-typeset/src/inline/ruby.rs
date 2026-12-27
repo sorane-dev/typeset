@@ -5,7 +5,7 @@
 use serde::Serialize;
 
 use crate::{
-    font::{FontBundle, FontId, ShapedGlyph},
+    font::{FontBundle, FontId, OpenTypeFeature, ShapedGlyph, canonicalize_features},
     style::{RubyAlign, RubyPosition},
 };
 
@@ -79,6 +79,7 @@ pub struct HorizontalRubyBox {
 struct RubyPartStyle<'a> {
     font_size_pt: f32,
     font_family: Option<&'a str>,
+    font_features: &'a [OpenTypeFeature],
     bold: bool,
     italic: bool,
     mono: bool,
@@ -103,7 +104,8 @@ fn shape_ruby_part(
         style.mono,
         fonts,
     ) {
-        let mut shaped = fonts.shape_run(fid, seg, style.font_size_pt);
+        let mut shaped =
+            fonts.shape_run_with_features(fid, seg, style.font_size_pt, style.font_features);
         let adv = apply_letter_spacing(
             &mut shaped.glyphs,
             shaped.advance_pt,
@@ -233,11 +235,17 @@ pub fn layout_horizontal_ruby(
         .clone()
         .unwrap_or(PaintColor::Rgba(ruby.ruby_color));
 
+    let mut ruby_features = Vec::with_capacity(span.font_features.len() + 1);
+    ruby_features.push(OpenTypeFeature::new(*b"ruby", 1));
+    ruby_features.extend_from_slice(&span.font_features);
+    let ruby_features = canonicalize_features(&ruby_features);
+
     let (mut base_runs, base_w, base_ascent, base_descent) = shape_ruby_part(
         &ruby.base_text,
         &RubyPartStyle {
             font_size_pt: base_fs,
             font_family: span.font_family.as_deref(),
+            font_features: &span.font_features,
             bold: span.bold,
             italic: span.italic,
             mono: span.mono,
@@ -251,6 +259,7 @@ pub fn layout_horizontal_ruby(
         &RubyPartStyle {
             font_size_pt: ruby_fs,
             font_family: span.font_family.as_deref(),
+            font_features: &ruby_features,
             bold: false,
             italic: false,
             mono: false,
@@ -299,4 +308,188 @@ pub fn layout_horizontal_ruby(
         position: ruby.position,
         align: ruby.align,
     }
+}
+
+/// Lay out a horizontal double-sided ruby box (`<ruby>` with both over and under annotations,
+/// e.g. `<ruby><rb>漢字</rb><rt>かんじ</rt><rtc style="ruby-position: under"><rt>Kanji</rt></rtc></ruby>`).
+///
+/// Both primary and secondary annotation runs are positioned into `ruby_runs` with their
+/// respective vertical offsets (`y_offset_pt < 0` above baseline, `> 0` below baseline) and
+/// both `ascent_pt` and `descent_pt` are expanded so neither tier collides with neighboring lines.
+pub fn layout_horizontal_double_ruby(
+    primary: &InlineRuby,
+    secondary: &InlineRuby,
+    span: &InlineSpan,
+    fonts: &FontBundle,
+) -> HorizontalRubyBox {
+    let base_fs = span.font_size_pt.max(4.0);
+    let ruby_fs = (base_fs * 0.5).max(4.5);
+    let base_paint = span.effective_paint();
+    let pri_paint = primary
+        .ruby_paint
+        .clone()
+        .unwrap_or(PaintColor::Rgba(primary.ruby_color));
+    let sec_paint = secondary
+        .ruby_paint
+        .clone()
+        .unwrap_or(PaintColor::Rgba(secondary.ruby_color));
+
+    let mut ruby_features = Vec::with_capacity(span.font_features.len() + 1);
+    ruby_features.push(OpenTypeFeature::new(*b"ruby", 1));
+    ruby_features.extend_from_slice(&span.font_features);
+    let ruby_features = canonicalize_features(&ruby_features);
+
+    let (mut base_runs, base_w, base_ascent, base_descent) = shape_ruby_part(
+        &primary.base_text,
+        &RubyPartStyle {
+            font_size_pt: base_fs,
+            font_family: span.font_family.as_deref(),
+            font_features: &span.font_features,
+            bold: span.bold,
+            italic: span.italic,
+            mono: span.mono,
+            color: &base_paint,
+            letter_spacing_pt: span.letter_spacing_pt,
+        },
+        fonts,
+    );
+    let (mut pri_runs, pri_w, pri_ascent, pri_descent) = shape_ruby_part(
+        &primary.ruby_text,
+        &RubyPartStyle {
+            font_size_pt: ruby_fs,
+            font_family: span.font_family.as_deref(),
+            font_features: &ruby_features,
+            bold: false,
+            italic: false,
+            mono: false,
+            color: &pri_paint,
+            letter_spacing_pt: 0.0,
+        },
+        fonts,
+    );
+    let (mut sec_runs, sec_w, sec_ascent, sec_descent) = shape_ruby_part(
+        &secondary.ruby_text,
+        &RubyPartStyle {
+            font_size_pt: ruby_fs,
+            font_family: span.font_family.as_deref(),
+            font_features: &ruby_features,
+            bold: false,
+            italic: false,
+            mono: false,
+            color: &sec_paint,
+            letter_spacing_pt: 0.0,
+        },
+        fonts,
+    );
+
+    let box_w = base_w.max(pri_w).max(sec_w);
+    let base_align = if base_w < box_w {
+        RubyAlign::SpaceAround
+    } else {
+        RubyAlign::Start
+    };
+    let (base_start_x_pt, base_width_pt) = distribute_ruby_runs(&mut base_runs, box_w, base_align);
+    let (ruby_start_x_pt, ruby_width_pt) =
+        distribute_ruby_runs(&mut pri_runs, box_w, primary.align);
+    let _ = distribute_ruby_runs(&mut sec_runs, box_w, secondary.align);
+
+    let gap = (base_fs * 0.08).max(0.6);
+    let mut ascent_pt = base_ascent;
+    let mut descent_pt = base_descent;
+
+    let place_tier = |runs: &mut [HorizontalRubyRun],
+                      pos: RubyPosition,
+                      r_asc: f32,
+                      r_desc: f32,
+                      ascent_pt: &mut f32,
+                      descent_pt: &mut f32| {
+        let y = match pos {
+            RubyPosition::Over => {
+                let y = -(*ascent_pt + gap + r_desc);
+                *ascent_pt += gap + r_desc + r_asc;
+                y
+            }
+            RubyPosition::Under => {
+                let y = *descent_pt + gap + r_asc;
+                *descent_pt += gap + r_asc + r_desc;
+                y
+            }
+        };
+        for rr in runs {
+            rr.y_offset_pt = y;
+        }
+    };
+
+    place_tier(
+        &mut pri_runs,
+        primary.position,
+        pri_ascent,
+        pri_descent,
+        &mut ascent_pt,
+        &mut descent_pt,
+    );
+    let sec_pos = if secondary.position == primary.position {
+        match primary.position {
+            RubyPosition::Over => RubyPosition::Under,
+            RubyPosition::Under => RubyPosition::Over,
+        }
+    } else {
+        secondary.position
+    };
+    place_tier(
+        &mut sec_runs,
+        sec_pos,
+        sec_ascent,
+        sec_descent,
+        &mut ascent_pt,
+        &mut descent_pt,
+    );
+
+    pri_runs.extend(sec_runs);
+
+    HorizontalRubyBox {
+        base_runs,
+        ruby_runs: pri_runs,
+        width_pt: box_w,
+        ascent_pt,
+        descent_pt,
+        base_start_x_pt,
+        base_width_pt,
+        ruby_start_x_pt,
+        ruby_width_pt,
+        position: primary.position,
+        align: primary.align,
+    }
+}
+
+/// Split a multi-character group/jukugo ruby pair `(base, ruby)` into grapheme-aligned
+/// `(sub_base, sub_ruby)` chunks so long ruby annotations can break cleanly across line boundaries.
+///
+/// Each base grapheme receives a deterministic proportional slice of the ruby graphemes (always
+/// preserving every base and ruby character without loss). Returns a single-element vector when
+/// splitting is not applicable (`base` has fewer than 2 graphemes or `ruby` is empty).
+pub fn split_group_ruby_graphemes(base: &str, ruby: &str) -> Vec<(String, String)> {
+    let seg = icu_segmenter::GraphemeClusterSegmenter::new();
+    let base_bounds: Vec<usize> = seg.segment_str(base).collect();
+    let ruby_bounds: Vec<usize> = seg.segment_str(ruby).collect();
+    let n_base = base_bounds.len().saturating_sub(1);
+    let n_ruby = ruby_bounds.len().saturating_sub(1);
+    if n_base < 2 || n_ruby == 0 {
+        return vec![(base.to_owned(), ruby.to_owned())];
+    }
+    let mut out = Vec::with_capacity(n_base);
+    let mut prev_r = 0usize;
+    for i in 0..n_base {
+        let b_slice = &base[base_bounds[i]..base_bounds[i + 1]];
+        let next_r = if i + 1 == n_base {
+            n_ruby
+        } else {
+            ((i + 1) * n_ruby + n_base / 2) / n_base
+        };
+        let next_r = next_r.clamp(prev_r, n_ruby);
+        let r_slice = &ruby[ruby_bounds[prev_r]..ruby_bounds[next_r]];
+        prev_r = next_r;
+        out.push((b_slice.to_owned(), r_slice.to_owned()));
+    }
+    out
 }

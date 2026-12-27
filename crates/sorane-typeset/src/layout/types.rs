@@ -879,7 +879,7 @@ pub(super) fn append_plain_text(tree: &LogicalBoxTree, box_id: BoxId, out: &mut 
         BoxKind::Text(t) => out.push_str(t),
         BoxKind::LineBreak => out.push('\n'),
         BoxKind::Replaced(ReplacedKind::MathMl { xml }) => out.push_str(&strip_xml_tags(xml)),
-        BoxKind::Footnote | BoxKind::Generated { .. } => {}
+        BoxKind::Footnote | BoxKind::Sidenote | BoxKind::Generated { .. } => {}
         _ => {
             for &cid in &b.children {
                 append_plain_text(tree, cid, out);

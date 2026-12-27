@@ -3,18 +3,25 @@
 //! Horizontal inline layout with UAX #14 line wrapping via `icu_segmenter`.
 
 mod color;
+mod optimal;
 mod ruby;
 
 use icu_segmenter::LineSegmenter;
 use serde::Serialize;
 
 pub use color::{ColorRgba, PaintColor, parse_css_color, parse_css_paint_color};
-pub use ruby::{HorizontalRubyBox, HorizontalRubyRun, InlineRuby, layout_horizontal_ruby};
+pub use ruby::{
+    HorizontalRubyBox, HorizontalRubyRun, InlineRuby, layout_horizontal_double_ruby,
+    layout_horizontal_ruby, split_group_ruby_graphemes,
+};
 
 use crate::{
     box_tree::BoxId,
-    font::{FontBundle, FontId, ShapedGlyph},
-    style::{LineBreak, TextAlign, TextAlignLast},
+    font::{FontBundle, FontId, OpenTypeFeature, ShapedGlyph},
+    style::{
+        HangingPunctuation, Hyphens, LineBreak, TextAlign, TextAlignLast, TextAutospace,
+        TextSpacingTrim, TextWrap,
+    },
 };
 
 /// One styled inline text span fed into the horizontal line breaker.
@@ -32,6 +39,9 @@ pub struct InlineSpan {
     pub mono: bool,
     /// Optional CSS `font-family` priority list override.
     pub font_family: Option<String>,
+    /// Resolved OpenType features (`font-variant-*` merged with `font-feature-settings`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_features: Vec<OpenTypeFeature>,
     /// Foreground sRGBA color fallback.
     pub color: ColorRgba,
     /// Optional print-aware paint color (`DeviceCMYK` / `Separation` spot).
@@ -66,6 +76,8 @@ pub struct InlineSpan {
     pub inline_math: Option<crate::math::MathNode>,
     /// Optional horizontal 2-tier ruby annotation (`<ruby>`).
     pub inline_ruby: Option<InlineRuby>,
+    /// Optional secondary (opposite-side) ruby annotation (`<rtc>`).
+    pub secondary_ruby: Option<InlineRuby>,
 }
 
 impl InlineSpan {
@@ -84,6 +96,7 @@ impl InlineSpan {
             italic: false,
             mono,
             font_family: None,
+            font_features: Vec::new(),
             color,
             paint: None,
             href: None,
@@ -101,6 +114,7 @@ impl InlineSpan {
             leader_pattern: None,
             inline_math: None,
             inline_ruby: None,
+            secondary_ruby: None,
         }
     }
 
@@ -120,6 +134,7 @@ impl InlineSpan {
             italic: false,
             mono,
             font_family: None,
+            font_features: Vec::new(),
             color,
             paint: Some(paint),
             href: None,
@@ -137,6 +152,7 @@ impl InlineSpan {
             leader_pattern: None,
             inline_math: None,
             inline_ruby: None,
+            secondary_ruby: None,
         }
     }
 
@@ -153,6 +169,9 @@ pub struct PositionedRun {
     pub font_id: FontId,
     /// Font size in points (`pt`).
     pub font_size_pt: f32,
+    /// OpenType features applied when shaping this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_features: Vec<OpenTypeFeature>,
     /// Foreground sRGBA fallback fill color.
     pub color: ColorRgba,
     /// Optional print-aware paint color (`DeviceCMYK` / `Separation` spot).
@@ -406,9 +425,21 @@ struct JapaneseSpacing {
     previous: Option<(char, f32)>,
     delta: f32,
     elastic: f32,
+    spacing_trim: TextSpacingTrim,
+    autospace: TextAutospace,
 }
 
 impl JapaneseSpacing {
+    fn with_policy(spacing_trim: TextSpacingTrim, autospace: TextAutospace) -> Self {
+        Self {
+            previous: None,
+            delta: 0.0,
+            elastic: 0.0,
+            spacing_trim,
+            autospace,
+        }
+    }
+
     fn consume(&mut self, ch: char, size: f32) -> f32 {
         use crate::ja::{
             JlreqCharClass, classify_jlreq, is_jlreq_opening_bracket, is_variation_selector,
@@ -421,14 +452,20 @@ impl JapaneseSpacing {
         let adjustment = if let Some((prev, fs)) = previous {
             let japanese = |c| classify_jlreq(c) == JlreqCharClass::FullwidthIdeograph;
             let em = fs.min(size);
-            if (japanese(prev) && ch.is_ascii_alphanumeric())
-                || (japanese(ch) && prev.is_ascii_alphanumeric())
+            if (japanese(prev) && self.autospace.spaces_ideograph_and(ch))
+                || (japanese(ch) && self.autospace.spaces_ideograph_and(prev))
             {
                 0.25 * em
+            } else if self.spacing_trim == TextSpacingTrim::SpaceAll {
+                0.0
             } else {
                 vertical_yakumono_kerning_em(prev, ch) * em
             }
-        } else if is_jlreq_opening_bracket(ch) {
+        } else if !matches!(
+            self.spacing_trim,
+            TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
+        ) && is_jlreq_opening_bracket(ch)
+        {
             -size * 0.5
         } else {
             0.
@@ -440,6 +477,9 @@ impl JapaneseSpacing {
 
     fn end_space(&self) -> f32 {
         use crate::ja::{JlreqCharClass, classify_jlreq};
+        if self.spacing_trim == TextSpacingTrim::SpaceAll {
+            return 0.0;
+        }
         match self.previous {
             Some((ch, fs))
                 if matches!(
@@ -454,8 +494,13 @@ impl JapaneseSpacing {
     }
 }
 
-fn adjust_japanese_runs(runs: &mut [PositionedRun], limit: f32) {
-    let mut spacing = JapaneseSpacing::default();
+fn adjust_japanese_runs(
+    runs: &mut [PositionedRun],
+    limit: f32,
+    spacing_trim: TextSpacingTrim,
+    autospace: TextAutospace,
+) {
+    let mut spacing = JapaneseSpacing::with_policy(spacing_trim, autospace);
     let mut gaps = Vec::new();
     let mut last = None;
     for (ri, run) in runs.iter_mut().enumerate() {
@@ -477,7 +522,15 @@ fn adjust_japanese_runs(runs: &mut [PositionedRun], limit: f32) {
             else {
                 continue;
             };
-            let shift = spacing.consume(ch, run.font_size_pt).max(-g.x_advance_pt);
+            let raw_shift = spacing.consume(ch, run.font_size_pt);
+            // Residual advance normalization: when OpenType `palt`/`halt` already compressed
+            // a punctuation glyph toward 0.5em, never double-trim below 0.5em.
+            let shift = if raw_shift < 0.0 {
+                let min_adv = run.font_size_pt * 0.5;
+                -(-raw_shift).min((g.x_advance_pt - min_adv).max(0.0))
+            } else {
+                raw_shift
+            };
             // Shift the ink and the advance together so subsequent glyphs follow.
             g.x_offset_pt += shift;
             g.x_advance_pt += shift;
@@ -518,6 +571,8 @@ fn adjust_japanese_runs(runs: &mut [PositionedRun], limit: f32) {
 
 struct PendingLine {
     spacing: Option<JapaneseSpacing>,
+    spacing_trim: TextSpacingTrim,
+    autospace: TextAutospace,
     limit: f32,
     runs: Vec<PositionedRun>,
     footnote_calls: Vec<(usize, BoxId)>,
@@ -546,9 +601,16 @@ fn apply_letter_spacing(
 }
 
 impl PendingLine {
-    fn new(strict: bool, limit: f32) -> Self {
+    fn new(
+        strict: bool,
+        spacing_trim: TextSpacingTrim,
+        autospace: TextAutospace,
+        limit: f32,
+    ) -> Self {
         Self {
-            spacing: strict.then(JapaneseSpacing::default),
+            spacing: strict.then(|| JapaneseSpacing::with_policy(spacing_trim, autospace)),
+            spacing_trim,
+            autospace,
             limit,
             runs: Vec::new(),
             footnote_calls: Vec::new(),
@@ -558,6 +620,15 @@ impl PendingLine {
             line_height_pt: 0.0,
             has_preserve_ws: false,
         }
+    }
+
+    fn next_line(&self, limit: f32) -> Self {
+        Self::new(
+            self.spacing.is_some(),
+            self.spacing_trim,
+            self.autospace,
+            limit,
+        )
     }
 
     fn is_empty(&self) -> bool {
@@ -584,7 +655,12 @@ impl PendingLine {
         {
             self.footnote_calls.push(fc);
         }
-        let mut shaped = fonts.shape_run(font_id, run_text, span.font_size_pt);
+        let mut shaped = fonts.shape_run_with_features(
+            font_id,
+            run_text,
+            span.font_size_pt,
+            &span.font_features,
+        );
         let adv = apply_letter_spacing(
             &mut shaped.glyphs,
             shaped.advance_pt,
@@ -612,6 +688,7 @@ impl PendingLine {
         self.runs.push(PositionedRun {
             font_id,
             font_size_pt: span.font_size_pt,
+            font_features: span.font_features.clone(),
             color: span.color,
             paint: span.paint.clone(),
             text: run_text.to_owned(),
@@ -657,6 +734,7 @@ impl PendingLine {
         self.runs.push(PositionedRun {
             font_id: FontId(0),
             font_size_pt: span.font_size_pt,
+            font_features: Vec::new(),
             color: span.color,
             paint: span.paint.clone(),
             text: String::new(),
@@ -702,6 +780,7 @@ impl PendingLine {
         self.runs.push(PositionedRun {
             font_id: FontId(0),
             font_size_pt: span.font_size_pt,
+            font_features: Vec::new(),
             color: span.color,
             paint: span.paint.clone(),
             text: String::new(),
@@ -741,9 +820,10 @@ impl PendingLine {
         if trim_end {
             self.trim_trailing_space();
         }
-        // Coalesce contiguous runs sharing style metadata so CJK/Latin words stay intact as
-        // single TextRuns with proper shaping & clean PDF text extraction.
+        // Coalesce contiguous runs sharing style metadata first, then shape each merged run once
+        // (avoids O(words^2) intermediate re-shaping while preserving clean PDF text extraction).
         let mut merged: Vec<PositionedRun> = Vec::with_capacity(self.runs.len());
+        let mut needs_reshape: Vec<bool> = Vec::with_capacity(self.runs.len());
         for run in self.runs.drain(..) {
             if let Some(last) = merged.last_mut()
                 && last.inline_math.is_none()
@@ -752,6 +832,7 @@ impl PendingLine {
                 && run.inline_ruby.is_none()
                 && last.font_id == run.font_id
                 && (last.font_size_pt - run.font_size_pt).abs() < 0.001
+                && last.font_features == run.font_features
                 && (last.baseline_shift_pt - run.baseline_shift_pt).abs() < 0.01
                 && (last.letter_spacing_pt - run.letter_spacing_pt).abs() < 0.001
                 && last.color == run.color
@@ -763,23 +844,40 @@ impl PendingLine {
                 && last.inline_border == run.inline_border
             {
                 last.text.push_str(&run.text);
-                let mut shaped = fonts.shape_run(last.font_id, &last.text, last.font_size_pt);
-                last.advance_pt = apply_letter_spacing(
-                    &mut shaped.glyphs,
-                    shaped.advance_pt,
-                    last.letter_spacing_pt,
-                );
-                last.glyphs = shaped.glyphs;
+                if let Some(flag) = needs_reshape.last_mut() {
+                    *flag = true;
+                }
             } else {
                 merged.push(run);
+                needs_reshape.push(false);
+            }
+        }
+        for (run, dirty) in merged.iter_mut().zip(needs_reshape) {
+            if dirty {
+                let mut shaped = fonts.shape_run_with_features(
+                    run.font_id,
+                    &run.text,
+                    run.font_size_pt,
+                    &run.font_features,
+                );
+                run.advance_pt = apply_letter_spacing(
+                    &mut shaped.glyphs,
+                    shaped.advance_pt,
+                    run.letter_spacing_pt,
+                );
+                run.glyphs = shaped.glyphs;
             }
         }
         // JLREQ §3.1.5: half-width line-start opening bracket kerning (行頭始め括弧半角起こし)
         // on wrapped prose lines (skip preserve_whitespace / <pre> blocks).
         if self.spacing.is_some() && !self.has_preserve_ws {
-            adjust_japanese_runs(&mut merged, self.limit);
+            adjust_japanese_runs(&mut merged, self.limit, self.spacing_trim, self.autospace);
         } else if trim_end
             && !self.has_preserve_ws
+            && !matches!(
+                self.spacing_trim,
+                TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
+            )
             && let Some(first_run) = merged.first_mut()
             && first_run.inline_math.is_none()
             && first_run.inline_ruby.is_none()
@@ -899,6 +997,7 @@ fn layout_leader_spans(
         last.runs.push(PositionedRun {
             font_id: leader_font,
             font_size_pt: leader_span.font_size_pt,
+            font_features: leader_span.font_features.clone(),
             color: leader_span.color,
             paint: leader_span.paint.clone(),
             text: leader_str,
@@ -967,6 +1066,40 @@ pub struct InlineLayoutOptions {
     pub first_line_indent_pt: f32,
 }
 
+/// CSS Text 3/4 typography and wrapping policy for horizontal inline layout.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HorizontalTextPolicy {
+    /// Line breaking strictness (`line-break`).
+    pub line_break: LineBreak,
+    /// Fullwidth punctuation spacing trim (`text-spacing-trim`).
+    pub spacing_trim: TextSpacingTrim,
+    /// Automatic CJK-Latin / CJK-numeric spacing (`text-autospace`).
+    pub autospace: TextAutospace,
+    /// Paragraph line-breaking strategy (`text-wrap`).
+    pub text_wrap: TextWrap,
+    /// Hyphenation policy (`hyphens`).
+    pub hyphens: Hyphens,
+    /// Hanging punctuation / optical margin policy (`hanging-punctuation`).
+    pub hanging_punctuation: HangingPunctuation,
+}
+
+impl From<&crate::style::ComputedStyle> for HorizontalTextPolicy {
+    fn from(style: &crate::style::ComputedStyle) -> Self {
+        Self {
+            line_break: style.line_break,
+            spacing_trim: if style.space_all {
+                TextSpacingTrim::SpaceAll
+            } else {
+                style.text_spacing_trim
+            },
+            autospace: style.text_autospace,
+            text_wrap: style.text_wrap,
+            hyphens: style.hyphens,
+            hanging_punctuation: style.hanging_punctuation,
+        }
+    }
+}
+
 /// Lay out horizontal [`InlineSpan`] items with explicit `text-align-last` control for justification.
 pub fn layout_inline_spans_with_last(
     spans: &[InlineSpan],
@@ -1007,7 +1140,29 @@ pub fn layout_inline_spans_with_break(
     line_break: LineBreak,
     fonts: &FontBundle,
 ) -> Vec<ShapedLine> {
+    layout_inline_spans_with_policy(
+        spans,
+        max_inline_pt,
+        opts,
+        HorizontalTextPolicy {
+            line_break,
+            ..HorizontalTextPolicy::default()
+        },
+        fonts,
+    )
+}
+
+/// Lay out styled horizontal text with full CSS Text 4 policy (`line-break`, `text-spacing-trim`,
+/// `text-autospace`, and `text-wrap`).
+pub fn layout_inline_spans_with_policy(
+    spans: &[InlineSpan],
+    max_inline_pt: f32,
+    opts: InlineLayoutOptions,
+    policy: HorizontalTextPolicy,
+    fonts: &FontBundle,
+) -> Vec<ShapedLine> {
     use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness};
+    let line_break = policy.line_break;
     let mut options = LineBreakOptions::default();
     options.strictness = Some(match line_break {
         LineBreak::Anywhere => LineBreakStrictness::Anywhere,
@@ -1039,9 +1194,40 @@ pub fn layout_inline_spans_with_break(
     let segmenter = LineSegmenter::new_auto(options);
     #[cfg(not(feature = "sea-line-break"))]
     let segmenter = LineSegmenter::new_for_non_complex_scripts(options);
+
+    if matches!(policy.text_wrap, TextWrap::Pretty | TextWrap::Balance)
+        && let Some(opt_lines) = optimal::try_layout_horizontal_optimal(
+            spans,
+            max_w,
+            first_max_w,
+            indent,
+            opts,
+            policy,
+            &segmenter,
+            fonts,
+        )
+    {
+        return opt_lines;
+    }
+
+    let eff_first_w = if policy.text_wrap == TextWrap::NoWrap {
+        f32::INFINITY
+    } else {
+        first_max_w
+    };
+    let eff_max_w = if policy.text_wrap == TextWrap::NoWrap {
+        f32::INFINITY
+    } else {
+        max_w
+    };
     let mut lines = Vec::new();
     let mut forced_break_indices = Vec::new();
-    let mut cur = PendingLine::new(line_break == LineBreak::Strict, first_max_w);
+    let mut cur = PendingLine::new(
+        line_break == LineBreak::Strict,
+        policy.spacing_trim,
+        policy.autospace,
+        eff_first_w,
+    );
 
     let flush_line = |cur: &mut PendingLine,
                       lines: &mut Vec<ShapedLine>,
@@ -1049,7 +1235,8 @@ pub fn layout_inline_spans_with_break(
                       trim_end: bool,
                       is_hard_break: bool| {
         if !cur.is_empty() {
-            let finished = std::mem::replace(cur, PendingLine::new(cur.spacing.is_some(), max_w));
+            let next = cur.next_line(eff_max_w);
+            let finished = std::mem::replace(cur, next);
             if is_hard_break {
                 forced.push(lines.len());
             }
@@ -1060,11 +1247,56 @@ pub fn layout_inline_spans_with_break(
     let mut iter = spans.iter().peekable();
     while let Some(span) = iter.next() {
         if let Some(ref ruby) = span.inline_ruby {
-            let ruby_box = layout_horizontal_ruby(ruby, span, fonts);
+            let ruby_box = if let Some(ref secondary) = span.secondary_ruby {
+                layout_horizontal_double_ruby(ruby, secondary, span, fonts)
+            } else {
+                layout_horizontal_ruby(ruby, span, fonts)
+            };
             if ruby_box.width_pt <= 0.0 && ruby_box.base_runs.is_empty() {
                 continue;
             }
-            let cur_max_w = if lines.is_empty() { first_max_w } else { max_w };
+            let cur_max_w = if lines.is_empty() {
+                eff_first_w
+            } else {
+                eff_max_w
+            };
+            // JLREQ §3.3.5: split overflowing multi-character group/jukugo ruby across line breaks
+            // at grapheme boundaries instead of pushing the entire long ruby or overflowing.
+            if cur.cursor_x + ruby_box.width_pt > cur_max_w && span.secondary_ruby.is_none() {
+                let parts = split_group_ruby_graphemes(&ruby.base_text, &ruby.ruby_text);
+                if parts.len() >= 2 {
+                    for (sub_base, sub_ruby) in parts {
+                        let sub_spec = InlineRuby {
+                            base_text: sub_base,
+                            ruby_text: sub_ruby,
+                            position: ruby.position,
+                            align: ruby.align,
+                            ruby_color: ruby.ruby_color,
+                            ruby_paint: ruby.ruby_paint.clone(),
+                        };
+                        let sub_box = layout_horizontal_ruby(&sub_spec, span, fonts);
+                        let lim = if lines.is_empty() {
+                            eff_first_w
+                        } else {
+                            eff_max_w
+                        };
+                        if !cur.is_empty() && cur.cursor_x + sub_box.width_pt > lim {
+                            flush_line(
+                                &mut cur,
+                                &mut lines,
+                                &mut forced_break_indices,
+                                true,
+                                false,
+                            );
+                        }
+                        if let Some(spacing) = &mut cur.spacing {
+                            spacing.previous = Some((' ', 0.));
+                        }
+                        cur.push_ruby_box(sub_box, span, line_height_override);
+                    }
+                    continue;
+                }
+            }
             if !cur.is_empty() && cur.cursor_x + ruby_box.width_pt > cur_max_w {
                 flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, false);
             }
@@ -1089,7 +1321,11 @@ pub fn layout_inline_spans_with_break(
             if math.width_pt <= 0.0 && math.primitives.is_empty() {
                 continue;
             }
-            let cur_max_w = if lines.is_empty() { first_max_w } else { max_w };
+            let cur_max_w = if lines.is_empty() {
+                eff_first_w
+            } else {
+                eff_max_w
+            };
             if !cur.is_empty() && cur.cursor_x + math.width_pt > cur_max_w {
                 flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, false);
             }
@@ -1110,14 +1346,16 @@ pub fn layout_inline_spans_with_break(
                     place_text_chunk(
                         seg,
                         &[(seg.len(), span)],
-                        max_w,
-                        first_max_w,
+                        eff_max_w,
+                        eff_first_w,
                         line_height_override,
                         fonts,
                         &segmenter,
                         &mut cur,
                         &mut lines,
                         true,
+                        Hyphens::None,
+                        HangingPunctuation::None,
                     );
                 }
                 if segments.peek().is_some() {
@@ -1164,14 +1402,16 @@ pub fn layout_inline_spans_with_break(
                 place_text_chunk(
                     &text,
                     &styles,
-                    max_w,
-                    first_max_w,
+                    eff_max_w,
+                    eff_first_w,
                     line_height_override,
                     fonts,
                     &segmenter,
                     &mut cur,
                     &mut lines,
                     false,
+                    policy.hyphens,
+                    policy.hanging_punctuation,
                 );
             }
         }
@@ -1179,9 +1419,33 @@ pub fn layout_inline_spans_with_break(
 
     flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, true);
 
+    finalize_horizontal_lines(
+        &mut lines,
+        max_w,
+        indent,
+        align,
+        align_last,
+        &forced_break_indices,
+        policy.hanging_punctuation,
+    );
+    lines
+}
+
+/// Apply line alignment, first-line indentation, and horizontal optical margin protrusion
+/// (`hanging-punctuation: first | allow-end | force-end | last`) across finalized lines.
+pub(super) fn finalize_horizontal_lines(
+    lines: &mut [ShapedLine],
+    max_w: f32,
+    indent: f32,
+    align: TextAlign,
+    align_last: TextAlignLast,
+    forced_break_indices: &[usize],
+    hanging: HangingPunctuation,
+) {
     let last_idx = lines.len().saturating_sub(1);
     for (idx, line) in lines.iter_mut().enumerate() {
         let is_last = idx == last_idx || forced_break_indices.contains(&idx);
+        let is_para_start = idx == 0 || forced_break_indices.contains(&(idx.saturating_sub(1)));
         let eff_align = if is_last {
             resolve_last_line_align(align, align_last)
         } else {
@@ -1189,20 +1453,73 @@ pub fn layout_inline_spans_with_break(
         };
         let force_justify = is_last && align_last == TextAlignLast::Justify;
         let line_indent = if idx == 0 { indent } else { 0.0 };
-        let avail_w = (max_w - line_indent).max(12.0);
-        apply_line_alignment(line, avail_w, eff_align, force_justify);
-        if line_indent != 0.0 {
-            for r in &mut line.runs {
-                r.inline_offset_pt += line_indent;
+
+        // Compute horizontal optical margin protrusion (start & end) when enabled.
+        let mut start_hang_pt = 0.0_f32;
+        if hanging.hangs_first()
+            && is_para_start
+            && matches!(
+                eff_align,
+                TextAlign::Left | TextAlign::Start | TextAlign::Justify
+            )
+            && let Some(first_run) = line.runs.iter().find(|r| !r.text.is_empty())
+            && let Some(fc) = first_run.text.chars().next()
+        {
+            let factor = crate::ja::horizontal_optical_start_hang_factor(fc, hanging);
+            if factor > 0.0 {
+                let first_adv = first_run
+                    .glyphs
+                    .first()
+                    .map(|g| g.x_advance_pt)
+                    .unwrap_or(first_run.font_size_pt * 0.5);
+                start_hang_pt = first_adv * factor;
             }
-            line.inline_size_pt = (line.inline_size_pt + line_indent).max(0.0);
+        }
+
+        let mut end_hang_pt = 0.0_f32;
+        if (hanging.hangs_end() || hanging.hangs_last())
+            && let Some(last_run) = line
+                .runs
+                .iter()
+                .rev()
+                .find(|r| !r.text.trim_end().is_empty())
+            && let Some(lc) = last_run.text.trim_end().chars().next_back()
+        {
+            let factor = crate::ja::horizontal_optical_end_hang_factor(lc, hanging, is_last);
+            if factor > 0.0 {
+                let last_adv = last_run
+                    .glyphs
+                    .last()
+                    .map(|g| g.x_advance_pt)
+                    .unwrap_or(last_run.font_size_pt * 0.5);
+                end_hang_pt = last_adv * factor;
+            }
+        }
+
+        let base_avail_w = (max_w - line_indent).max(12.0);
+        let align_target_w = if end_hang_pt > 0.0
+            && (matches!(eff_align, TextAlign::Right | TextAlign::End)
+                || (eff_align == TextAlign::Justify || force_justify))
+        {
+            base_avail_w + end_hang_pt + start_hang_pt
+        } else {
+            base_avail_w + start_hang_pt
+        };
+
+        apply_line_alignment(line, align_target_w, eff_align, force_justify);
+
+        let net_shift = line_indent - start_hang_pt;
+        if net_shift != 0.0 {
+            for r in &mut line.runs {
+                r.inline_offset_pt += net_shift;
+            }
+            line.inline_size_pt = (line.inline_size_pt + net_shift).max(0.0);
         }
     }
-    lines
 }
 
 fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBundle) -> f32 {
-    let shaped = fonts.shape_run(fid, text, span.font_size_pt);
+    let shaped = fonts.shape_run_with_features(fid, text, span.font_size_pt, &span.font_features);
     if span.letter_spacing_pt.abs() <= 0.001 || shaped.glyphs.is_empty() {
         shaped.advance_pt
     } else {
@@ -1211,6 +1528,35 @@ fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBun
             .iter()
             .map(|g| (g.x_advance_pt + span.letter_spacing_pt).max(0.0))
             .sum()
+    }
+}
+
+/// Find candidate hyphenation splits for a single-font token under `hyphens`, returning
+/// `(clean_text_without_shy, sorted_break_byte_offsets_in_clean_text)`.
+fn greedy_hyphen_candidates(raw: &str, hyphens: Hyphens) -> (String, Vec<usize>) {
+    let mut clean = String::with_capacity(raw.len());
+    let mut manual_breaks = Vec::new();
+    for ch in raw.chars() {
+        if ch == '\u{00AD}' {
+            if !clean.is_empty() && manual_breaks.last().copied() != Some(clean.len()) {
+                manual_breaks.push(clean.len());
+            }
+        } else {
+            clean.push(ch);
+        }
+    }
+    match hyphens {
+        Hyphens::None => (clean, Vec::new()),
+        Hyphens::Manual => (clean, manual_breaks),
+        Hyphens::Auto => {
+            if !manual_breaks.is_empty() {
+                (clean, manual_breaks)
+            } else {
+                let trimmed = clean.trim_end_matches(' ');
+                let auto_breaks = crate::linebreak::hyphen::hyphenate_word(trimmed);
+                (clean, auto_breaks)
+            }
+        }
     }
 }
 
@@ -1226,6 +1572,8 @@ fn place_text_chunk(
     cur: &mut PendingLine,
     lines: &mut Vec<ShapedLine>,
     preserve_ws: bool,
+    hyphens: Hyphens,
+    hanging: HangingPunctuation,
 ) {
     let mut start = 0;
     let mut style_index = 0;
@@ -1250,30 +1598,131 @@ fn place_text_chunk(
                 span.mono,
                 fonts,
             ) {
-                width += measure_run_width(fid, part, span, fonts);
+                let measured = if part.contains('\u{00AD}') {
+                    let stripped = part.replace('\u{00AD}', "");
+                    measure_run_width(fid, &stripped, span, fonts)
+                } else {
+                    measure_run_width(fid, part, span, fonts)
+                };
+                width += measured;
                 runs.push((fid, part, span));
             }
         }
-        let available = if lines.is_empty() { first_max_w } else { max_w };
+        let base_available = if lines.is_empty() { first_max_w } else { max_w };
+        let end_hang_slack = if !preserve_ws
+            && hanging.hangs_end()
+            && let Some(&(_, last_part, last_span)) = runs.last()
+            && let Some(lc) = last_part.trim_end().chars().next_back()
+        {
+            let factor = crate::ja::horizontal_optical_end_hang_factor(lc, hanging, false);
+            if factor > 0.0 {
+                last_span.font_size_pt * factor
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let available = base_available + end_hang_slack;
         let adjustment = |state: Option<JapaneseSpacing>| {
             let Some(mut trial) = state.filter(|_| !preserve_ws) else {
                 return 0.;
             };
             let before = trial.delta;
             for &(_, part, span) in &runs {
-                for c in part.chars() {
+                for c in part.chars().filter(|&c| c != '\u{00AD}') {
                     trial.consume(c, span.font_size_pt);
                 }
             }
             trial.delta - before - trial.elastic - trial.end_space()
         };
+
+        // Try greedy hyphenation split for a single-run overflowing token when `hyphens` allows it.
+        if !preserve_ws
+            && hyphens != Hyphens::None
+            && runs.len() == 1
+            && cur.cursor_x + width + adjustment(cur.spacing) > available + 0.001
+        {
+            let (fid, raw_part, span) = runs[0];
+            let (clean, breaks) = greedy_hyphen_candidates(raw_part, hyphens);
+            if !breaks.is_empty() {
+                let mut rest_start = 0usize;
+                let mut did_hyphenate = false;
+                loop {
+                    let avail = if lines.is_empty() { first_max_w } else { max_w };
+                    let rest = &clean[rest_start..];
+                    let rest_trim = if cur.is_empty() {
+                        rest.trim_start_matches(' ')
+                    } else {
+                        rest
+                    };
+                    let trim_delta = rest.len() - rest_trim.len();
+                    rest_start += trim_delta;
+                    if rest_trim.is_empty() {
+                        break;
+                    }
+                    let rest_w = measure_run_width(fid, rest_trim, span, fonts);
+                    if cur.cursor_x + rest_w <= avail + 0.001 {
+                        cur.push_run(rest_trim, fid, span, fonts, line_height_override);
+                        break;
+                    }
+                    // Pick the widest fitting hyphenation break point inside `rest_trim`.
+                    let mut best_bp: Option<usize> = None;
+                    for &bp in &breaks {
+                        if bp <= rest_start || bp >= clean.len() {
+                            continue;
+                        }
+                        let prefix = &clean[rest_start..bp];
+                        if prefix.trim().is_empty() {
+                            continue;
+                        }
+                        let with_hyphen = format!("{prefix}-");
+                        let w = measure_run_width(fid, &with_hyphen, span, fonts);
+                        if cur.cursor_x + w <= avail + 0.001 {
+                            best_bp = Some(bp);
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(bp) = best_bp {
+                        let with_hyphen = format!("{}-", &clean[rest_start..bp]);
+                        cur.push_run(&with_hyphen, fid, span, fonts, line_height_override);
+                        let next = cur.next_line(max_w);
+                        let finished = std::mem::replace(cur, next);
+                        lines.push(finished.finish(true, fonts));
+                        rest_start = bp;
+                        did_hyphenate = true;
+                        continue;
+                    }
+                    if !cur.is_empty() {
+                        let next = cur.next_line(max_w);
+                        let finished = std::mem::replace(cur, next);
+                        lines.push(finished.finish(true, fonts));
+                        continue;
+                    }
+                    // Nothing fits even on an empty line; push remainder via fallback below.
+                    cur.push_run(rest_trim, fid, span, fonts, line_height_override);
+                    break;
+                }
+                if did_hyphenate || !cur.is_empty() {
+                    continue;
+                }
+            }
+        }
+
         if !cur.is_empty() && cur.cursor_x + width + adjustment(cur.spacing) > available + 0.001 {
-            let finished = std::mem::replace(cur, PendingLine::new(cur.spacing.is_some(), max_w));
+            let next = cur.next_line(max_w);
+            let finished = std::mem::replace(cur, next);
             lines.push(finished.finish(!preserve_ws, fonts));
         }
         let available = if lines.is_empty() { first_max_w } else { max_w };
         let fits = width + adjustment(cur.spacing) <= available + 0.001;
         for (fid, mut s, span) in runs {
+            let owned_stripped;
+            if !preserve_ws && s.contains('\u{00AD}') {
+                owned_stripped = s.replace('\u{00AD}', "");
+                s = owned_stripped.as_str();
+            }
             if !preserve_ws && cur.is_empty() {
                 s = s.trim_start_matches(' ');
             }
@@ -1300,8 +1749,8 @@ fn place_text_chunk(
                         cur.push_run(&s[chunk_start..ci], fid, span, fonts, line_height_override);
                         chunk_start = ci;
                     }
-                    let finished =
-                        std::mem::replace(cur, PendingLine::new(cur.spacing.is_some(), max_w));
+                    let next = cur.next_line(max_w);
+                    let finished = std::mem::replace(cur, next);
                     lines.push(finished.finish(false, fonts));
                 }
                 ci = next_end;

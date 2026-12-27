@@ -20,8 +20,9 @@ path = "src/bin/sorane-typeset.rs"
 required-features = ["cli"]
 
 [features]
-default = ["svg"]
+default = ["svg", "hyphenation"]
 svg = ["dep:krilla-svg", "dep:usvg"]
+hyphenation = []
 sea-line-break = ["icu_segmenter/auto"]
 cli = ["dep:sorane-mark"]
 wasm = ["dep:wasm-bindgen"]

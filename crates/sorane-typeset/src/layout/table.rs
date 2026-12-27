@@ -4,9 +4,7 @@
 
 use crate::{
     box_tree::{BoxId, BoxKind, LayoutBox, TableSectionKind},
-    inline::{
-        ColorRgba, InlineLayoutOptions, InlineSpan, PaintColor, layout_inline_spans_with_break,
-    },
+    inline::{ColorRgba, InlineLayoutOptions, InlineSpan, PaintColor},
     style::{BreakInside, TextAlign},
 };
 
@@ -241,7 +239,7 @@ impl Paginator<'_> {
                     .and_then(|v| v.to_pt(fs, 12., Some(available)))
                     .unwrap_or(0.)
                     .max(-inset);
-                let mut paragraph = layout_inline_spans_with_break(
+                let mut paragraph = crate::inline::layout_inline_spans_with_policy(
                     &spans,
                     available - inset,
                     InlineLayoutOptions {
@@ -250,7 +248,7 @@ impl Paginator<'_> {
                         line_height_override: Some(1.3),
                         first_line_indent_pt: indent,
                     },
-                    style.line_break,
+                    crate::inline::HorizontalTextPolicy::from(style),
                     self.fonts,
                 );
                 for line in &mut paragraph {

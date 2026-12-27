@@ -22,6 +22,7 @@ pub mod font;
 pub mod inline;
 pub mod ja;
 pub mod layout;
+pub mod linebreak;
 pub mod math;
 pub mod pdf;
 pub mod style;

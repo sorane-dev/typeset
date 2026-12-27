@@ -14,15 +14,17 @@ use crate::{
         },
     },
     dom::{Dom, NodeId},
+    font::{OpenTypeFeature, canonicalize_features, parse_font_feature_settings},
 };
 
 use super::{
     types::{
         AlignItemsStyle, BoxDecorationBreak, BreakInside, BreakValue, ColumnSpan, ComputedStyle,
         Display, FlexDirectionStyle, FlexWrapStyle, FloatValue, FootnoteDisplay, FootnotePolicy,
-        HangingPunctuation, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
+        HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
         PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign,
-        TextAlignLast, TextCombineUpright, TextOrientation, WritingMode,
+        TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim,
+        TextWrap, WritingMode,
     },
     ua_print_stylesheet,
 };
@@ -534,12 +536,74 @@ fn apply_property(
         "text-emphasis" | "-webkit-text-emphasis" => {
             style.text_emphasis = Some(trimmed.to_owned());
         }
-        "text-spacing-trim" => {
-            if trimmed.eq_ignore_ascii_case("space-all") {
+        "text-spacing-trim" => match trimmed.to_ascii_lowercase().as_str() {
+            "space-all" => {
+                style.text_spacing_trim = TextSpacingTrim::SpaceAll;
                 style.space_all = true;
-            } else if trimmed.eq_ignore_ascii_case("normal") {
+            }
+            "space-first" => {
+                style.text_spacing_trim = TextSpacingTrim::SpaceFirst;
                 style.space_all = false;
             }
+            "trim-start" => {
+                style.text_spacing_trim = TextSpacingTrim::TrimStart;
+                style.space_all = false;
+            }
+            "normal" => {
+                style.text_spacing_trim = TextSpacingTrim::Normal;
+                style.space_all = false;
+            }
+            _ => {}
+        },
+        "text-autospace" => {
+            let lower = trimmed.to_ascii_lowercase();
+            let mut has_alpha = false;
+            let mut has_numeric = false;
+            let mut matched = false;
+            for tok in lower.split_ascii_whitespace() {
+                match tok {
+                    "normal" => {
+                        style.text_autospace = TextAutospace::Normal;
+                        matched = true;
+                        has_alpha = false;
+                        has_numeric = false;
+                        break;
+                    }
+                    "no-autospace" => {
+                        style.text_autospace = TextAutospace::NoAutospace;
+                        matched = true;
+                        has_alpha = false;
+                        has_numeric = false;
+                        break;
+                    }
+                    "ideograph-alpha" => {
+                        has_alpha = true;
+                        matched = true;
+                    }
+                    "ideograph-numeric" => {
+                        has_numeric = true;
+                        matched = true;
+                    }
+                    _ => {}
+                }
+            }
+            if matched && (has_alpha || has_numeric) {
+                style.text_autospace = match (has_alpha, has_numeric) {
+                    (true, true) => TextAutospace::Normal,
+                    (true, false) => TextAutospace::IdeographAlpha,
+                    (false, true) => TextAutospace::IdeographNumeric,
+                    (false, false) => style.text_autospace,
+                };
+            }
+        }
+        "text-wrap" | "text-wrap-style" => {
+            style.text_wrap = match trimmed.to_ascii_lowercase().as_str() {
+                "pretty" => TextWrap::Pretty,
+                "balance" => TextWrap::Balance,
+                "nowrap" => TextWrap::NoWrap,
+                "wrap" | "auto" | "stable" => TextWrap::Wrap,
+                _ => style.text_wrap,
+            };
         }
         "line-break" => {
             style.line_break = match trimmed.to_ascii_lowercase().as_str() {
@@ -550,13 +614,44 @@ fn apply_property(
                 _ => LineBreak::Auto,
             };
         }
+        "hyphens" => {
+            style.hyphens = match trimmed.to_ascii_lowercase().as_str() {
+                "none" => Hyphens::None,
+                "auto" => Hyphens::Auto,
+                "manual" => Hyphens::Manual,
+                _ => style.hyphens,
+            };
+        }
         "hanging-punctuation" => {
-            style.hanging_punctuation = match trimmed.to_ascii_lowercase().as_str() {
-                "allow-end" => HangingPunctuation::AllowEnd,
-                "first" => HangingPunctuation::First,
-                "last" => HangingPunctuation::Last,
-                "force-end" => HangingPunctuation::ForceEnd,
-                _ => HangingPunctuation::None,
+            let lower = trimmed.to_ascii_lowercase();
+            let mut has_first = false;
+            let mut has_last = false;
+            let mut has_allow_end = false;
+            let mut has_force_end = false;
+            for tok in lower.split_ascii_whitespace() {
+                match tok {
+                    "none" => {
+                        has_first = false;
+                        has_last = false;
+                        has_allow_end = false;
+                        has_force_end = false;
+                    }
+                    "first" => has_first = true,
+                    "last" => has_last = true,
+                    "allow-end" => has_allow_end = true,
+                    "force-end" => has_force_end = true,
+                    _ => {}
+                }
+            }
+            style.hanging_punctuation = match (has_first, has_force_end, has_allow_end, has_last) {
+                (true, true, _, _) => HangingPunctuation::FirstForceEnd,
+                (true, false, true, _) => HangingPunctuation::FirstAllowEnd,
+                (true, false, false, true) => HangingPunctuation::FirstLast,
+                (true, false, false, false) => HangingPunctuation::First,
+                (false, true, _, _) => HangingPunctuation::ForceEnd,
+                (false, false, true, _) => HangingPunctuation::AllowEnd,
+                (false, false, false, true) => HangingPunctuation::Last,
+                (false, false, false, false) => HangingPunctuation::None,
             };
         }
         "ruby-position" => {
@@ -583,6 +678,54 @@ fn apply_property(
         }
         "font-style" => style.font_style = trimmed.to_ascii_lowercase(),
         "font-family" => style.font_family = Some(trimmed.to_owned()),
+        "font-feature-settings" => {
+            style.font_feature_settings = parse_font_feature_settings(trimmed);
+        }
+        "font-variant" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "normal" {
+                style.font_variant_features.clear();
+            } else {
+                apply_font_variant_tokens(&mut style.font_variant_features, &lower, None);
+            }
+        }
+        "font-variant-ligatures" => {
+            const TAGS: &[[u8; 4]] = &[*b"liga", *b"clig", *b"dlig", *b"hlig", *b"calt"];
+            apply_font_variant_tokens(
+                &mut style.font_variant_features,
+                &trimmed.to_ascii_lowercase(),
+                Some(TAGS),
+            );
+        }
+        "font-variant-numeric" => {
+            const TAGS: &[[u8; 4]] = &[
+                *b"lnum", *b"onum", *b"pnum", *b"tnum", *b"frac", *b"afrc", *b"ordn", *b"zero",
+            ];
+            apply_font_variant_tokens(
+                &mut style.font_variant_features,
+                &trimmed.to_ascii_lowercase(),
+                Some(TAGS),
+            );
+        }
+        "font-variant-east-asian" => {
+            const TAGS: &[[u8; 4]] = &[
+                *b"jp78", *b"jp83", *b"jp90", *b"jp04", *b"smpl", *b"trad", *b"fwid", *b"pwid",
+                *b"ruby",
+            ];
+            apply_font_variant_tokens(
+                &mut style.font_variant_features,
+                &trimmed.to_ascii_lowercase(),
+                Some(TAGS),
+            );
+        }
+        "font-variant-caps" => {
+            const TAGS: &[[u8; 4]] = &[*b"smcp", *b"c2sc", *b"pcap", *b"c2pc", *b"unic", *b"titl"];
+            apply_font_variant_tokens(
+                &mut style.font_variant_features,
+                &trimmed.to_ascii_lowercase(),
+                Some(TAGS),
+            );
+        }
         "line-height" => style.line_height = Some(trimmed.to_owned()),
         "text-align" => {
             style.text_align = match trimmed.to_ascii_lowercase().as_str() {
@@ -1020,6 +1163,7 @@ fn apply_property(
                 "top" => FloatValue::Top,
                 "bottom" => FloatValue::Bottom,
                 "footnote" => FloatValue::Footnote,
+                "sidenote" | "margin-note" | "-sorane-sidenote" => FloatValue::Sidenote,
                 "block-start" => FloatValue::BlockStart,
                 "block-end" => FloatValue::BlockEnd,
                 "inline-start" => FloatValue::InlineStart,
@@ -1213,4 +1357,71 @@ pub(super) fn extract_color_token(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn apply_font_variant_tokens(
+    target: &mut Vec<OpenTypeFeature>,
+    lower: &str,
+    reset_category: Option<&[[u8; 4]]>,
+) {
+    if let Some(tags) = reset_category {
+        target.retain(|f| !tags.contains(&f.tag));
+    }
+    for tok in lower.split_ascii_whitespace() {
+        match tok {
+            "normal" => {}
+            "none" => {
+                if reset_category.is_none() || reset_category.is_some_and(|t| t.contains(b"liga")) {
+                    for tag in [*b"liga", *b"clig", *b"dlig", *b"hlig", *b"calt"] {
+                        target.push(OpenTypeFeature::new(tag, 0));
+                    }
+                }
+            }
+            "common-ligatures" => {
+                target.push(OpenTypeFeature::new(*b"liga", 1));
+                target.push(OpenTypeFeature::new(*b"clig", 1));
+            }
+            "no-common-ligatures" => {
+                target.push(OpenTypeFeature::new(*b"liga", 0));
+                target.push(OpenTypeFeature::new(*b"clig", 0));
+            }
+            "discretionary-ligatures" => target.push(OpenTypeFeature::new(*b"dlig", 1)),
+            "no-discretionary-ligatures" => target.push(OpenTypeFeature::new(*b"dlig", 0)),
+            "historical-ligatures" => target.push(OpenTypeFeature::new(*b"hlig", 1)),
+            "no-historical-ligatures" => target.push(OpenTypeFeature::new(*b"hlig", 0)),
+            "contextual" => target.push(OpenTypeFeature::new(*b"calt", 1)),
+            "no-contextual" => target.push(OpenTypeFeature::new(*b"calt", 0)),
+            "lining-nums" => target.push(OpenTypeFeature::new(*b"lnum", 1)),
+            "oldstyle-nums" => target.push(OpenTypeFeature::new(*b"onum", 1)),
+            "proportional-nums" => target.push(OpenTypeFeature::new(*b"pnum", 1)),
+            "tabular-nums" => target.push(OpenTypeFeature::new(*b"tnum", 1)),
+            "diagonal-fractions" => target.push(OpenTypeFeature::new(*b"frac", 1)),
+            "stacked-fractions" => target.push(OpenTypeFeature::new(*b"afrc", 1)),
+            "ordinal" => target.push(OpenTypeFeature::new(*b"ordn", 1)),
+            "slashed-zero" => target.push(OpenTypeFeature::new(*b"zero", 1)),
+            "jis78" => target.push(OpenTypeFeature::new(*b"jp78", 1)),
+            "jis83" => target.push(OpenTypeFeature::new(*b"jp83", 1)),
+            "jis90" => target.push(OpenTypeFeature::new(*b"jp90", 1)),
+            "jis04" => target.push(OpenTypeFeature::new(*b"jp04", 1)),
+            "simplified" => target.push(OpenTypeFeature::new(*b"smpl", 1)),
+            "traditional" => target.push(OpenTypeFeature::new(*b"trad", 1)),
+            "full-width" => target.push(OpenTypeFeature::new(*b"fwid", 1)),
+            "proportional-width" => target.push(OpenTypeFeature::new(*b"pwid", 1)),
+            "ruby" => target.push(OpenTypeFeature::new(*b"ruby", 1)),
+            "small-caps" => target.push(OpenTypeFeature::new(*b"smcp", 1)),
+            "all-small-caps" => {
+                target.push(OpenTypeFeature::new(*b"smcp", 1));
+                target.push(OpenTypeFeature::new(*b"c2sc", 1));
+            }
+            "petite-caps" => target.push(OpenTypeFeature::new(*b"pcap", 1)),
+            "all-petite-caps" => {
+                target.push(OpenTypeFeature::new(*b"pcap", 1));
+                target.push(OpenTypeFeature::new(*b"c2pc", 1));
+            }
+            "unicase" => target.push(OpenTypeFeature::new(*b"unic", 1)),
+            "titling-caps" => target.push(OpenTypeFeature::new(*b"titl", 1)),
+            _ => {}
+        }
+    }
+    *target = canonicalize_features(target);
 }

@@ -219,22 +219,67 @@ pub fn is_inseparable_pair(prev: char, next: char) -> bool {
 
 /// Return whether leading opening punctuation `ch` may hang past the line start under `policy` (`hanging-punctuation: first`).
 pub fn is_hanging_punctuation_start(ch: char, policy: HangingPunctuation) -> bool {
-    policy == HangingPunctuation::First
+    policy.hangs_first()
         && (classify_jlreq(ch) == JlreqCharClass::OpeningBracket
-            || matches!(ch, '‘' | '“' | '(' | '[' | '{'))
+            || matches!(ch, '‘' | '“' | '(' | '[' | '{' | '"' | '\''))
 }
 
 /// Return whether trailing punctuation `ch` may hang past the line end under `policy`.
 pub fn is_hanging_punctuation_end(ch: char, policy: HangingPunctuation) -> bool {
-    match policy {
-        HangingPunctuation::AllowEnd | HangingPunctuation::ForceEnd => {
-            matches!(ch, '、' | '。' | '，' | '．')
+    if policy.hangs_end() && matches!(ch, '、' | '。' | '，' | '．') {
+        return true;
+    }
+    if policy.hangs_last()
+        && (matches!(ch, '、' | '。' | '，' | '．' | '’' | '”' | ')' | ']' | '}')
+            || classify_jlreq(ch) == JlreqCharClass::ClosingBracket)
+    {
+        return true;
+    }
+    false
+}
+
+/// Optical margin protrusion factor (`0.0..=1.0` of glyph advance) for a horizontal line-end
+/// character under `hanging-punctuation` (`allow-end` / `force-end` / `last`).
+pub fn horizontal_optical_end_hang_factor(
+    ch: char,
+    policy: HangingPunctuation,
+    is_last_line: bool,
+) -> f32 {
+    if is_hanging_punctuation_end(ch, policy) {
+        if !is_last_line && policy.hangs_last() && !policy.hangs_end() {
+            return 0.0;
         }
-        HangingPunctuation::Last => {
-            matches!(ch, '、' | '。' | '，' | '．' | '’' | '”' | ')' | ']' | '}')
-                || classify_jlreq(ch) == JlreqCharClass::ClosingBracket
-        }
-        HangingPunctuation::None | HangingPunctuation::First => false,
+        return 1.0;
+    }
+    if policy.hangs_end() {
+        return match ch {
+            '.' | ',' | '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' => 0.75,
+            ';' | ':' | '’' | '”' | '\'' | '"' => 0.5,
+            _ => 0.0,
+        };
+    }
+    if is_last_line && policy.hangs_last() {
+        return match ch {
+            '’' | '”' | ')' | ']' | '}' | '"' | '\'' | '.' | ',' => 0.75,
+            _ => 0.0,
+        };
+    }
+    0.0
+}
+
+/// Optical margin protrusion factor (`0.0..=1.0` of glyph advance) for a horizontal line-start
+/// character under `hanging-punctuation: first`.
+pub fn horizontal_optical_start_hang_factor(ch: char, policy: HangingPunctuation) -> f32 {
+    if !is_hanging_punctuation_start(ch, policy) {
+        return 0.0;
+    }
+    if classify_jlreq(ch) == JlreqCharClass::OpeningBracket {
+        return 0.5;
+    }
+    match ch {
+        '“' | '‘' | '"' | '\'' => 0.75,
+        '(' | '[' | '{' => 0.5,
+        _ => 0.0,
     }
 }
 
