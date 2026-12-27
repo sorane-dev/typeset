@@ -1143,7 +1143,7 @@ impl Paginator<'_> {
             return;
         }
 
-        self.render_subtree_in_column(b.id, band_x, band_w, &mut cur_y);
+        self.render_subtree_in_column(b.id, band_x, band_w, None, &mut cur_y);
         self.current.island_y = cur_y + 10.0;
     }
 

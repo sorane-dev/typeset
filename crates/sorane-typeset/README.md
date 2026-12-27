@@ -62,8 +62,11 @@ cargo run --locked -p sorane-typeset --features cli -- \
   --dump-ir layout.json \
   -o book.pdf book.md
 
-# Render a W3C / Vivliostyle WebPub directory
+# Render a W3C / Vivliostyle WebPub directory (supports both .html and .md chapters)
 cargo run --locked -p sorane-typeset --features cli -- --webpub --auto-fonts -o book.pdf examples/publication-book/
+
+# Render a sorane-mark project directly from sorane-mark.toml ([publication] + Mermaid SVGs)
+cargo run --locked -p sorane-typeset --features cli -- --auto-fonts --allow-safe-html -o book.pdf path/to/sorane-mark.toml
 
 # Stream standalone HTML from stdin to PDF on stdout
 cat page.html | sorane-typeset --from html --auto-fonts - -o - > page.pdf

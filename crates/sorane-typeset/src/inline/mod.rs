@@ -67,6 +67,9 @@ pub struct InlineSpan {
     pub href: Option<String>,
     /// Whether to preserve whitespace and explicit newlines (`pre` / `pre-wrap`).
     pub preserve_whitespace: bool,
+    /// Prevent soft line breaks inside this span (`white-space: nowrap`).
+    #[serde(default)]
+    pub no_wrap: bool,
     /// Raise run above baseline (used for `sup` and footnote call markers).
     pub superscript: bool,
     /// Lower run below baseline (used for `sub`).
@@ -125,6 +128,7 @@ impl InlineSpan {
             paint: None,
             href: None,
             preserve_whitespace: false,
+            no_wrap: false,
             superscript: false,
             subscript: false,
             underline: false,
@@ -170,6 +174,7 @@ impl InlineSpan {
             paint: Some(paint),
             href: None,
             preserve_whitespace: false,
+            no_wrap: false,
             superscript: false,
             subscript: false,
             underline: false,
@@ -1559,13 +1564,56 @@ pub fn layout_inline_spans_with_policy(
                     }
                 }
             }
+        } else if span.no_wrap {
+            let text = collapse_whitespace(&span.text);
+            if !text.is_empty() {
+                let mut total_w = 0.0_f32;
+                let mut parts: Vec<(FontId, String)> = Vec::new();
+                for ch in text.chars() {
+                    let fid = fonts
+                        .select_font_for_char_family(
+                            ch,
+                            span.font_family.as_deref(),
+                            span.bold,
+                            span.italic,
+                            span.mono,
+                        )
+                        .unwrap_or(FontId(0));
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    total_w += fonts.shape_run(fid, s, span.font_size_pt).advance_pt;
+                    if let Some((last_fid, last_s)) = parts.last_mut()
+                        && *last_fid == fid
+                    {
+                        last_s.push(ch);
+                    } else {
+                        parts.push((fid, ch.to_string()));
+                    }
+                }
+                let cur_max_w = if lines.is_empty() {
+                    eff_first_w
+                } else {
+                    eff_max_w
+                };
+                if !cur.is_empty() && cur.cursor_x + total_w > cur_max_w + 0.001 {
+                    flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, false);
+                }
+                for (fid, part) in parts {
+                    if !part.is_empty() {
+                        cur.push_run(&part, fid, span, fonts, line_height_override);
+                    }
+                }
+            }
         } else {
             // Shape with each original style, but find soft breaks on the whole
             // text. In particular an amendment underline must not strand a 。.
             let mut text = collapse_whitespace(&span.text);
             let mut styles = vec![(text.len(), span)];
             while let Some(next) = iter.next_if(|s| {
-                !s.preserve_whitespace && s.inline_math.is_none() && s.inline_ruby.is_none()
+                !s.preserve_whitespace
+                    && !s.no_wrap
+                    && s.inline_math.is_none()
+                    && s.inline_ruby.is_none()
             }) {
                 text.push_str(&collapse_whitespace(&next.text));
                 styles.push((text.len(), next));

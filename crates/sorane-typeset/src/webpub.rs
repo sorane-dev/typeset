@@ -7,20 +7,27 @@
 //! cross-chapter anchors, unified outlines, and per-chapter named pages.
 
 use std::{
-    collections::BTreeMap,
-    path::{Component, Path},
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     TypesetError,
+    css::parse_stylesheet,
     dom::parse_html,
     font::FontBundle,
     layout::{FragmentTree, paginate_document},
     pdf::{PdfOptions, render_pdf},
     prepare_document,
 };
+
+/// Maximum file size (bytes) accepted when inlining local images into HTML.
+pub const MAX_LOCAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_CSS_IMPORT_DEPTH: usize = 8;
 
 fn deserialize_rel<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
@@ -52,6 +59,9 @@ pub struct WebPubLink {
     /// Optional link relation(s), normalized from either a JSON string or string array.
     #[serde(default, deserialize_with = "deserialize_rel")]
     pub rel: Vec<String>,
+    /// Optional page break hint before this chapter (`"recto"`, `"verso"`, `"page"`, `"auto"`).
+    #[serde(default, rename = "pageBreakBefore")]
+    pub page_break_before: Option<String>,
 }
 
 /// Parsed W3C / Vivliostyle Web Publication Manifest (`publication.json`).
@@ -110,24 +120,60 @@ fn extract_body_inner_html(html: &str) -> &str {
     &html[content_start..content_end]
 }
 
+fn percent_decode_utf8(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn rewrite_chapter_hrefs(body: &str, url_to_anchor: &BTreeMap<String, String>) -> String {
     if url_to_anchor.is_empty() || !body.contains("href=") {
         return body.to_owned();
     }
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
-    while let Some(pos) = rest.find("href=\"") {
-        let prefix_end = pos + "href=\"".len();
-        out.push_str(&rest[..prefix_end]);
-        let after_quote = &rest[prefix_end..];
-        let Some(end_quote) = after_quote.find('"') else {
+    while let Some(pos) = rest.find("href=") {
+        let after_eq = &rest[pos + "href=".len()..];
+        let Some(quote @ ('"' | '\'')) = after_eq.chars().next() else {
+            out.push_str(&rest[..pos + "href=".len()]);
+            rest = after_eq;
+            continue;
+        };
+        out.push_str(&rest[..pos + "href=".len() + 1]);
+        let after_quote = &after_eq[1..];
+        let Some(end_quote) = after_quote.find(quote) else {
             out.push_str(after_quote);
             return out;
         };
         let raw_href = &after_quote[..end_quote];
         let rewritten = rewrite_single_href(raw_href, url_to_anchor);
         out.push_str(&rewritten);
-        out.push('"');
+        out.push(quote);
         rest = &after_quote[end_quote + 1..];
     }
     out.push_str(rest);
@@ -135,13 +181,15 @@ fn rewrite_chapter_hrefs(body: &str, url_to_anchor: &BTreeMap<String, String>) -
 }
 
 fn rewrite_single_href(raw_href: &str, url_to_anchor: &BTreeMap<String, String>) -> String {
-    if raw_href.starts_with('#')
-        || raw_href.starts_with("http://")
+    if raw_href.starts_with("http://")
         || raw_href.starts_with("https://")
         || raw_href.starts_with("mailto:")
         || raw_href.starts_with("data:")
     {
         return raw_href.to_owned();
+    }
+    if let Some(frag) = raw_href.strip_prefix('#') {
+        return format!("#{}", percent_decode_utf8(frag));
     }
     let trimmed = raw_href.strip_prefix("./").unwrap_or(raw_href);
     let (file_part, frag_part) = match trimmed.split_once('#') {
@@ -152,7 +200,7 @@ fn rewrite_single_href(raw_href: &str, url_to_anchor: &BTreeMap<String, String>)
         if let Some(frag) = frag_part
             && !frag.is_empty()
         {
-            return format!("#{frag}");
+            return format!("#{}", percent_decode_utf8(frag));
         }
         return format!("#{chapter_anchor}");
     }
@@ -183,7 +231,26 @@ pub fn combine_webpub_chapters(
     let mut url_to_anchor: BTreeMap<String, String> = BTreeMap::new();
     for (idx, (url, _)) in chapters.iter().enumerate() {
         let normalized = url.strip_prefix("./").unwrap_or(url.as_str()).to_owned();
-        url_to_anchor.insert(normalized, format!("webpub-chapter-{idx}"));
+        let anchor = format!("webpub-chapter-{idx}");
+        url_to_anchor.insert(normalized.clone(), anchor.clone());
+        let lower = normalized.to_ascii_lowercase();
+        if let Some(stem_len) = lower
+            .strip_suffix(".markdown")
+            .or_else(|| lower.strip_suffix(".md"))
+            .map(str::len)
+        {
+            url_to_anchor
+                .entry(format!("{}.html", &normalized[..stem_len]))
+                .or_insert(anchor);
+        } else if let Some(stem_len) = lower
+            .strip_suffix(".html")
+            .or_else(|| lower.strip_suffix(".htm"))
+            .map(str::len)
+        {
+            url_to_anchor
+                .entry(format!("{}.md", &normalized[..stem_len]))
+                .or_insert(anchor);
+        }
     }
 
     let mut merged_css: Vec<String> = Vec::new();
@@ -204,13 +271,33 @@ pub fn combine_webpub_chapters(
         let body = extract_body_inner_html(html);
         let rewritten = rewrite_chapter_hrefs(body, &url_to_anchor);
         let escaped_url = escape_html_attr(url);
-        let break_attr = if idx > 0 {
-            " style=\"break-before: page;\""
-        } else {
-            ""
+        let title_attr = parsed
+            .title()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                manifest
+                    .reading_order
+                    .get(idx)
+                    .and_then(|l| l.name.clone())
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .map(|t| format!(" data-chapter-title=\"{}\"", escape_html_attr(t.trim())))
+            .unwrap_or_default();
+        let break_hint = manifest
+            .reading_order
+            .get(idx)
+            .and_then(|l| l.page_break_before.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let break_attr = match break_hint.as_deref() {
+            Some("recto" | "right") => " style=\"break-before: right;\"",
+            Some("verso" | "left") => " style=\"break-before: left;\"",
+            Some("page" | "always") => " style=\"break-before: page;\"",
+            Some("auto" | "none") => "",
+            _ if idx > 0 => " style=\"break-before: page;\"",
+            _ => "",
         };
         sections_html.push_str(&format!(
-            "<section class=\"sorane-webpub-chapter\" id=\"webpub-chapter-{idx}\" data-chapter-url=\"{escaped_url}\"{break_attr}>\n{rewritten}\n</section>\n"
+            "<section class=\"sorane-webpub-chapter\" id=\"webpub-chapter-{idx}\" data-chapter-url=\"{escaped_url}\"{title_attr}{break_attr}>\n{rewritten}\n</section>\n"
         ));
     }
 
@@ -335,6 +422,404 @@ fn resolve_contained_file(
     Ok(canon)
 }
 
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("svg") => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// Safely inline relative local `<img src="...">` assets as base64 `data:` URIs.
+///
+/// Enforces `canonicalize`-based containment under `canon_root`, skips external/data URIs,
+/// ignores non-image extensions, and caps each asset at [`MAX_LOCAL_IMAGE_BYTES`].
+pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Path) -> String {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<img") {
+        return html.to_owned();
+    }
+
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+
+    while cursor < html.len() {
+        let rest_lower = &lower[cursor..];
+        let Some(rel_img) = rest_lower.find("<img") else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let img_start = cursor + rel_img;
+        let after_name = img_start + 4;
+        let next_b = html.as_bytes().get(after_name).copied();
+        if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+            out.push_str(&html[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let Some(tag_end_rel) = find_html_tag_end(&html[after_name..]) else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let tag_end = after_name + tag_end_rel + 1;
+        out.push_str(&html[cursor..img_start]);
+        let rewritten_tag = rewrite_img_src_tag(&html[img_start..tag_end], base_dir, canon_root);
+        out.push_str(&rewritten_tag);
+        cursor = tag_end;
+    }
+
+    out
+}
+
+fn find_html_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+fn rewrite_img_src_tag(tag: &str, base_dir: &Path, canon_root: &Path) -> String {
+    let bytes = tag.as_bytes();
+    let mut i = 4usize; // skip "<img"
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let (val_start, val_end, next_i) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let vs = i + 1;
+            let mut ve = vs;
+            while ve < bytes.len() && bytes[ve] != q {
+                ve += 1;
+            }
+            (vs, ve, (ve + 1).min(bytes.len()))
+        } else {
+            let vs = i;
+            let mut ve = vs;
+            while ve < bytes.len() && !bytes[ve].is_ascii_whitespace() && bytes[ve] != b'>' {
+                ve += 1;
+            }
+            (vs, ve, ve)
+        };
+        if attr_name.eq_ignore_ascii_case("src") {
+            let raw_src = tag[val_start..val_end].trim();
+            if let Some(data_uri) = load_local_image_data_uri(raw_src, base_dir, canon_root) {
+                let mut out = String::with_capacity(tag.len() + data_uri.len());
+                out.push_str(&tag[..val_start]);
+                out.push_str(&data_uri);
+                out.push_str(&tag[val_end..]);
+                return out;
+            }
+            return tag.to_owned();
+        }
+        i = next_i;
+    }
+    tag.to_owned()
+}
+
+fn load_local_image_data_uri(raw_src: &str, base_dir: &Path, canon_root: &Path) -> Option<String> {
+    let lower = raw_src.to_ascii_lowercase();
+    if raw_src.is_empty()
+        || lower.starts_with("data:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || raw_src.starts_with('#')
+    {
+        return None;
+    }
+    let no_query = raw_src.split_once('?').map(|(p, _)| p).unwrap_or(raw_src);
+    let clean = no_query.split_once('#').map(|(p, _)| p).unwrap_or(no_query);
+    let decoded = percent_decode_utf8(clean);
+    let rel = Path::new(decoded.strip_prefix("./").unwrap_or(&decoded));
+    if rel.is_absolute() {
+        return None;
+    }
+    let candidate = base_dir.join(rel);
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if !canon.starts_with(canon_root) || !canon.is_file() {
+        return None;
+    }
+    let mime = image_mime_for_path(&canon)?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(&canon).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    let b64 = BASE64_STANDARD.encode(&bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+/// Recursively resolve local CSS `@import` rules from `css_path`, confined to `canon_root`.
+pub fn resolve_css_imports_from_file(
+    css_path: &Path,
+    canon_root: &Path,
+) -> Result<String, TypesetError> {
+    let canon = std::fs::canonicalize(css_path).map_err(|e| {
+        TypesetError::WebPub(format!(
+            "failed to resolve CSS file {}: {e}",
+            css_path.display()
+        ))
+    })?;
+    if !canon.starts_with(canon_root) || !canon.is_file() {
+        return Err(TypesetError::WebPub(format!(
+            "CSS file escapes allowed directory: {}",
+            css_path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&canon).map_err(|e| {
+        TypesetError::WebPub(format!("failed to read CSS {}: {e}", canon.display()))
+    })?;
+    let mut visited = BTreeSet::new();
+    visited.insert(canon.clone());
+    let base_dir = canon.parent().unwrap_or(canon_root);
+    Ok(resolve_css_imports_inner(
+        &text,
+        base_dir,
+        canon_root,
+        0,
+        &mut visited,
+    ))
+}
+
+/// Recursively resolve local CSS `@import` rules inside `css_text`, confined to `canon_root`.
+pub fn resolve_css_imports_in_text(css_text: &str, base_dir: &Path, canon_root: &Path) -> String {
+    let mut visited = BTreeSet::new();
+    resolve_css_imports_inner(css_text, base_dir, canon_root, 0, &mut visited)
+}
+
+fn resolve_css_imports_inner(
+    css_text: &str,
+    base_dir: &Path,
+    canon_root: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+) -> String {
+    if depth >= MAX_CSS_IMPORT_DEPTH {
+        return css_text.to_owned();
+    }
+    let imports = parse_stylesheet(css_text).imports;
+    if imports.is_empty() {
+        return css_text.to_owned();
+    }
+    let mut expanded = String::new();
+    for imp in imports {
+        let lower = imp.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+        {
+            continue;
+        }
+        let rel = Path::new(imp.strip_prefix("./").unwrap_or(&imp));
+        if rel.is_absolute() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(base_dir.join(rel)) else {
+            continue;
+        };
+        if !canon.starts_with(canon_root) || !canon.is_file() || !visited.insert(canon.clone()) {
+            continue;
+        }
+        if let Ok(child_css) = std::fs::read_to_string(&canon) {
+            let child_dir = canon.parent().unwrap_or(base_dir);
+            let resolved =
+                resolve_css_imports_inner(&child_css, child_dir, canon_root, depth + 1, visited);
+            expanded.push_str(&resolved);
+            expanded.push('\n');
+        }
+    }
+    expanded.push_str(css_text);
+    expanded
+}
+
+/// Resolve a relative resource path strictly within `canon_root`, rejecting path traversal
+/// and symlink escapes.
+pub fn resolve_contained_file_under(
+    canon_root: &Path,
+    base_dir: &Path,
+    rel_url: &str,
+    label: &str,
+) -> Result<PathBuf, TypesetError> {
+    resolve_contained_file(canon_root, base_dir, rel_url, label)
+}
+
+/// Load a WebPub manifest file, `base_css`, shared CSS resources, and ordered chapters,
+/// applying `transform_chapter(url, path, raw_text)` to each chapter before inlining local
+/// images and rendering a unified PDF.
+pub fn render_webpub_manifest_file_with_transform<F>(
+    manifest_path: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
+    let dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+        TypesetError::WebPub(format!(
+            "failed to resolve publication directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let canon_manifest = std::fs::canonicalize(manifest_path).map_err(|e| {
+        TypesetError::WebPub(format!(
+            "failed to resolve manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    if !canon_manifest.starts_with(&canon_dir) || !canon_manifest.is_file() {
+        return Err(TypesetError::WebPub(format!(
+            "manifest escapes publication directory: {}",
+            manifest_path.display()
+        )));
+    }
+    load_and_render_webpub_with_transform(
+        dir,
+        &canon_dir,
+        &canon_manifest,
+        base_css,
+        extra_css,
+        fonts,
+        pdf_options,
+        transform_chapter,
+    )
+}
+
+/// Load `publication.json`, `base_css`, shared CSS resources, and ordered chapters from `dir`,
+/// applying `transform_chapter(url, path, raw_text)` to each chapter before inlining local
+/// images and rendering a unified PDF.
+pub fn render_webpub_directory_with_transform<F>(
+    dir: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+        TypesetError::WebPub(format!(
+            "failed to resolve publication directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let manifest_path = resolve_contained_file(&canon_dir, dir, "publication.json", "manifest")?;
+    load_and_render_webpub_with_transform(
+        dir,
+        &canon_dir,
+        &manifest_path,
+        base_css,
+        extra_css,
+        fonts,
+        pdf_options,
+        transform_chapter,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_and_render_webpub_with_transform<F>(
+    dir: &Path,
+    canon_dir: &Path,
+    manifest_path: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    mut transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
+    let manifest_text = std::fs::read_to_string(manifest_path).map_err(|e| {
+        TypesetError::WebPub(format!("failed to read {}: {e}", manifest_path.display()))
+    })?;
+    let manifest = parse_webpub_manifest(&manifest_text)?;
+
+    let mut owned_css: Vec<String> = Vec::new();
+    for css in base_css {
+        owned_css.push(resolve_css_imports_in_text(css, dir, canon_dir));
+    }
+    for res in &manifest.resources {
+        if !res.url.to_ascii_lowercase().ends_with(".css") {
+            continue;
+        }
+        let css_path = resolve_contained_file(canon_dir, dir, &res.url, "CSS resource")?;
+        let css_text = resolve_css_imports_from_file(&css_path, canon_dir)?;
+        owned_css.push(css_text);
+    }
+    for css in extra_css {
+        owned_css.push(resolve_css_imports_in_text(css, dir, canon_dir));
+    }
+
+    let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
+    for item in &manifest.reading_order {
+        let chapter_path = resolve_contained_file(canon_dir, dir, &item.url, "chapter")?;
+        let raw_text = std::fs::read_to_string(&chapter_path).map_err(|e| {
+            TypesetError::WebPub(format!(
+                "failed to read chapter {}: {e}",
+                chapter_path.display()
+            ))
+        })?;
+        let raw_html = transform_chapter(&item.url, &chapter_path, &raw_text)?;
+        let chapter_dir = chapter_path.parent().unwrap_or(dir);
+        let html = inline_local_images_in_html(&raw_html, chapter_dir, canon_dir);
+        chapters.push((item.url.clone(), html));
+    }
+
+    let css_refs: Vec<&str> = owned_css.iter().map(String::as_str).collect();
+    render_webpub_chapters_to_pdf(&manifest, &chapters, &css_refs, fonts, pdf_options)
+}
+
 /// Load `publication.json`, shared CSS resources, and ordered HTML chapters from `dir`,
 /// then paginate and render them into a single unified PDF.
 pub fn render_webpub_directory_to_pdf(
@@ -343,48 +828,14 @@ pub fn render_webpub_directory_to_pdf(
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
-    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
-        TypesetError::WebPub(format!(
-            "failed to resolve publication directory {}: {e}",
-            dir.display()
-        ))
-    })?;
-    let manifest_path = resolve_contained_file(&canon_dir, dir, "publication.json", "manifest")?;
-    let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|e| {
-        TypesetError::WebPub(format!("failed to read {}: {e}", manifest_path.display()))
-    })?;
-    let manifest = parse_webpub_manifest(&manifest_text)?;
-
-    let mut owned_css: Vec<String> = Vec::new();
-    for res in &manifest.resources {
-        if !res.url.to_ascii_lowercase().ends_with(".css") {
-            continue;
-        }
-        let css_path = resolve_contained_file(&canon_dir, dir, &res.url, "CSS resource")?;
-        let css_text = std::fs::read_to_string(&css_path).map_err(|e| {
-            TypesetError::WebPub(format!(
-                "failed to read CSS resource {}: {e}",
-                css_path.display()
-            ))
-        })?;
-        owned_css.push(css_text);
-    }
-
-    let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
-    for item in &manifest.reading_order {
-        let chapter_path = resolve_contained_file(&canon_dir, dir, &item.url, "chapter")?;
-        let html = std::fs::read_to_string(&chapter_path).map_err(|e| {
-            TypesetError::WebPub(format!(
-                "failed to read chapter {}: {e}",
-                chapter_path.display()
-            ))
-        })?;
-        chapters.push((item.url.clone(), html));
-    }
-
-    let mut css_refs: Vec<&str> = owned_css.iter().map(String::as_str).collect();
-    css_refs.extend_from_slice(extra_css);
-    render_webpub_chapters_to_pdf(&manifest, &chapters, &css_refs, fonts, pdf_options)
+    render_webpub_directory_with_transform(
+        dir,
+        &[],
+        extra_css,
+        fonts,
+        pdf_options,
+        |_url, _path, raw| Ok(raw.to_owned()),
+    )
 }
 
 #[cfg(all(test, unix))]

@@ -321,7 +321,7 @@ impl BoxBuilder<'_> {
                     html_id: None,
                     role: None,
                     kind: BoxKind::Text(text.clone()),
-                    style: parent_style.clone(),
+                    style: ComputedStyle::inherit_from(parent_style),
                     children: Vec::new(),
                 }))
             }
@@ -444,7 +444,7 @@ impl BoxBuilder<'_> {
                     && let ContentValue::Items(ref items) = before_style.content
                     && !items.is_empty()
                 {
-                    raw_children.push(self.alloc(LayoutBox {
+                    let gen_id = self.alloc(LayoutBox {
                         id: BoxId(0),
                         dom_node: Some(node_id),
                         tag: None,
@@ -456,7 +456,57 @@ impl BoxBuilder<'_> {
                         },
                         style: before_style.clone(),
                         children: Vec::new(),
-                    }));
+                    });
+                    if before_style.float == FloatValue::Footnote {
+                        let mut fn_children = Vec::new();
+                        if let Some(ref call_style) = pseudo_set.footnote_call
+                            && matches!(call_style.content, ContentValue::Items(ref ci) if !ci.is_empty())
+                        {
+                            fn_children.push(self.alloc(LayoutBox {
+                                id: BoxId(0),
+                                dom_node: Some(node_id),
+                                tag: None,
+                                html_id: None,
+                                role: None,
+                                kind: BoxKind::Generated {
+                                    pseudo: PseudoElement::FootnoteCall,
+                                    content: call_style.content.clone(),
+                                },
+                                style: call_style.clone(),
+                                children: Vec::new(),
+                            }));
+                        }
+                        if let Some(ref marker_style) = pseudo_set.footnote_marker
+                            && matches!(marker_style.content, ContentValue::Items(ref mi) if !mi.is_empty())
+                        {
+                            fn_children.push(self.alloc(LayoutBox {
+                                id: BoxId(0),
+                                dom_node: Some(node_id),
+                                tag: None,
+                                html_id: None,
+                                role: None,
+                                kind: BoxKind::Generated {
+                                    pseudo: PseudoElement::FootnoteMarker,
+                                    content: marker_style.content.clone(),
+                                },
+                                style: marker_style.clone(),
+                                children: Vec::new(),
+                            }));
+                        }
+                        fn_children.push(gen_id);
+                        raw_children.push(self.alloc(LayoutBox {
+                            id: BoxId(0),
+                            dom_node: Some(node_id),
+                            tag: None,
+                            html_id: None,
+                            role: None,
+                            kind: BoxKind::Footnote,
+                            style: before_style.clone(),
+                            children: fn_children,
+                        }));
+                    } else {
+                        raw_children.push(gen_id);
+                    }
                 }
 
                 if matches!(kind, BoxKind::Footnote) {
@@ -506,7 +556,7 @@ impl BoxBuilder<'_> {
                     && let ContentValue::Items(ref items) = after_style.content
                     && !items.is_empty()
                 {
-                    raw_children.push(self.alloc(LayoutBox {
+                    let gen_id = self.alloc(LayoutBox {
                         id: BoxId(0),
                         dom_node: Some(node_id),
                         tag: None,
@@ -518,7 +568,57 @@ impl BoxBuilder<'_> {
                         },
                         style: after_style.clone(),
                         children: Vec::new(),
-                    }));
+                    });
+                    if after_style.float == FloatValue::Footnote {
+                        let mut fn_children = Vec::new();
+                        if let Some(ref call_style) = pseudo_set.footnote_call
+                            && matches!(call_style.content, ContentValue::Items(ref ci) if !ci.is_empty())
+                        {
+                            fn_children.push(self.alloc(LayoutBox {
+                                id: BoxId(0),
+                                dom_node: Some(node_id),
+                                tag: None,
+                                html_id: None,
+                                role: None,
+                                kind: BoxKind::Generated {
+                                    pseudo: PseudoElement::FootnoteCall,
+                                    content: call_style.content.clone(),
+                                },
+                                style: call_style.clone(),
+                                children: Vec::new(),
+                            }));
+                        }
+                        if let Some(ref marker_style) = pseudo_set.footnote_marker
+                            && matches!(marker_style.content, ContentValue::Items(ref mi) if !mi.is_empty())
+                        {
+                            fn_children.push(self.alloc(LayoutBox {
+                                id: BoxId(0),
+                                dom_node: Some(node_id),
+                                tag: None,
+                                html_id: None,
+                                role: None,
+                                kind: BoxKind::Generated {
+                                    pseudo: PseudoElement::FootnoteMarker,
+                                    content: marker_style.content.clone(),
+                                },
+                                style: marker_style.clone(),
+                                children: Vec::new(),
+                            }));
+                        }
+                        fn_children.push(gen_id);
+                        raw_children.push(self.alloc(LayoutBox {
+                            id: BoxId(0),
+                            dom_node: Some(node_id),
+                            tag: None,
+                            html_id: None,
+                            role: None,
+                            kind: BoxKind::Footnote,
+                            style: after_style.clone(),
+                            children: fn_children,
+                        }));
+                    } else {
+                        raw_children.push(gen_id);
+                    }
                 }
 
                 let children = match kind {
@@ -631,7 +731,7 @@ impl BoxBuilder<'_> {
                             html_id: None,
                             role: None,
                             kind: BoxKind::AnonymousBlock,
-                            style: parent_style.clone(),
+                            style: ComputedStyle::inherit_from(parent_style),
                             children: std::mem::take(&mut inline_run),
                         });
                         out.push(anon);
@@ -658,7 +758,7 @@ impl BoxBuilder<'_> {
                     html_id: None,
                     role: None,
                     kind: BoxKind::AnonymousBlock,
-                    style: parent_style.clone(),
+                    style: ComputedStyle::inherit_from(parent_style),
                     children: inline_run,
                 });
                 out.push(anon);

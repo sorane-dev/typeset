@@ -17,14 +17,22 @@ use std::{
 };
 
 use sorane_mark::typesetting::{Profile, Settings};
-use sorane_mark::{FootnoteMode, HeadingIds, RenderOptions, StandaloneOptions, WritingMode};
+use sorane_mark::{
+    BASE_CSS, FootnoteMode, HeadingIds, ProjectConfig, PublicationEntry, RenderOptions,
+    StandaloneOptions, Theme, WritingMode, build_paged_media_css, build_shared_publication_css,
+    generate_toc_html,
+};
 use sorane_typeset::{
     font::{FontBundle, FontRole},
     layout::{DrawItem, FragmentTree, PageFragment, SemanticTag, TableCellTag, paginate_document},
     pdf::{PdfOptions, render_pdf},
     prepare_document,
     wasm::parse_pdf_standard,
-    webpub::render_webpub_directory_to_pdf,
+    webpub::{
+        WebPubLink, WebPubManifest, inline_local_images_in_html, parse_webpub_manifest,
+        render_webpub_chapters_to_pdf, render_webpub_manifest_file_with_transform,
+        resolve_contained_file_under, resolve_css_imports_from_file,
+    },
 };
 
 const USAGE: &str = "\
@@ -32,10 +40,12 @@ Usage: sorane-typeset [check] [OPTIONS] [INPUT]
 
 INPUT may be a Markdown file (.md/.markdown), HTML file (.html/.htm),
 a legislative manuscript (.law.json), a publication.json manifest,
-a WebPub directory, or '-' for stdin (default: '-').
+a sorane-mark.toml project config, a WebPub/project directory,
+or '-' for stdin (default: '-').
 
 Mode & Output:
-      --from markdown|html|webpub|legislation   Override input format detection
+      --from markdown|html|webpub|project|legislation
+                                    Override input format detection
       --part NAME                   Legislative paper: outline, bill, reason, comparison, references
       --webpub                      Alias for --from webpub
   -o, --out FILE                    Write PDF to FILE (or '-' for stdout; default: '-')
@@ -67,6 +77,7 @@ Markdown / Standalone options:
       --sectionize                  Wrap heading sections in <section>
       --target-counter-pages        Emit target-counter(..., pages) CSS rules
       --highlight                   Enable syntax highlighting in code blocks
+      --allow-safe-html             Allow strict XSS-safe raw HTML & heading classes in Markdown
       --no-print-styles             Omit print stylesheets in standalone HTML
 
 CSS & PDF options:
@@ -75,7 +86,7 @@ CSS & PDF options:
       --lang LANG                   PDF metadata RFC 3066 language tag
       --no-tagged                   Disable Tagged PDF (/StructTreeRoot)
       --no-links                    Disable clickable PDF link annotations
-      --pdf-standard default|pdf-a2b|pdf-ua1|pdf-a2b-ua1
+      --pdf-standard default|pdf-a2b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1
   -h, --help                        Print this help message
   -V, --version                     Print version
 ";
@@ -86,6 +97,7 @@ enum InputMode {
     Legislation,
     Html,
     WebPub,
+    ProjectConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +138,7 @@ struct CliConfig {
     sectionize: bool,
     target_counter_pages: bool,
     highlight: bool,
+    allow_safe_html: bool,
     no_print_styles: bool,
     pdf: PdfOptions,
 }
@@ -155,6 +168,7 @@ impl Default for CliConfig {
             sectionize: false,
             target_counter_pages: false,
             highlight: false,
+            allow_safe_html: false,
             no_print_styles: false,
             pdf: PdfOptions::default(),
         }
@@ -175,8 +189,9 @@ fn parse_mode(raw: &str) -> Result<InputMode, String> {
         "legislation" => Ok(InputMode::Legislation),
         "html" | "htm" => Ok(InputMode::Html),
         "webpub" | "publication" => Ok(InputMode::WebPub),
+        "project" | "toml" => Ok(InputMode::ProjectConfig),
         other => Err(format!(
-            "unknown --from mode {other:?}; expected markdown, html, legislation or webpub"
+            "unknown --from mode {other:?}; expected markdown, html, legislation, webpub, or project"
         )),
     }
 }
@@ -293,6 +308,7 @@ where
             "--sectionize" => cfg.sectionize = true,
             "--target-counter-pages" => cfg.target_counter_pages = true,
             "--highlight" => cfg.highlight = true,
+            "--allow-safe-html" => cfg.allow_safe_html = true,
             "--no-print-styles" => cfg.no_print_styles = true,
             "--title" => cfg.pdf.title = Some(next_value(&mut args, "--title")?),
             "--lang" => cfg.pdf.lang = Some(next_value(&mut args, "--lang")?),
@@ -524,6 +540,22 @@ fn load_fonts(cfg: &CliConfig) -> Result<FontBundle, String> {
 
 fn detect_mode(input: &str, explicit: Option<InputMode>) -> InputMode {
     if let Some(m) = explicit {
+        if m == InputMode::WebPub && input != "-" {
+            let path = Path::new(input);
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            {
+                return InputMode::ProjectConfig;
+            }
+            if path.is_dir()
+                && !path.join("publication.json").is_file()
+                && path.join("sorane-mark.toml").is_file()
+            {
+                return InputMode::ProjectConfig;
+            }
+        }
         return m;
     }
     if input == "-" {
@@ -534,6 +566,12 @@ fn detect_mode(input: &str, explicit: Option<InputMode>) -> InputMode {
     }
     let path = Path::new(input);
     if path.is_dir() {
+        if path.join("publication.json").is_file() {
+            return InputMode::WebPub;
+        }
+        if path.join("sorane-mark.toml").is_file() {
+            return InputMode::ProjectConfig;
+        }
         return InputMode::WebPub;
     }
     if path
@@ -543,6 +581,13 @@ fn detect_mode(input: &str, explicit: Option<InputMode>) -> InputMode {
     {
         return InputMode::WebPub;
     }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("sorane-mark.toml"))
+    {
+        return InputMode::ProjectConfig;
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -551,8 +596,437 @@ fn detect_mode(input: &str, explicit: Option<InputMode>) -> InputMode {
     {
         Some("html" | "htm" | "xhtml") => InputMode::Html,
         Some("json") => InputMode::WebPub,
+        Some("toml") => InputMode::ProjectConfig,
         _ => InputMode::Markdown,
     }
+}
+
+fn is_markdown_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn wrap_chapter_html(body: &str, title: Option<&str>, lang: Option<&str>) -> String {
+    let lang_attr = lang
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!(" lang=\"{}\"", escape_html_text(l.trim())))
+        .unwrap_or_default();
+    let title_tag = title
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("<title>{}</title>", escape_html_text(t.trim())))
+        .unwrap_or_default();
+    format!(
+        "<!DOCTYPE html>\n<html{lang_attr}>\n<head><meta charset=\"utf-8\">{title_tag}</head>\n<body>\n{body}\n</body>\n</html>\n"
+    )
+}
+
+fn render_markdown_chapter_html(
+    source: &str,
+    render_opts: &RenderOptions,
+    theme: Option<&Theme>,
+    fallback_lang: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    let rendered = sorane_mark::Renderer::with_options(render_opts)
+        .theme_opt(theme)
+        .render(source)
+        .map_err(|e| format!("failed to render Markdown chapter: {e}"))?;
+    let meta_opts = rendered
+        .document
+        .metadata
+        .as_ref()
+        .map(StandaloneOptions::from_metadata);
+    let title = meta_opts
+        .as_ref()
+        .and_then(|m| m.title.clone())
+        .or_else(|| rendered.document.headings.first().map(|h| h.text.clone()));
+    let lang = meta_opts
+        .as_ref()
+        .and_then(|m| m.lang.as_deref())
+        .or(fallback_lang);
+    let html = wrap_chapter_html(&rendered.document.html, title.as_deref(), lang);
+    let theme_css = rendered.stylesheet.map(|s| s.css);
+    Ok((html, title, theme_css))
+}
+
+fn has_explicit_print_cli_opts(cfg: &CliConfig) -> bool {
+    cfg.page_size.is_some()
+        || cfg.page_margin.is_some()
+        || cfg.writing_mode.is_some()
+        || cfg.spread
+        || cfg.target_counter_pages
+        || cfg.inline_footnotes
+        || cfg.profile.is_some()
+}
+
+fn run_webpub_mode(
+    cfg: &CliConfig,
+    css_refs: &[&str],
+    fonts: &FontBundle,
+) -> Result<(FragmentTree, Vec<u8>), String> {
+    let input_path = Path::new(&cfg.input);
+    let (dir, manifest_path) = if input_path.is_dir() {
+        (input_path, input_path.join("publication.json"))
+    } else {
+        let d = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        (d, input_path.to_path_buf())
+    };
+    let canon_dir = fs::canonicalize(dir).map_err(|e| {
+        format!(
+            "failed to resolve publication directory {}: {e}",
+            dir.display()
+        )
+    })?;
+    let manifest_rel = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid manifest filename: {}", manifest_path.display()))?;
+    let canon_manifest = resolve_contained_file_under(&canon_dir, dir, manifest_rel, "manifest")
+        .map_err(|e| e.to_string())?;
+    let manifest_text = fs::read_to_string(&canon_manifest)
+        .map_err(|e| format!("failed to read {}: {e}", canon_manifest.display()))?;
+    let manifest = parse_webpub_manifest(&manifest_text).map_err(|e| e.to_string())?;
+
+    let has_md = manifest
+        .reading_order
+        .iter()
+        .any(|entry| is_markdown_path(&entry.url));
+    let has_manifest_css = manifest
+        .resources
+        .iter()
+        .any(|res| res.url.to_ascii_lowercase().ends_with(".css"));
+
+    let mut base_css: Vec<String> = Vec::new();
+    if has_md && !cfg.no_print_styles {
+        base_css.push(format!("@layer sorane-base {{\n{BASE_CSS}\n}}\n"));
+        if (!has_manifest_css && cfg.extra_css.is_empty()) || has_explicit_print_cli_opts(cfg) {
+            let standalone_opts = StandaloneOptions {
+                print_styles: true,
+                page_size: cfg.page_size.clone(),
+                page_margin: cfg.page_margin.clone(),
+                writing_mode: cfg.writing_mode.unwrap_or_default(),
+                typesetting: cfg.profile.map(Settings::new),
+                spread: cfg.spread,
+                target_counter_pages: cfg.target_counter_pages,
+                paged_footnotes_css: cfg.inline_footnotes,
+                ..StandaloneOptions::default()
+            };
+            let lang = manifest
+                .in_language
+                .as_deref()
+                .or(cfg.pdf.lang.as_deref())
+                .unwrap_or("en");
+            base_css.push(build_paged_media_css(
+                &standalone_opts,
+                lang,
+                cfg.inline_footnotes,
+            ));
+        }
+    }
+    let base_css_refs: Vec<&str> = base_css.iter().map(String::as_str).collect();
+    let render_opts = RenderOptions {
+        heading_ids: HeadingIds::Docs,
+        footnotes: if cfg.inline_footnotes {
+            FootnoteMode::InlinePaged
+        } else {
+            FootnoteMode::Endnotes
+        },
+        sectionize: cfg.sectionize,
+        highlight_code: cfg.highlight,
+        allow_safe_html: cfg.allow_safe_html,
+        ..RenderOptions::default()
+    };
+    let manifest_lang = manifest.in_language.clone();
+
+    render_webpub_manifest_file_with_transform(
+        &canon_manifest,
+        &base_css_refs,
+        css_refs,
+        fonts,
+        &cfg.pdf,
+        |url, _path, raw| {
+            if is_markdown_path(url) {
+                let (html, _, _) =
+                    render_markdown_chapter_html(raw, &render_opts, None, manifest_lang.as_deref())
+                        .map_err(sorane_typeset::TypesetError::WebPub)?;
+                Ok(html)
+            } else {
+                Ok(raw.to_owned())
+            }
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn run_project_config_mode(
+    cfg: &CliConfig,
+    css_refs: &[&str],
+    fonts: &FontBundle,
+) -> Result<(FragmentTree, Vec<u8>), String> {
+    let input_path = Path::new(&cfg.input);
+    let (project_dir, toml_path) = if input_path.is_dir() {
+        (input_path, input_path.join("sorane-mark.toml"))
+    } else {
+        let d = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        (d, input_path.to_path_buf())
+    };
+    let canon_dir = fs::canonicalize(project_dir).map_err(|e| {
+        format!(
+            "failed to resolve project directory {}: {e}",
+            project_dir.display()
+        )
+    })?;
+    let toml_rel = toml_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid config filename: {}", toml_path.display()))?;
+    let canon_toml = resolve_contained_file_under(&canon_dir, project_dir, toml_rel, "config")
+        .map_err(|e| e.to_string())?;
+    let toml_text = fs::read_to_string(&canon_toml)
+        .map_err(|e| format!("failed to read {}: {e}", canon_toml.display()))?;
+    let project = ProjectConfig::from_toml(&toml_text).map_err(|e| e.to_string())?;
+    let pub_cfg = project
+        .publication
+        .ok_or_else(|| "sorane-mark.toml is missing [publication] section".to_owned())?;
+    if pub_cfg.entries.is_empty() {
+        return Err("[publication].entries in sorane-mark.toml is empty".to_owned());
+    }
+
+    let had_options = project.options.is_some();
+    let mut render_opts = project.options.unwrap_or_default();
+    if !had_options {
+        render_opts.heading_ids = HeadingIds::Docs;
+    }
+    if pub_cfg.inline_footnotes || cfg.inline_footnotes {
+        render_opts.footnotes = FootnoteMode::InlinePaged;
+    }
+    if pub_cfg.sectionize || cfg.sectionize {
+        render_opts.sectionize = true;
+    }
+    if pub_cfg.allow_safe_html || cfg.allow_safe_html {
+        render_opts.allow_safe_html = true;
+    }
+    if cfg.highlight {
+        render_opts.highlight_code = true;
+    }
+
+    let theme = if let Some(theme_path) = project.theme.as_deref()
+        && theme_path != "auto"
+        && (theme_path.to_ascii_lowercase().ends_with(".yaml")
+            || theme_path.to_ascii_lowercase().ends_with(".yml"))
+    {
+        let resolved =
+            resolve_contained_file_under(&canon_dir, project_dir, theme_path, "theme YAML")
+                .map_err(|e| e.to_string())?;
+        let yaml = fs::read_to_string(&resolved)
+            .map_err(|e| format!("failed to read theme {}: {e}", resolved.display()))?;
+        Some(Theme::from_yaml(&yaml).map_err(|e| format!("invalid theme YAML: {e}"))?)
+    } else {
+        None
+    };
+
+    let pub_theme_css = if let Some(theme_path) = pub_cfg.theme.as_deref()
+        && theme_path.to_ascii_lowercase().ends_with(".css")
+    {
+        let resolved =
+            resolve_contained_file_under(&canon_dir, project_dir, theme_path, "publication CSS")
+                .map_err(|e| e.to_string())?;
+        Some(resolve_css_imports_from_file(&resolved, &canon_dir).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let mut standalone_opts = project.standalone.unwrap_or_default();
+    if let Some(title) = &pub_cfg.title {
+        standalone_opts.title = Some(title.clone());
+    }
+    if let Some(lang) = &pub_cfg.lang {
+        standalone_opts.lang = Some(lang.clone());
+    }
+    if let Some(size) = &pub_cfg.size {
+        standalone_opts.page_size = Some(size.clone());
+    }
+    if let Some(margin) = &pub_cfg.margin {
+        standalone_opts.page_margin = Some(margin.clone());
+    }
+    if pub_cfg.writing_mode != WritingMode::default() {
+        standalone_opts.writing_mode = pub_cfg.writing_mode;
+    }
+    standalone_opts.spread |= pub_cfg.spread;
+    standalone_opts.target_counter_pages |= pub_cfg.target_counter_pages;
+    standalone_opts.paged_footnotes_css |= pub_cfg.inline_footnotes;
+
+    if let Some(size) = &cfg.page_size {
+        standalone_opts.page_size = Some(size.clone());
+    }
+    if let Some(margin) = &cfg.page_margin {
+        standalone_opts.page_margin = Some(margin.clone());
+    }
+    if let Some(mode) = cfg.writing_mode {
+        standalone_opts.writing_mode = mode;
+    }
+    if cfg.spread {
+        standalone_opts.spread = true;
+    }
+    if cfg.target_counter_pages {
+        standalone_opts.target_counter_pages = true;
+    }
+    if cfg.inline_footnotes {
+        standalone_opts.paged_footnotes_css = true;
+    }
+    if let Some(p) = cfg.profile {
+        let mut settings = Settings::new(p);
+        settings.writing_mode = cfg.writing_mode;
+        standalone_opts.typesetting = Some(settings);
+    }
+    standalone_opts.print_styles = !cfg.no_print_styles;
+
+    let lang = standalone_opts
+        .lang
+        .as_deref()
+        .or(pub_cfg.lang.as_deref())
+        .or(cfg.pdf.lang.as_deref())
+        .unwrap_or("en");
+
+    let mut reading_order: Vec<WebPubLink> = Vec::with_capacity(pub_cfg.entries.len() + 1);
+    let mut chapters: Vec<(String, String)> = Vec::with_capacity(pub_cfg.entries.len() + 1);
+    let mut pub_entries: Vec<PublicationEntry> = Vec::with_capacity(pub_cfg.entries.len());
+    let mut theme_css: Option<String> = None;
+    let mut has_toc_entry = false;
+
+    for entry in &pub_cfg.entries {
+        if let Some(fname) = Path::new(entry).file_name().and_then(|n| n.to_str())
+            && (fname.eq_ignore_ascii_case("toc.md") || fname.eq_ignore_ascii_case("toc.html"))
+        {
+            has_toc_entry = true;
+        }
+        let chapter_path =
+            resolve_contained_file_under(&canon_dir, project_dir, entry, "publication entry")
+                .map_err(|e| e.to_string())?;
+        let raw_text = fs::read_to_string(&chapter_path)
+            .map_err(|e| format!("failed to read entry {}: {e}", chapter_path.display()))?;
+        let (raw_html, extracted_title) = if is_markdown_path(entry) {
+            let (html, title, tcss) =
+                render_markdown_chapter_html(&raw_text, &render_opts, theme.as_ref(), Some(lang))?;
+            if theme_css.is_none() {
+                theme_css = tcss;
+            }
+            (html, title)
+        } else {
+            let parsed = sorane_typeset::dom::parse_html(&raw_text);
+            let title = parsed.title();
+            (raw_text, title)
+        };
+        let chapter_dir = chapter_path.parent().unwrap_or(project_dir);
+        let html = inline_local_images_in_html(&raw_html, chapter_dir, &canon_dir);
+        let title = extracted_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
+                Path::new(entry)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(entry)
+                    .to_owned()
+            });
+        reading_order.push(WebPubLink {
+            url: entry.clone(),
+            name: Some(title.clone()),
+            rel: Vec::new(),
+            page_break_before: None,
+        });
+        pub_entries.push(PublicationEntry {
+            url: entry.clone(),
+            title,
+            rel: None,
+        });
+        chapters.push((entry.clone(), html));
+    }
+
+    if pub_cfg.toc && !has_toc_entry {
+        let toc_title = pub_cfg
+            .toc_title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
+                if lang.to_ascii_lowercase().starts_with("ja") {
+                    "目次"
+                } else {
+                    "Table of Contents"
+                }
+            });
+        let toc_html = generate_toc_html(
+            toc_title,
+            lang,
+            &pub_entries,
+            &[],
+            standalone_opts.writing_mode,
+        );
+        reading_order.insert(
+            0,
+            WebPubLink {
+                url: "__sorane_toc__.html".to_owned(),
+                name: Some(toc_title.to_owned()),
+                rel: vec!["contents".to_owned()],
+                page_break_before: None,
+            },
+        );
+        chapters.insert(0, ("__sorane_toc__.html".to_owned(), toc_html));
+    }
+
+    let manifest = WebPubManifest {
+        name: pub_cfg
+            .title
+            .clone()
+            .or_else(|| standalone_opts.title.clone()),
+        in_language: Some(lang.to_owned()),
+        reading_progression: Some(match standalone_opts.writing_mode {
+            WritingMode::Vertical => "rtl".to_owned(),
+            #[allow(unreachable_patterns)]
+            _ => "ltr".to_owned(),
+        }),
+        reading_order,
+        resources: Vec::new(),
+    };
+
+    let mut merged_css: Vec<String> = Vec::new();
+    if !cfg.no_print_styles {
+        merged_css.push(build_shared_publication_css(
+            theme_css.as_deref(),
+            &standalone_opts,
+            lang,
+        ));
+    }
+    if let Some(css) = pub_theme_css {
+        merged_css.push(css);
+    }
+    for css in css_refs {
+        merged_css.push((*css).to_owned());
+    }
+    let merged_css_refs: Vec<&str> = merged_css.iter().map(String::as_str).collect();
+
+    render_webpub_chapters_to_pdf(&manifest, &chapters, &merged_css_refs, fonts, &cfg.pdf)
+        .map_err(|e| e.to_string())
 }
 
 fn read_input_text(input: &str) -> Result<String, String> {
@@ -663,8 +1137,14 @@ fn run() -> Result<(), String> {
         owned_css.push(settings.css());
     }
     for css_path in &cfg.extra_css {
-        let text = fs::read_to_string(css_path)
-            .map_err(|e| format!("failed to read CSS {}: {e}", css_path.display()))?;
+        let css_dir = css_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_root = fs::canonicalize(css_dir)
+            .map_err(|e| format!("failed to resolve CSS directory {}: {e}", css_dir.display()))?;
+        let text =
+            resolve_css_imports_from_file(css_path, &canon_root).map_err(|e| e.to_string())?;
         owned_css.push(text);
     }
     let css_refs: Vec<&str> = owned_css.iter().map(String::as_str).collect();
@@ -673,19 +1153,8 @@ fn run() -> Result<(), String> {
         return Err("--part requires legislation input".into());
     }
     let (tree, pdf_bytes) = match mode {
-        InputMode::WebPub => {
-            let input_path = Path::new(&cfg.input);
-            let dir = if input_path.is_dir() {
-                input_path
-            } else {
-                input_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-            };
-            render_webpub_directory_to_pdf(dir, &css_refs, &fonts, &cfg.pdf)
-                .map_err(|e| e.to_string())?
-        }
+        InputMode::WebPub => run_webpub_mode(&cfg, &css_refs, &fonts)?,
+        InputMode::ProjectConfig => run_project_config_mode(&cfg, &css_refs, &fonts)?,
         InputMode::Html | InputMode::Legislation | InputMode::Markdown => {
             let source = read_input_text(&cfg.input)?;
             let html = match mode {
@@ -705,6 +1174,7 @@ fn run() -> Result<(), String> {
                         },
                         sectionize: cfg.sectionize,
                         highlight_code: cfg.highlight,
+                        allow_safe_html: cfg.allow_safe_html,
                         ..RenderOptions::default()
                     };
                     let mut standalone_opts = StandaloneOptions {
@@ -735,7 +1205,20 @@ fn run() -> Result<(), String> {
                     rendered.standalone_html(&standalone_opts)
                 }
                 InputMode::Html => source,
-                InputMode::WebPub => unreachable!(),
+                InputMode::WebPub | InputMode::ProjectConfig => unreachable!(),
+            };
+            let html = if cfg.input != "-" {
+                let input_dir = Path::new(&cfg.input)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Ok(canon_root) = fs::canonicalize(input_dir) {
+                    inline_local_images_in_html(&html, input_dir, &canon_root)
+                } else {
+                    html
+                }
+            } else {
+                html
             };
             let doc = prepare_document(&html, &css_refs);
             if let Some(name) = doc

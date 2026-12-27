@@ -9,10 +9,16 @@ use serde::Serialize;
 use crate::css::{
     MarginBoxType, PagePseudo, PageRule, RawDeclaration, Stylesheet,
     values::{
-        ContentValue, PageSize, PageSizeSpec, parse_box_shorthand_4, parse_content_value,
-        parse_length_percentage, parse_page_size,
+        ContentValue, PageSize, PageSizeSpec, eval_math_length_pt, parse_box_shorthand_4,
+        parse_content_value, parse_length_percentage, parse_page_size, resolve_vars,
     },
 };
+
+fn parse_page_length_pt(val: &str, fs: f32, root_fs: f32) -> Option<f32> {
+    parse_length_percentage(val)
+        .and_then(|l| l.to_pt(fs, root_fs, None))
+        .or_else(|| eval_math_length_pt(val, fs, root_fs))
+}
 
 use super::{
     cascade::{extract_color_token, parse_border_width_pt},
@@ -114,9 +120,7 @@ impl ResolvedPageMaster {
                     }
                 }
                 "margin-top" | "margin-block-start" => {
-                    if let Some(pt) =
-                        parse_length_percentage(val).and_then(|l| l.to_pt(10.0, 12.0, None))
-                    {
+                    if let Some(pt) = parse_page_length_pt(val, 10.0, 12.0) {
                         area.margin_top_pt = pt.max(0.0);
                     }
                 }
@@ -128,9 +132,7 @@ impl ResolvedPageMaster {
                     }
                 }
                 "padding-top" | "padding-block-start" => {
-                    if let Some(pt) =
-                        parse_length_percentage(val).and_then(|l| l.to_pt(10.0, 12.0, None))
-                    {
+                    if let Some(pt) = parse_page_length_pt(val, 10.0, 12.0) {
                         area.padding_top_pt = pt.max(0.0);
                     }
                 }
@@ -151,8 +153,7 @@ impl ResolvedPageMaster {
                     area.border_top_color = Some(val.to_owned());
                 }
                 "max-height" | "max-block-size" => {
-                    area.max_height_pt =
-                        parse_length_percentage(val).and_then(|l| l.to_pt(10.0, 12.0, None));
+                    area.max_height_pt = parse_page_length_pt(val, 10.0, 12.0);
                 }
                 _ => {}
             }
@@ -166,6 +167,9 @@ impl ResolvedPageMaster {
 pub struct PageMasterSet {
     /// All `@page` rules in source order.
     pub rules: Vec<PageRule>,
+    /// Inherited `:root` / `html` custom properties visible inside `@page` declarations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub root_custom_properties: BTreeMap<String, String>,
 }
 
 impl PageMasterSet {
@@ -173,6 +177,18 @@ impl PageMasterSet {
     pub fn from_stylesheet(sheet: &Stylesheet) -> Self {
         Self {
             rules: sheet.page_rules.clone(),
+            root_custom_properties: BTreeMap::new(),
+        }
+    }
+
+    /// Construct a [`PageMasterSet`] with `:root` / `html` custom properties for `var()` resolution.
+    pub fn from_stylesheet_with_root_vars(
+        sheet: &Stylesheet,
+        root_custom_properties: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            rules: sheet.page_rules.clone(),
+            root_custom_properties,
         }
     }
 
@@ -261,11 +277,24 @@ impl PageMasterSet {
         let mut margin_boxes: BTreeMap<MarginBoxType, ResolvedMarginBox> = BTreeMap::new();
         let mut footnote_area: Option<Vec<RawDeclaration>> = None;
 
+        let mut page_vars = self.root_custom_properties.clone();
+        for (_, _, _, _, rule) in &matching {
+            for decl in &rule.declarations {
+                if decl.name.starts_with("--") {
+                    page_vars.insert(decl.name.clone(), decl.value.clone());
+                }
+            }
+        }
+
         for (_, _, _, _, rule) in matching {
             for decl in &rule.declarations {
+                if decl.name.starts_with("--") {
+                    continue;
+                }
+                let val = resolve_vars(&decl.value, &page_vars);
                 match decl.name.as_str() {
                     "size" => {
-                        if let Some(spec) = parse_page_size(&decl.value) {
+                        if let Some(spec) = parse_page_size(&val) {
                             match spec {
                                 PageSizeSpec::Auto => {}
                                 PageSizeSpec::OrientationOnly(o) => {
@@ -284,57 +313,54 @@ impl PageMasterSet {
                         }
                     }
                     "margin" => {
-                        if let Some([t, r, b, l]) = parse_box_shorthand_4(&decl.value) {
+                        if let Some([t, r, b, l]) = parse_box_shorthand_4(&val) {
                             margin_pt = PhysicalEdges {
                                 top: t.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.top),
                                 right: r.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.right),
                                 bottom: b.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.bottom),
                                 left: l.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.left),
                             };
+                        } else if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
+                            margin_pt = PhysicalEdges {
+                                top: pt,
+                                right: pt,
+                                bottom: pt,
+                                left: pt,
+                            };
                         }
                     }
                     "margin-top" => {
-                        if let Some(pt) = parse_length_percentage(&decl.value)
-                            .and_then(|l| l.to_pt(12.0, 12.0, None))
-                        {
+                        if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
                             margin_pt.top = pt;
                         }
                     }
                     "margin-right" => {
-                        if let Some(pt) = parse_length_percentage(&decl.value)
-                            .and_then(|l| l.to_pt(12.0, 12.0, None))
-                        {
+                        if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
                             margin_pt.right = pt;
                         }
                     }
                     "margin-bottom" => {
-                        if let Some(pt) = parse_length_percentage(&decl.value)
-                            .and_then(|l| l.to_pt(12.0, 12.0, None))
-                        {
+                        if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
                             margin_pt.bottom = pt;
                         }
                     }
                     "margin-left" => {
-                        if let Some(pt) = parse_length_percentage(&decl.value)
-                            .and_then(|l| l.to_pt(12.0, 12.0, None))
-                        {
+                        if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
                             margin_pt.left = pt;
                         }
                     }
                     "bleed" => {
-                        let v = decl.value.trim();
+                        let v = val.trim();
                         if v.eq_ignore_ascii_case("auto") {
                             bleed_auto = true;
-                        } else if let Some(pt) =
-                            parse_length_percentage(v).and_then(|l| l.to_pt(12.0, 12.0, None))
-                        {
+                        } else if let Some(pt) = parse_page_length_pt(v, 12.0, 12.0) {
                             bleed_auto = false;
                             bleed_pt = pt.max(0.0);
                         }
                     }
                     "marks" => {
                         let mut next = PageMarks::default();
-                        for tok in decl.value.split_ascii_whitespace() {
+                        for tok in val.split_ascii_whitespace() {
                             match tok.to_ascii_lowercase().as_str() {
                                 "none" => {
                                     next = PageMarks::default();
@@ -348,7 +374,7 @@ impl PageMasterSet {
                         marks = next;
                     }
                     "background-image" => {
-                        let v = decl.value.trim();
+                        let v = val.trim();
                         if v.eq_ignore_ascii_case("none") {
                             background_image = None;
                         } else {
@@ -370,15 +396,15 @@ impl PageMasterSet {
                         bold: None,
                     });
                 for decl in &mb.declarations {
+                    let val = resolve_vars(&decl.value, &page_vars);
                     match decl.name.as_str() {
-                        "content" => entry.content = parse_content_value(&decl.value),
+                        "content" => entry.content = parse_content_value(&val),
                         "font-size" => {
-                            entry.font_size_pt = parse_length_percentage(&decl.value)
-                                .and_then(|l| l.to_pt(12.0, 12.0, None));
+                            entry.font_size_pt = parse_page_length_pt(&val, 12.0, 12.0);
                         }
-                        "color" => entry.color = Some(decl.value.clone()),
-                        "background-color" => entry.background_color = Some(decl.value.clone()),
-                        "font-weight" => match decl.value.trim() {
+                        "color" => entry.color = Some(val),
+                        "background-color" => entry.background_color = Some(val),
+                        "font-weight" => match val.trim() {
                             "bold" => entry.bold = Some(true),
                             "normal" => entry.bold = Some(false),
                             value => {
@@ -395,7 +421,11 @@ impl PageMasterSet {
             if let Some(ref fn_decls) = rule.footnote_area {
                 footnote_area
                     .get_or_insert_with(Vec::new)
-                    .extend(fn_decls.iter().cloned());
+                    .extend(fn_decls.iter().map(|d| RawDeclaration {
+                        name: d.name.clone(),
+                        value: resolve_vars(&d.value, &page_vars),
+                        important: d.important,
+                    }));
             }
         }
 

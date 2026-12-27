@@ -140,27 +140,159 @@ pub fn parse_box_shorthand_2(raw: &str) -> Option<[LengthPercentage; 2]> {
     }
 }
 
-/// Evaluate simple `calc(a + b)` or `calc(a - b)` expressions into typographic points (`pt`).
+/// Evaluate a CSS `calc(...)` expression supporting `+`, `-`, `*`, `/`, parentheses,
+/// unary signs, lengths, and numeric scalars into typographic points (`pt`).
 pub fn eval_calc_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
     let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix("calc(")
-        .or_else(|| trimmed.strip_prefix("CALC("))?
-        .strip_suffix(')')?
-        .trim();
-    let mut parser = Parser::new(inner);
-    let first = parse_length_token(&mut parser)?.to_pt(font_size_pt, root_font_size_pt, None)?;
-    let mut acc = first;
-    while !parser.is_exhausted() {
-        let op = match parser.next().ok()? {
-            Token::Delim('+') => 1.0_f32,
-            Token::Delim('-') => -1.0_f32,
-            _ => return None,
-        };
-        let rhs = parse_length_token(&mut parser)?.to_pt(font_size_pt, root_font_size_pt, None)?;
-        acc += op * rhs;
+    let inner = strip_css_fn(trimmed, "calc")?;
+    eval_calc_expr(inner, font_size_pt, root_font_size_pt)
+}
+
+/// Evaluate CSS math length functions `calc(...)`, `min(...)`, and `max(...)` into points (`pt`).
+///
+/// For `min(...)` / `max(...)`, unresolvable arguments (e.g. viewport units like `vw`) are
+/// skipped; `None` is returned only when no argument resolves.
+pub fn eval_math_length_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
+    let trimmed = raw.trim();
+    if let Some(inner) = strip_css_fn(trimmed, "calc") {
+        return eval_calc_expr(inner, font_size_pt, root_font_size_pt);
     }
-    Some(acc)
+    if let Some(inner) = strip_css_fn(trimmed, "min") {
+        return split_top_level_commas(inner)
+            .into_iter()
+            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt))
+            .reduce(f32::min);
+    }
+    if let Some(inner) = strip_css_fn(trimmed, "max") {
+        return split_top_level_commas(inner)
+            .into_iter()
+            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt))
+            .reduce(f32::max);
+    }
+    None
+}
+
+fn strip_css_fn<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let prefix_len = name.len() + 1;
+    if raw.len() <= prefix_len || !raw.ends_with(')') {
+        return None;
+    }
+    let head = raw.get(..name.len())?;
+    if !head.eq_ignore_ascii_case(name) || raw.as_bytes().get(name.len()) != Some(&b'(') {
+        return None;
+    }
+    let inner = &raw[prefix_len..raw.len() - 1];
+    // Verify the closing paren matches the opening paren rather than closing early.
+    if find_matching_paren(&raw[prefix_len..])? + prefix_len == raw.len() - 1 {
+        Some(inner.trim())
+    } else {
+        None
+    }
+}
+
+fn eval_math_arg_pt(arg: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
+    let t = arg.trim();
+    if let Some(v) = eval_math_length_pt(t, font_size_pt, root_font_size_pt) {
+        return Some(v);
+    }
+    if let Some(v) =
+        parse_length_percentage(t).and_then(|l| l.to_pt(font_size_pt, root_font_size_pt, None))
+    {
+        return Some(v);
+    }
+    // Support bare arithmetic inside min()/max() arguments (e.g. `min(10pt * 2, 1in)`).
+    eval_calc_expr(t, font_size_pt, root_font_size_pt)
+}
+
+fn eval_calc_expr(inner: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
+    let mut parser = Parser::new(inner);
+    let val = parse_calc_add(&mut parser, font_size_pt, root_font_size_pt)?;
+    if parser.next().is_ok() || !val.is_finite() {
+        return None;
+    }
+    Some(val)
+}
+
+fn parse_calc_add(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32> {
+    let mut lhs = parse_calc_mul(parser, fs, root_fs)?;
+    while !parser.is_exhausted() {
+        let state = parser.state();
+        let op = match parser.next() {
+            Ok(Token::Delim('+')) => 1.0_f32,
+            Ok(Token::Delim('-')) => -1.0_f32,
+            _ => {
+                parser.reset(&state);
+                break;
+            }
+        };
+        let rhs = parse_calc_mul(parser, fs, root_fs)?;
+        lhs += op * rhs;
+    }
+    Some(lhs)
+}
+
+fn parse_calc_mul(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32> {
+    let mut lhs = parse_calc_primary(parser, fs, root_fs)?;
+    while !parser.is_exhausted() {
+        let state = parser.state();
+        match parser.next() {
+            Ok(Token::Delim('*')) => {
+                let rhs = parse_calc_primary(parser, fs, root_fs)?;
+                lhs *= rhs;
+            }
+            Ok(Token::Delim('/')) => {
+                let rhs = parse_calc_primary(parser, fs, root_fs)?;
+                if rhs.abs() < 1e-6 {
+                    return None;
+                }
+                lhs /= rhs;
+            }
+            _ => {
+                parser.reset(&state);
+                break;
+            }
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_calc_primary(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32> {
+    let state = parser.state();
+    match parser.next().ok()? {
+        Token::Delim('+') => parse_calc_primary(parser, fs, root_fs),
+        Token::Delim('-') => parse_calc_primary(parser, fs, root_fs).map(|v| -v),
+        Token::Number { value, .. } => Some(*value),
+        Token::ParenthesisBlock => parser
+            .parse_nested_block(|nested| {
+                parse_calc_add(nested, fs, root_fs)
+                    .ok_or_else(|| nested.new_error_for_next_token::<()>())
+            })
+            .ok(),
+        Token::Function(name) => {
+            let fn_name = name.to_ascii_lowercase();
+            let raw_args = parser
+                .parse_nested_block(|nested| {
+                    Ok::<String, cssparser::ParseError<()>>(consume_remaining_raw(nested))
+                })
+                .ok()?;
+            match fn_name.as_str() {
+                "calc" => eval_calc_expr(&raw_args, fs, root_fs),
+                "min" => split_top_level_commas(&raw_args)
+                    .into_iter()
+                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs))
+                    .reduce(f32::min),
+                "max" => split_top_level_commas(&raw_args)
+                    .into_iter()
+                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs))
+                    .reduce(f32::max),
+                _ => None,
+            }
+        }
+        _ => {
+            parser.reset(&state);
+            parse_length_token(parser)?.to_pt(fs, root_fs, None)
+        }
+    }
 }
 
 /// Physical orientation keyword for `@page { size: ... }`.

@@ -109,6 +109,22 @@ pub enum LineBreak {
     Anywhere,
 }
 
+/// Replaced element sizing policy (`object-fit`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ObjectFit {
+    /// Stretch to fill the specified box (`fill`).
+    #[default]
+    Fill,
+    /// Scale to fit inside preserving aspect ratio (`contain`).
+    Contain,
+    /// Scale to cover the box preserving aspect ratio (`cover`).
+    Cover,
+    /// Do not resize (`none`).
+    None,
+    /// Like `contain`, never scaling above intrinsic size (`scale-down`).
+    ScaleDown,
+}
+
 /// CSS Text 4 `text-spacing-trim` policy for fullwidth CJK punctuation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum TextSpacingTrim {
@@ -800,6 +816,8 @@ pub struct ComputedStyle {
     pub text_decoration_thickness_pt: Option<f32>,
     /// Container child block margin trimming (`margin-trim`).
     pub margin_trim: MarginTrim,
+    /// Replaced element sizing policy (`object-fit`).
+    pub object_fit: ObjectFit,
 
     /// Inherited and declared CSS custom properties (`--*`).
     pub custom_properties: BTreeMap<String, String>,
@@ -898,6 +916,7 @@ impl Default for ComputedStyle {
             text_underline_offset_pt: None,
             text_decoration_thickness_pt: None,
             margin_trim: MarginTrim::None,
+            object_fit: ObjectFit::Fill,
             custom_properties: BTreeMap::new(),
         }
     }
@@ -917,7 +936,7 @@ impl ComputedStyle {
         canonicalize_features(&combined)
     }
 
-    pub(super) fn inherit_from(parent: &Self) -> Self {
+    pub(crate) fn inherit_from(parent: &Self) -> Self {
         Self {
             writing_mode: parent.writing_mode,
             direction: parent.direction,

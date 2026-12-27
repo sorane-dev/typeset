@@ -136,7 +136,12 @@ impl Paginator<'_> {
                 for w in &mut pref_w[rc.col..end] {
                     *w = w.max(share);
                 }
-                let min_share = (natural_w.min(48.0) / span as f32).max(24.0);
+                let is_nowrap = self.tree.get(rc.box_id).style.white_space == "nowrap";
+                let min_share = if is_nowrap {
+                    (natural_w / span as f32).max(24.0)
+                } else {
+                    (natural_w.min(48.0) / span as f32).max(24.0)
+                };
                 for w in &mut min_w[rc.col..end] {
                     *w = w.max(min_share);
                 }

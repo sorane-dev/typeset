@@ -12,7 +12,7 @@ use crate::{
     math::{MathEnv, layout_math, parse_mathml_xml},
     style::{
         AlignItemsStyle, BreakInside, BreakValue, FlexDirectionStyle, FlexWrapStyle,
-        JustifyContentStyle, TextAlign,
+        JustifyContentStyle, ObjectFit, TextAlign,
     },
 };
 
@@ -21,12 +21,79 @@ use super::{
     types::{
         DomClassExt, DrawItem, ImageFormat, RectPt, SemanticTag, SvgFontDb, TaggedDrawItem,
         collect_plain_text, contains_replaced, detect_raster_dimensions, emit_math_box,
-        measure_svg_intrinsic_size,
+        measure_svg_intrinsic_size, resolve_line_height_mult,
     },
 };
 
 impl Paginator<'_> {
     pub(super) fn layout_taffy_container(&mut self, b: &LayoutBox, indent_pt: f32) {
+        let avail_w = (self.current.content_w() - indent_pt).max(48.0);
+        let avail_h = self.current.content_h();
+        let root_fs = self
+            .doc
+            .dom
+            .document_element()
+            .map(|_id| self.tree.boxes[0].style.font_size_pt)
+            .unwrap_or(12.0);
+        let container_w = b
+            .style
+            .inline_size
+            .to_pt(b.style.font_size_pt, root_fs, Some(avail_w))
+            .map(|w| w.clamp(1.0, avail_w))
+            .unwrap_or(avail_w);
+        let explicit_h = b
+            .style
+            .block_size
+            .to_pt(b.style.font_size_pt, root_fs, Some(avail_h))
+            .map(|h| h.clamp(1.0, avail_h));
+        let min_h = b
+            .style
+            .min_block_size
+            .and_then(|v| v.to_pt(b.style.font_size_pt, root_fs, Some(avail_h)))
+            .map(|h| h.clamp(1.0, avail_h));
+        let est_h = explicit_h.or(min_h).unwrap_or(0.0);
+
+        if self.current.has_content
+            && (explicit_h.is_some() || min_h.is_some())
+            && est_h <= avail_h
+            && est_h > self.current.remaining_h()
+        {
+            self.advance_column_or_page();
+        }
+
+        let origin_x = self.current.content_x() + indent_pt;
+        let origin_y = self.current.cursor_y;
+
+        let (total_h, bottom_y) = self.layout_taffy_in_bounds(
+            b,
+            origin_x,
+            origin_y,
+            container_w,
+            explicit_h,
+            min_h,
+            true,
+            indent_pt,
+        );
+        self.current.cursor_y = bottom_y.max(self.current.cursor_y);
+        if total_h <= 0.0 && bottom_y <= origin_y {
+            return;
+        }
+        self.current.has_content = true;
+        self.current.mark_col_progress();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_taffy_in_bounds(
+        &mut self,
+        b: &LayoutBox,
+        origin_x: f32,
+        origin_y: f32,
+        container_w: f32,
+        explicit_h: Option<f32>,
+        min_h: Option<f32>,
+        is_top_level: bool,
+        indent_pt: f32,
+    ) -> (f32, f32) {
         use taffy::prelude::*;
 
         let children: Vec<BoxId> = b
@@ -36,10 +103,10 @@ impl Paginator<'_> {
             .filter(|&cid| !is_empty_whitespace_box(self.tree, cid))
             .collect();
         if children.is_empty() {
-            return;
+            let h = explicit_h.or(min_h).unwrap_or(0.0);
+            return (h, origin_y + h);
         }
 
-        let container_w = (self.current.content_w() - indent_pt).max(48.0);
         let root_fs = self
             .doc
             .dom
@@ -48,6 +115,7 @@ impl Paginator<'_> {
             .unwrap_or(12.0);
         let col_gap = b.style.column_gap_pt.unwrap_or(0.0).max(0.0);
         let row_gap = b.style.row_gap_pt.unwrap_or(col_gap).max(0.0);
+        let eff_h = explicit_h.or(min_h);
 
         let mut taffy: TaffyTree<BoxId> = TaffyTree::new();
         let mut child_nodes = Vec::with_capacity(children.len());
@@ -57,6 +125,11 @@ impl Paginator<'_> {
                 .inline_size
                 .to_pt(cs.font_size_pt, root_fs, Some(container_w))
                 .map(|w| Dimension::length(w.clamp(1.0, container_w)))
+                .unwrap_or_else(Dimension::auto);
+            let leaf_h = cs
+                .block_size
+                .to_pt(cs.font_size_pt, root_fs, eff_h)
+                .map(|h| Dimension::length(h.max(0.0)))
                 .unwrap_or_else(Dimension::auto);
             let leaf_min_w = cs
                 .min_inline_size
@@ -68,28 +141,109 @@ impl Paginator<'_> {
                 .and_then(|v| v.to_pt(cs.font_size_pt, root_fs, Some(container_w)))
                 .map(|w| LengthPercentageAuto::length(w.clamp(1.0, container_w)))
                 .unwrap_or_else(LengthPercentageAuto::auto);
+            let leaf_min_h = cs
+                .min_block_size
+                .and_then(|v| v.to_pt(cs.font_size_pt, root_fs, eff_h))
+                .map(|h| LengthPercentageAuto::length(h.max(0.0)))
+                .unwrap_or_else(LengthPercentageAuto::auto);
+            let leaf_max_h = cs
+                .max_block_size
+                .and_then(|v| v.to_pt(cs.font_size_pt, root_fs, eff_h))
+                .map(|h| LengthPercentageAuto::length(h.max(0.0)))
+                .unwrap_or_else(LengthPercentageAuto::auto);
+            let leaf_margin = taffy::Rect {
+                left: LengthPercentageAuto::length(
+                    cs.margin
+                        .inline_start
+                        .to_pt(cs.font_size_pt, root_fs, Some(container_w))
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+                right: LengthPercentageAuto::length(
+                    cs.margin
+                        .inline_end
+                        .to_pt(cs.font_size_pt, root_fs, Some(container_w))
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+                top: LengthPercentageAuto::length(
+                    cs.margin
+                        .block_start
+                        .to_pt(cs.font_size_pt, root_fs, eff_h)
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+                bottom: LengthPercentageAuto::length(
+                    cs.margin
+                        .block_end
+                        .to_pt(cs.font_size_pt, root_fs, eff_h)
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+            };
             let leaf_style = Style {
                 flex_grow: cs.flex_grow,
                 flex_shrink: cs.flex_shrink,
                 size: Size {
                     width: leaf_w,
-                    height: Dimension::auto(),
+                    height: leaf_h,
                 },
                 min_size: Size {
                     width: leaf_min_w,
-                    height: LengthPercentageAuto::auto(),
+                    height: leaf_min_h,
                 },
                 max_size: Size {
                     width: leaf_max_w,
-                    height: LengthPercentageAuto::auto(),
+                    height: leaf_max_h,
                 },
+                margin: leaf_margin,
                 ..Default::default()
             };
             let Ok(nid) = taffy.new_leaf_with_context(leaf_style, cid) else {
-                return;
+                let h = eff_h.unwrap_or(0.0);
+                return (h, origin_y + h);
             };
             child_nodes.push((nid, cid));
         }
+
+        let root_padding = if is_top_level {
+            taffy::Rect {
+                left: taffy::LengthPercentage::length(
+                    b.style
+                        .padding
+                        .inline_start
+                        .to_pt(b.style.font_size_pt, root_fs, Some(container_w))
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+                right: taffy::LengthPercentage::length(
+                    b.style
+                        .padding
+                        .inline_end
+                        .to_pt(b.style.font_size_pt, root_fs, Some(container_w))
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+                top: taffy::LengthPercentage::length(
+                    b.style
+                        .padding
+                        .block_start
+                        .to_pt(b.style.font_size_pt, root_fs, eff_h)
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+                bottom: taffy::LengthPercentage::length(
+                    b.style
+                        .padding
+                        .block_end
+                        .to_pt(b.style.font_size_pt, root_fs, eff_h)
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                ),
+            }
+        } else {
+            taffy::Rect::zero()
+        };
 
         let mut root_style = Style {
             display: if matches!(b.kind, BoxKind::GridContainer) {
@@ -99,8 +253,13 @@ impl Paginator<'_> {
             },
             size: Size {
                 width: Dimension::length(container_w),
-                height: Dimension::auto(),
+                height: explicit_h.map_or_else(Dimension::auto, Dimension::length),
             },
+            min_size: Size {
+                width: LengthPercentageAuto::auto(),
+                height: min_h.map_or_else(LengthPercentageAuto::auto, LengthPercentageAuto::length),
+            },
+            padding: root_padding,
             gap: Size {
                 width: LengthPercentage::length(col_gap),
                 height: LengthPercentage::length(row_gap),
@@ -145,22 +304,30 @@ impl Paginator<'_> {
 
         let taffy_children: Vec<taffy::NodeId> = child_nodes.iter().map(|(n, _)| *n).collect();
         let Ok(root) = taffy.new_with_children(root_style, &taffy_children) else {
-            return;
+            let h = eff_h.unwrap_or(0.0);
+            return (h, origin_y + h);
         };
 
         let tree_ref = self.tree;
         let fonts_ref = self.fonts;
         let usvg_ref = &self.usvg_fontdb;
+        let avail_h_space = eff_h.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
+        let is_row_flex = matches!(b.kind, BoxKind::FlexContainer)
+            && matches!(
+                b.style.flex_direction,
+                FlexDirectionStyle::Row | FlexDirectionStyle::RowReverse
+            );
         let _ = taffy.compute_layout_with_measure(
             root,
             Size {
                 width: AvailableSpace::Definite(container_w),
-                height: AvailableSpace::MaxContent,
+                height: avail_h_space,
             },
             |inputs, _nid, ctx, _style| {
                 let Some(&cid) = ctx.as_deref() else {
                     return taffy::LayoutOutput::HIDDEN;
                 };
+                let child = tree_ref.get(cid);
                 let known = inputs.known_dimensions;
                 let avail = inputs.available_space;
                 let probe_w = known
@@ -170,10 +337,37 @@ impl Paginator<'_> {
                         AvailableSpace::MinContent => 72.0,
                         AvailableSpace::MaxContent => container_w,
                     })
-                    .max(24.0);
-                let h = measure_box_in_width(tree_ref, cid, probe_w, fonts_ref, usvg_ref);
+                    .max(1.0);
+                let want_fit_content = known.width.is_none()
+                    && (is_row_flex
+                        || !matches!(
+                            child.kind,
+                            BoxKind::Block | BoxKind::FlexContainer | BoxKind::GridContainer
+                        ))
+                    && child.style.inline_size == crate::css::values::LengthPercentage::Auto
+                    && child.style.flex_grow == 0.0
+                    && !matches!(child.kind, BoxKind::FlexContainer | BoxKind::GridContainer);
+                let measure_w = if want_fit_content {
+                    let nat = measure_natural_inline_width(tree_ref, cid, probe_w, fonts_ref);
+                    if nat > 0.0 && nat < probe_w {
+                        nat
+                    } else {
+                        probe_w
+                    }
+                } else {
+                    probe_w
+                };
+                let avail_child_h = known.height.or(eff_h);
+                let h = measure_box_in_width(
+                    tree_ref,
+                    cid,
+                    measure_w,
+                    avail_child_h,
+                    fonts_ref,
+                    usvg_ref,
+                );
                 taffy::LayoutOutput::from_outer_size(Size {
-                    width: known.width.unwrap_or(probe_w),
+                    width: known.width.unwrap_or(measure_w),
                     height: known.height.unwrap_or(h),
                 })
             },
@@ -182,20 +376,73 @@ impl Paginator<'_> {
         let total_h = taffy
             .layout(root)
             .map(|l| l.size.height)
-            .unwrap_or(16.0)
-            .max(12.0);
+            .unwrap_or(eff_h.unwrap_or(16.0))
+            .max(eff_h.unwrap_or(12.0));
         let fits_current = total_h <= self.current.remaining_h();
         let keep_together = matches!(b.style.break_inside, BreakInside::Avoid)
             && total_h <= self.current.content_h();
-        if !fits_current && keep_together && self.current.has_content {
+        if is_top_level
+            && !fits_current
+            && (eff_h.is_none() && total_h <= self.current.content_h() || keep_together)
+            && self.current.has_content
+        {
             self.advance_column_or_page();
         }
-        self.update_anchor(b);
+        let draw_origin_y = if is_top_level {
+            self.current.cursor_y
+        } else {
+            origin_y
+        };
+        if is_top_level {
+            self.update_anchor(b);
+        }
 
-        let origin_x = self.current.content_x() + indent_pt;
-        if total_h <= self.current.remaining_h() || keep_together {
-            let origin_y = self.current.cursor_y;
-            let mut actual_bottom_y = origin_y + total_h;
+        let draw_background = |this: &mut Self, rect_h: f32| {
+            let bg = b
+                .style
+                .background_color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .filter(|c| c.alpha() > 0);
+            let stroke_w = b.style.border_width.block_start;
+            let stroke = if stroke_w > 0.0 {
+                let bc = b
+                    .style
+                    .border_color
+                    .as_deref()
+                    .and_then(parse_css_paint_color)
+                    .unwrap_or_else(|| PaintColor::rgb(205, 212, 224));
+                Some((bc, stroke_w.clamp(0.5, 4.0)))
+            } else {
+                None
+            };
+            if bg.is_some() || stroke.is_some() {
+                this.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: super::types::make_rect_item(
+                        RectPt {
+                            x: origin_x,
+                            y: draw_origin_y,
+                            w: container_w,
+                            h: rect_h,
+                        },
+                        b.style.border_radius_pt,
+                        bg,
+                        stroke,
+                    ),
+                });
+            }
+        };
+
+        if !is_top_level
+            || eff_h.is_some()
+            || total_h <= self.current.remaining_h()
+            || keep_together
+        {
+            if is_top_level {
+                draw_background(self, total_h);
+            }
+            let mut actual_bottom_y = draw_origin_y + total_h;
 
             for (nid, cid) in child_nodes {
                 let Ok(cl) = taffy.layout(nid) else {
@@ -203,17 +450,19 @@ impl Paginator<'_> {
                 };
                 let rect = RectPt {
                     x: origin_x + cl.location.x,
-                    y: origin_y + cl.location.y,
+                    y: draw_origin_y + cl.location.y,
                     w: cl.size.width.max(1.0),
                     h: cl.size.height.max(1.0),
                 };
                 let child_bottom = self.render_box_in_rect(cid, rect);
                 actual_bottom_y = actual_bottom_y.max(child_bottom);
             }
-            self.current.cursor_y = (origin_y + total_h).max(actual_bottom_y) + 8.0;
-            self.current.has_content = true;
-            self.current.mark_col_progress();
-            return;
+            let end_y = if is_top_level {
+                (draw_origin_y + total_h).max(actual_bottom_y) + 8.0
+            } else {
+                actual_bottom_y
+            };
+            return (total_h, end_y);
         }
 
         // Row-band pagination for tall Flex/Grid containers that span multiple pages or columns.
@@ -288,13 +537,12 @@ impl Paginator<'_> {
                 let child_bottom = self.render_box_in_rect(cid, rect);
                 actual_row_bottom = actual_row_bottom.max(child_bottom);
             }
-            let _ = origin_x;
             prev_row_bottom = row.bottom;
             self.current.cursor_y = actual_row_bottom;
             self.current.has_content = true;
             self.current.mark_col_progress();
         }
-        self.current.cursor_y += 8.0;
+        (total_h, self.current.cursor_y + 8.0)
     }
 
     pub(super) fn render_box_in_rect(&mut self, box_id: BoxId, rect: RectPt) -> f32 {
@@ -304,45 +552,73 @@ impl Paginator<'_> {
         self.record_anchor(&b);
         self.current.cursor_y = saved_y;
 
-        let is_card = self.doc.dom.is_some_class(b.dom_node, "sorane-card")
-            || b.style.border_width.block_start > 0.0
-            || b.style.background_color.is_some();
+        let is_sorane_card = self.doc.dom.is_some_class(b.dom_node, "sorane-card");
+        let has_explicit_border = b.style.border_width.block_start > 0.0;
+        let has_bg = b.style.background_color.is_some();
+        let is_card = is_sorane_card || has_explicit_border;
 
-        let (pad_l, pad_r, pad_t) = resolved_inner_padding(&b, is_card);
-        if is_card {
+        if has_bg || is_card {
             let fill = b
                 .style
                 .background_color
                 .as_deref()
                 .and_then(parse_css_paint_color)
-                .or_else(|| Some(PaintColor::rgb(250, 251, 253)));
-            let stroke_w = if b.style.border_width.block_start > 0.0 {
-                b.style.border_width.block_start.clamp(0.5, 2.0)
+                .filter(|c| c.alpha() > 0)
+                .or_else(|| is_sorane_card.then(|| PaintColor::rgb(250, 251, 253)));
+            let stroke = if has_explicit_border || is_sorane_card {
+                let stroke_w = if has_explicit_border {
+                    b.style.border_width.block_start.clamp(0.5, 2.0)
+                } else {
+                    0.6
+                };
+                let stroke_color = b
+                    .style
+                    .border_color
+                    .as_deref()
+                    .and_then(parse_css_paint_color)
+                    .unwrap_or_else(|| PaintColor::rgb(205, 212, 224));
+                Some((stroke_color, stroke_w))
             } else {
-                0.6
+                None
             };
-            let stroke_color = b
-                .style
-                .border_color
-                .as_deref()
-                .and_then(parse_css_paint_color)
-                .unwrap_or_else(|| PaintColor::rgb(205, 212, 224));
-            self.current.items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: super::types::make_rect_item(
-                    rect,
-                    b.style.border_radius_pt,
-                    fill,
-                    Some((stroke_color, stroke_w)),
-                ),
-            });
+            if fill.is_some() || stroke.is_some() {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: super::types::make_rect_item(
+                        rect,
+                        b.style.border_radius_pt,
+                        fill,
+                        stroke,
+                    ),
+                });
+            }
         }
 
+        let (pad_l, pad_r, pad_t, pad_b) = resolved_inner_padding_4(&b, is_card);
         let inner_x = rect.x + pad_l;
+        let inner_y = rect.y + pad_t;
         let inner_w = (rect.w - pad_l - pad_r).max(16.0);
-        let mut cur_y = rect.y + pad_t;
-        self.render_subtree_in_column(box_id, inner_x, inner_w, &mut cur_y);
-        (rect.y + rect.h).max(cur_y + pad_t)
+        let inner_h = (rect.h - pad_t - pad_b).max(12.0);
+
+        if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
+            let (nested_h, nested_bottom) = self.layout_taffy_in_bounds(
+                &b,
+                inner_x,
+                inner_y,
+                inner_w,
+                Some(inner_h),
+                None,
+                false,
+                0.0,
+            );
+            return (rect.y + rect.h)
+                .max(inner_y + nested_h + pad_b)
+                .max(nested_bottom + pad_b);
+        }
+
+        let mut cur_y = inner_y;
+        self.render_subtree_in_column(box_id, inner_x, inner_w, Some(inner_h), &mut cur_y);
+        (rect.y + rect.h).max(cur_y + pad_b)
     }
 
     pub(super) fn render_subtree_in_column(
@@ -350,9 +626,16 @@ impl Paginator<'_> {
         box_id: BoxId,
         x: f32,
         max_w: f32,
+        avail_h: Option<f32>,
         cur_y: &mut f32,
     ) {
         let b = self.tree.get(box_id).clone();
+        if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
+            let (nested_h, nested_bottom) =
+                self.layout_taffy_in_bounds(&b, x, *cur_y, max_w, None, None, false, 0.0);
+            *cur_y = (*cur_y + nested_h).max(nested_bottom);
+            return;
+        }
         if matches!(b.kind, BoxKind::Text(_)) {
             let mut spans = Vec::new();
             self.collect_inline_spans(box_id, &mut spans, false, false, None, false);
@@ -367,29 +650,30 @@ impl Paginator<'_> {
         if let BoxKind::Replaced(ReplacedKind::Svg { ref xml }) = b.kind {
             let bytes = xml.as_bytes();
             let (iw, ih) = measure_svg_intrinsic_size(bytes, &self.usvg_fontdb, (120.0, 60.0));
-            let scale = (max_w / iw).min(1.0);
-            let w = (iw * scale).max(1.0);
-            let h = (ih * scale).max(1.0);
+            let (w, h, y_off) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
             self.current.items.push(TaggedDrawItem {
                 tag: SemanticTag::Figure { alt: String::new() },
                 item: DrawItem::Svg {
-                    rect: RectPt { x, y: *cur_y, w, h },
+                    rect: RectPt {
+                        x: x + (max_w - w) * 0.5,
+                        y: *cur_y + y_off,
+                        w,
+                        h,
+                    },
                     svg_bytes: bytes.to_vec(),
                 },
             });
-            *cur_y += h + 4.0;
+            *cur_y += h + y_off + 4.0;
             return;
         }
         if let BoxKind::Replaced(ReplacedKind::Image { ref src, ref alt }) = b.kind {
             if let Some((decoded, iw, ih)) = decode_data_uri_image(src, &self.usvg_fontdb) {
-                let scale = (max_w / iw).min(1.0);
-                let w = (iw * scale).max(1.0);
-                let h = (ih * scale).max(1.0);
+                let (w, h, y_off) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
                 let item = match decoded {
                     DecodedDataImage::Svg(bytes) => DrawItem::Svg {
                         rect: RectPt {
                             x: x + (max_w - w) * 0.5,
-                            y: *cur_y,
+                            y: *cur_y + y_off,
                             w,
                             h,
                         },
@@ -398,7 +682,7 @@ impl Paginator<'_> {
                     DecodedDataImage::Raster(data, format) => DrawItem::RasterImage {
                         rect: RectPt {
                             x: x + (max_w - w) * 0.5,
-                            y: *cur_y,
+                            y: *cur_y + y_off,
                             w,
                             h,
                         },
@@ -410,7 +694,7 @@ impl Paginator<'_> {
                     tag: SemanticTag::Figure { alt: alt.clone() },
                     item,
                 });
-                *cur_y += h + 6.0;
+                *cur_y += h + y_off + 6.0;
                 self.current.has_content = true;
             }
             return;
@@ -460,20 +744,39 @@ impl Paginator<'_> {
             let level = tag[1..].parse::<u8>().unwrap_or(3);
             let text = collect_plain_text(self.tree, b.id).trim().to_owned();
             if !text.is_empty() {
-                let fs = match level {
-                    1 => 14.0,
-                    2 => 12.5,
-                    3 => 11.0,
-                    _ => 10.0,
-                };
-                let span = InlineSpan::plain(text, fs, true, false, ColorRgba::BLACK);
+                let fs = b.style.font_size_pt.clamp(6.0, 72.0);
+                let paint = b
+                    .style
+                    .color
+                    .as_deref()
+                    .and_then(parse_css_paint_color)
+                    .unwrap_or(PaintColor::BLACK);
+                let lh = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.3);
+                let mt = b
+                    .style
+                    .margin
+                    .block_start
+                    .to_pt(fs, 12.0, None)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let mb = b
+                    .style
+                    .margin
+                    .block_end
+                    .to_pt(fs, 12.0, None)
+                    .unwrap_or(3.0)
+                    .max(0.0);
+                *cur_y += mt;
+                let mut span = InlineSpan::plain_paint(text, fs, true, false, paint);
+                span.font_family = b.style.font_family.clone();
+                span.letter_spacing_pt = b.style.letter_spacing_pt;
                 let lines =
-                    layout_inline_spans(&[span], max_w, b.style.text_align, Some(1.3), self.fonts);
+                    layout_inline_spans(&[span], max_w, b.style.text_align, Some(lh), self.fonts);
                 for line in &lines {
                     self.emit_line_at(line, x, *cur_y, &SemanticTag::Heading(level));
                     *cur_y += line.line_height_pt;
                 }
-                *cur_y += 3.0;
+                *cur_y += mb;
             }
             return;
         }
@@ -516,8 +819,25 @@ impl Paginator<'_> {
                 .iter()
                 .all(|s| s.text.trim().is_empty() && s.leader_pattern.is_none())
             {
+                let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+                let lh = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.4);
+                let mt = b
+                    .style
+                    .margin
+                    .block_start
+                    .to_pt(fs, 12.0, None)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let mb = b
+                    .style
+                    .margin
+                    .block_end
+                    .to_pt(fs, 12.0, None)
+                    .unwrap_or(3.0)
+                    .max(0.0);
+                *cur_y += mt;
                 let lines =
-                    layout_inline_spans(&spans, max_w, b.style.text_align, Some(1.4), self.fonts);
+                    layout_inline_spans(&spans, max_w, b.style.text_align, Some(lh), self.fonts);
                 let sem_tag = if tag == "li" {
                     SemanticTag::ListItem
                 } else {
@@ -527,7 +847,7 @@ impl Paginator<'_> {
                     self.emit_line_at(line, x, *cur_y, &sem_tag);
                     *cur_y += line.line_height_pt;
                 }
-                *cur_y += 3.0;
+                *cur_y += mb;
             }
             return;
         }
@@ -538,7 +858,7 @@ impl Paginator<'_> {
             self.current.cursor_y = *cur_y;
             self.record_anchor(&child);
             self.current.cursor_y = saved_y;
-            self.render_subtree_in_column(cid, x, max_w, cur_y);
+            self.render_subtree_in_column(cid, x, max_w, avail_h, cur_y);
         }
     }
 }
@@ -584,7 +904,7 @@ pub(super) fn is_empty_whitespace_box(tree: &LogicalBoxTree, box_id: BoxId) -> b
     matches!(&b.kind, BoxKind::Text(t) if t.trim().is_empty())
 }
 
-pub(super) fn resolved_inner_padding(b: &LayoutBox, is_card: bool) -> (f32, f32, f32) {
+pub(super) fn resolved_inner_padding_4(b: &LayoutBox, is_card: bool) -> (f32, f32, f32, f32) {
     let fs = b.style.font_size_pt;
     let default_pad = if is_card { 8.0 } else { 0.0 };
     let pad_l = b
@@ -608,32 +928,135 @@ pub(super) fn resolved_inner_padding(b: &LayoutBox, is_card: bool) -> (f32, f32,
         .to_pt(fs, 12.0, None)
         .unwrap_or(default_pad)
         .max(default_pad);
-    (pad_l, pad_r, pad_t)
+    let pad_b = b
+        .style
+        .padding
+        .block_end
+        .to_pt(fs, 12.0, None)
+        .unwrap_or(default_pad)
+        .max(default_pad);
+    (pad_l, pad_r, pad_t, pad_b)
+}
+
+fn fit_replaced_in_bounds(
+    style: &crate::style::ComputedStyle,
+    iw: f32,
+    ih: f32,
+    max_w: f32,
+    avail_h: Option<f32>,
+) -> (f32, f32, f32) {
+    let fs = style.font_size_pt.clamp(6.0, 48.0);
+    let eff_max_w = style
+        .max_inline_size
+        .and_then(|lp| lp.to_pt(fs, 12.0, Some(max_w)))
+        .map_or(max_w, |m| m.min(max_w))
+        .max(1.0);
+    let eff_max_h = match (style.max_block_size, avail_h) {
+        (Some(lp), ah) => lp.to_pt(fs, 12.0, ah).map(|m| match ah {
+            Some(h) => m.min(h),
+            None => m,
+        }),
+        (None, Some(h))
+            if matches!(style.object_fit, ObjectFit::Contain | ObjectFit::ScaleDown) =>
+        {
+            Some(h)
+        }
+        (None, _) => None,
+    };
+    let mut scale = (eff_max_w / iw.max(1.0)).min(1.0);
+    if let Some(mh) = eff_max_h {
+        scale = scale.min(mh.max(1.0) / ih.max(1.0));
+    }
+    let w = (iw * scale).max(1.0);
+    let h = (ih * scale).max(1.0);
+    let y_off = match avail_h {
+        Some(ah)
+            if matches!(style.object_fit, ObjectFit::Contain | ObjectFit::ScaleDown) && ah > h =>
+        {
+            (ah - h) * 0.5
+        }
+        _ => 0.0,
+    };
+    (w, h, y_off)
+}
+
+fn measure_natural_inline_width(
+    tree: &LogicalBoxTree,
+    box_id: BoxId,
+    max_w: f32,
+    fonts: &FontBundle,
+) -> f32 {
+    let mut spans = Vec::new();
+    collect_measure_spans(tree, box_id, &mut spans, false, false);
+    if spans.iter().all(|s| s.text.trim().is_empty()) {
+        return max_w;
+    }
+    let lines = layout_inline_spans(&spans, max_w, TextAlign::Left, Some(1.4), fonts);
+    lines
+        .iter()
+        .map(|l| l.inline_size_pt)
+        .fold(0.0_f32, f32::max)
+        .clamp(1.0, max_w)
 }
 
 pub(super) fn measure_box_in_width(
     tree: &LogicalBoxTree,
     box_id: BoxId,
     max_w: f32,
+    avail_h: Option<f32>,
     fonts: &FontBundle,
     usvg_fontdb: &SvgFontDb,
 ) -> f32 {
     let b = tree.get(box_id);
-    let is_card = b.style.border_width.block_start > 0.0 || b.style.background_color.is_some();
-    let (pad_l, pad_r, pad_t) = resolved_inner_padding(b, is_card);
+    let is_card = b.style.border_width.block_start > 0.0;
+    let (pad_l, pad_r, pad_t, pad_b) = resolved_inner_padding_4(b, is_card);
     let inner_w = (max_w - pad_l - pad_r).max(16.0);
-    let inner_h = measure_subtree_height(tree, box_id, inner_w, fonts, usvg_fontdb);
-    (inner_h + pad_t * 2.0).max(14.0)
+    let inner_h_avail = avail_h.map(|h| (h - pad_t - pad_b).max(1.0));
+    let inner_h = measure_subtree_height(tree, box_id, inner_w, inner_h_avail, fonts, usvg_fontdb);
+    (inner_h + pad_t + pad_b).max(14.0)
 }
 
 pub(super) fn measure_subtree_height(
     tree: &LogicalBoxTree,
     box_id: BoxId,
     max_w: f32,
+    avail_h: Option<f32>,
     fonts: &FontBundle,
     usvg_fontdb: &SvgFontDb,
 ) -> f32 {
     let b = tree.get(box_id);
+    if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
+        let non_ws: Vec<BoxId> = b
+            .children
+            .iter()
+            .copied()
+            .filter(|&cid| !is_empty_whitespace_box(tree, cid))
+            .collect();
+        if non_ws.is_empty() {
+            return 0.0;
+        }
+        let col_gap = b.style.column_gap_pt.unwrap_or(0.0).max(0.0);
+        let row_gap = b.style.row_gap_pt.unwrap_or(col_gap).max(0.0);
+        let is_row = matches!(b.kind, BoxKind::GridContainer)
+            || matches!(
+                b.style.flex_direction,
+                FlexDirectionStyle::Row | FlexDirectionStyle::RowReverse
+            );
+        if is_row {
+            let n = non_ws.len() as f32;
+            let cell_w = ((max_w - col_gap * (n - 1.0).max(0.0)) / n.max(1.0)).max(16.0);
+            return non_ws
+                .iter()
+                .map(|&cid| measure_box_in_width(tree, cid, cell_w, avail_h, fonts, usvg_fontdb))
+                .fold(0.0_f32, f32::max);
+        }
+        let total_gap = row_gap * (non_ws.len().saturating_sub(1) as f32);
+        return total_gap
+            + non_ws
+                .iter()
+                .map(|&cid| measure_box_in_width(tree, cid, max_w, avail_h, fonts, usvg_fontdb))
+                .sum::<f32>();
+    }
     if matches!(b.kind, BoxKind::Text(_)) {
         let mut spans = Vec::new();
         collect_measure_spans(tree, box_id, &mut spans, false, false);
@@ -642,11 +1065,12 @@ pub(super) fn measure_subtree_height(
     }
     if let BoxKind::Replaced(ReplacedKind::Svg { ref xml }) = b.kind {
         let (iw, ih) = measure_svg_intrinsic_size(xml.as_bytes(), usvg_fontdb, (120.0, 60.0));
-        let scale = (max_w / iw).min(1.0);
-        return (ih * scale).max(1.0) + 4.0;
+        let (_, h, _) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
+        return h + 4.0;
     }
     if let BoxKind::Replaced(ReplacedKind::Image { ref src, .. }) = b.kind {
-        if let Some((_, h)) = measure_image_data_uri_size(src, max_w, usvg_fontdb) {
+        if let Some((_, iw, ih)) = decode_data_uri_image(src, usvg_fontdb) {
+            let (_, h, _) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
             return h + 6.0;
         }
         return 0.0;
@@ -680,20 +1104,31 @@ pub(super) fn measure_subtree_height(
     }
     let tag = b.tag.as_deref().unwrap_or("");
     if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-        let level = tag[1..].parse::<u8>().unwrap_or(3);
         let text = collect_plain_text(tree, b.id).trim().to_owned();
         if text.is_empty() {
             return 0.0;
         }
-        let fs = match level {
-            1 => 14.0,
-            2 => 12.5,
-            3 => 11.0,
-            _ => 10.0,
-        };
-        let span = InlineSpan::plain(text, fs, true, false, ColorRgba::BLACK);
-        let lines = layout_inline_spans(&[span], max_w, b.style.text_align, Some(1.3), fonts);
-        return lines.iter().map(|l| l.line_height_pt).sum::<f32>() + 3.0;
+        let fs = b.style.font_size_pt.clamp(6.0, 72.0);
+        let lh = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.3);
+        let mt = b
+            .style
+            .margin
+            .block_start
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mb = b
+            .style
+            .margin
+            .block_end
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(3.0)
+            .max(0.0);
+        let mut span = InlineSpan::plain(text, fs, true, false, ColorRgba::BLACK);
+        span.font_family = b.style.font_family.clone();
+        span.letter_spacing_pt = b.style.letter_spacing_pt;
+        let lines = layout_inline_spans(&[span], max_w, b.style.text_align, Some(lh), fonts);
+        return lines.iter().map(|l| l.line_height_pt).sum::<f32>() + mt + mb;
     }
     if tag == "pre" {
         let text = collect_plain_text(tree, b.id);
@@ -725,12 +1160,28 @@ pub(super) fn measure_subtree_height(
         if spans.iter().all(|s| s.text.trim().is_empty()) {
             return 0.0;
         }
-        let lines = layout_inline_spans(&spans, max_w, b.style.text_align, Some(1.4), fonts);
-        return lines.iter().map(|l| l.line_height_pt).sum::<f32>() + 3.0;
+        let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+        let lh = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.4);
+        let mt = b
+            .style
+            .margin
+            .block_start
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mb = b
+            .style
+            .margin
+            .block_end
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(3.0)
+            .max(0.0);
+        let lines = layout_inline_spans(&spans, max_w, b.style.text_align, Some(lh), fonts);
+        return lines.iter().map(|l| l.line_height_pt).sum::<f32>() + mt + mb;
     }
     b.children
         .iter()
-        .map(|&cid| measure_subtree_height(tree, cid, max_w, fonts, usvg_fontdb))
+        .map(|&cid| measure_subtree_height(tree, cid, max_w, avail_h, fonts, usvg_fontdb))
         .sum()
 }
 
@@ -977,14 +1428,4 @@ pub(super) fn decode_data_uri_image(
     let iw = (px_w as f32 * 0.75).max(1.0);
     let ih = (px_h as f32 * 0.75).max(1.0);
     Some((DecodedDataImage::Raster(data, format), iw, ih))
-}
-
-fn measure_image_data_uri_size(
-    src: &str,
-    max_w: f32,
-    usvg_fontdb: &SvgFontDb,
-) -> Option<(f32, f32)> {
-    let (_, iw, ih) = decode_data_uri_image(src, usvg_fontdb)?;
-    let scale = (max_w / iw).min(1.0);
-    Some(((iw * scale).max(1.0), (ih * scale).max(1.0)))
 }

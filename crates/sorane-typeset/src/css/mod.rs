@@ -154,6 +154,8 @@ pub struct CounterStyleRule {
 pub struct Stylesheet {
     /// Declared `@layer` order (earlier layers have lower priority).
     pub layer_order: Vec<String>,
+    /// Extracted `@import` URLs applicable to print media (in source order).
+    pub imports: Vec<String>,
     /// Flattened style rules matching print media.
     pub style_rules: Vec<StyleRule>,
     /// `@page` rules in source order.
@@ -178,6 +180,11 @@ impl Stylesheet {
         for name in other.layer_order {
             if !self.layer_order.contains(&name) {
                 self.layer_order.push(name);
+            }
+        }
+        for url in other.imports {
+            if !self.imports.contains(&url) {
+                self.imports.push(url);
             }
         }
         for mut rule in other.style_rules {
@@ -289,6 +296,11 @@ fn parse_rule_list(
                         for layer_name in prelude.split(',') {
                             register_layer(sheet, layer_name);
                         }
+                    } else if name == "import"
+                        && let Some(url) = parse_import_prelude(&prelude)
+                        && !sheet.imports.contains(&url)
+                    {
+                        sheet.imports.push(url);
                     }
                     continue;
                 }
@@ -406,6 +418,35 @@ fn parse_rule_list(
             Err(_) => break,
         }
     }
+}
+
+fn parse_import_prelude(prelude: &str) -> Option<String> {
+    let trimmed = prelude.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parser = Parser::new(trimmed);
+    let url = match parser.next().ok()? {
+        Token::QuotedString(s) => s.to_string(),
+        Token::UnquotedUrl(u) => u.to_string(),
+        Token::Function(name) if name.eq_ignore_ascii_case("url") => parser
+            .parse_nested_block(|nested| match nested.next() {
+                Ok(Token::QuotedString(s)) => Ok(s.to_string()),
+                Ok(Token::UnquotedUrl(u)) => Ok(u.to_string()),
+                Ok(Token::Ident(id)) => Ok(id.to_string()),
+                _ => Err(nested.new_error_for_next_token::<()>()),
+            })
+            .ok()?,
+        _ => return None,
+    };
+    let rest_pos = parser.position();
+    while parser.next().is_ok() {}
+    let rest = parser.slice_from(rest_pos).trim();
+    if !rest.is_empty() && !media_matches_print(rest) {
+        return None;
+    }
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_owned())
 }
 
 fn slice_between<'a>(

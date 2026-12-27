@@ -45,6 +45,8 @@ pub(super) struct InlineStyleCtx {
     pub(super) letter_spacing_pt: f32,
     pub(super) underline_offset_pt: Option<f32>,
     pub(super) decoration_thickness_pt: Option<f32>,
+    pub(super) no_wrap: bool,
+    pub(super) footnote_seq: Option<usize>,
 }
 
 impl Default for InlineStyleCtx {
@@ -72,6 +74,8 @@ impl Default for InlineStyleCtx {
             letter_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
+            no_wrap: false,
+            footnote_seq: None,
         }
     }
 }
@@ -235,7 +239,7 @@ impl Paginator<'_> {
         } = b.kind
         {
             if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
-                self.collect_generated_spans(
+                self.collect_generated_spans_with_fn(
                     &b,
                     content,
                     out,
@@ -243,6 +247,7 @@ impl Paginator<'_> {
                     ctx.mono,
                     ctx.href.clone(),
                     ctx.superscript,
+                    ctx.footnote_seq,
                 );
             }
             return;
@@ -260,6 +265,7 @@ impl Paginator<'_> {
                 .and_then(parse_css_paint_color)
                 .unwrap_or(default_paint);
             let preserve = ctx.in_pre || matches!(b.style.white_space.as_str(), "pre" | "pre-wrap");
+            let no_wrap = !preserve && (ctx.no_wrap || b.style.white_space == "nowrap");
             let text = if ctx.in_pre && t.contains('\t') {
                 t.replace('\t', "    ")
             } else {
@@ -324,6 +330,7 @@ impl Paginator<'_> {
                 lang,
                 href: ctx.href.clone(),
                 preserve_whitespace: preserve,
+                no_wrap,
                 superscript: ctx.superscript,
                 subscript: ctx.subscript,
                 underline: ctx.underline,
@@ -453,6 +460,8 @@ impl Paginator<'_> {
                 .style
                 .text_decoration_thickness_pt
                 .or(ctx.decoration_thickness_pt),
+            no_wrap: ctx.no_wrap || b.style.white_space == "nowrap",
+            footnote_seq: ctx.footnote_seq,
         };
 
         if matches!(b.kind, BoxKind::Ruby) {
@@ -732,7 +741,7 @@ impl Paginator<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn collect_generated_spans(
+    pub(super) fn collect_generated_spans_with_fn(
         &mut self,
         b: &LayoutBox,
         content: &ContentValue,
@@ -741,6 +750,7 @@ impl Paginator<'_> {
         mono: bool,
         href: Option<String>,
         superscript: bool,
+        footnote_seq: Option<usize>,
     ) {
         let ContentValue::Items(items) = content else {
             return;
@@ -846,7 +856,17 @@ impl Paginator<'_> {
                             self.used_forward_refs = true;
                             self.prev_total_pages.max(1) as i32
                         }
-                        _ => self.counter_state.current_value(name),
+                        _ => {
+                            let cur_val = self.counter_state.current_value(name);
+                            if cur_val == 0
+                                && let Some(seq) = footnote_seq
+                                && name.to_ascii_lowercase().contains("footnote")
+                            {
+                                seq as i32
+                            } else {
+                                cur_val
+                            }
+                        }
                     };
                     let text = self
                         .counter_styles
@@ -946,17 +966,40 @@ impl Paginator<'_> {
         let b = self.tree.get(box_id).clone();
         let stream = b.style.footnote_stream.clone();
         let fn_font_size = b.style.font_size_pt.clamp(7.5, 9.5);
+        let pseudo_has_counter = b.children.iter().any(|&cid| {
+            matches!(
+                &self.tree.get(cid).kind,
+                BoxKind::Generated {
+                    pseudo: PseudoElement::Before | PseudoElement::After,
+                    content: ContentValue::Items(items),
+                } if items.iter().any(|it| matches!(it, ContentItem::Counter { .. }))
+            )
+        });
         let marker = self
             .find_footnote_pseudo_text(&b, PseudoElement::FootnoteMarker, seq)
-            .unwrap_or_else(|| self.default_footnote_marker_label(stream.as_deref(), seq));
-        let mut spans = vec![InlineSpan::plain(
-            marker,
-            fn_font_size,
-            false,
-            false,
-            ColorRgba::rgb(40, 40, 40),
-        )];
+            .unwrap_or_else(|| {
+                if pseudo_has_counter {
+                    String::new()
+                } else {
+                    self.default_footnote_marker_label(stream.as_deref(), seq)
+                }
+            });
+        let mut spans = if marker.is_empty() {
+            Vec::new()
+        } else {
+            vec![InlineSpan::plain(
+                marker,
+                fn_font_size,
+                false,
+                false,
+                ColorRgba::rgb(40, 40, 40),
+            )]
+        };
         let mut body_spans = Vec::new();
+        let fn_ctx = InlineStyleCtx {
+            footnote_seq: Some(seq),
+            ..Default::default()
+        };
         for &cid in &b.children {
             let child = self.tree.get(cid);
             if matches!(
@@ -980,7 +1023,7 @@ impl Paginator<'_> {
                     )
                 });
             }
-            self.collect_inline_spans(cid, &mut body_spans, false, false, None, false);
+            self.collect_inline_spans_styled(cid, &mut body_spans, &fn_ctx);
         }
         for s in &mut body_spans {
             s.font_size_pt = s.font_size_pt.min(fn_font_size);

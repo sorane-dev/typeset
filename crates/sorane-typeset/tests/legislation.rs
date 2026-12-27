@@ -379,6 +379,7 @@ fn five_papers_have_distinct_pages_in_each_direction() {
         match mode {
             WritingMode::Vertical => assert!(a.0 > b.0),
             WritingMode::Horizontal => assert!(a.1 < b.1),
+            _ => assert!(a.1 < b.1),
         }
     }
 }

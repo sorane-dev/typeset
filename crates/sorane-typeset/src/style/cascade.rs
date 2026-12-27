@@ -9,8 +9,9 @@ use crate::{
         RawDeclaration, StyleRule, Stylesheet, parse_inline_style,
         selector::{ComplexSelector, PseudoElement, SimpleSelector, Specificity, matches_selector},
         values::{
-            eval_calc_pt, parse_box_shorthand_2, parse_box_shorthand_4, parse_content_value,
-            parse_counter_ops, parse_length_percentage, parse_string_set, resolve_vars,
+            LengthPercentage, eval_math_length_pt, parse_box_shorthand_2, parse_box_shorthand_4,
+            parse_content_value, parse_counter_ops, parse_length_percentage, parse_string_set,
+            resolve_vars,
         },
     },
     dom::{Dom, NodeId},
@@ -26,9 +27,9 @@ use super::{
         ColumnFill, ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle,
         FlexWrapStyle, FloatValue, FontOpticalSizing, FootnoteDisplay, FootnotePolicy,
         HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
-        PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign,
-        TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim,
-        TextWrap, UnicodeBidi, WritingMode,
+        ObjectFit, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree,
+        TextAlign, TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation,
+        TextSpacingTrim, TextWrap, UnicodeBidi, WritingMode,
     },
     ua_print_stylesheet_cached,
 };
@@ -532,6 +533,7 @@ fn is_shorthand(name: &str) -> bool {
             | "-webkit-text-emphasis"
             | "gap"
             | "flex"
+            | "columns"
     )
 }
 
@@ -547,9 +549,14 @@ fn resolve_font_size_pt(raw: &str, parent_pt: f32, root_pt: f32) -> Option<f32> 
         "xx-large" => Some(24.0),
         "smaller" => Some(parent_pt * 0.833),
         "larger" => Some(parent_pt * 1.2),
-        _ if t.starts_with("calc(") => eval_calc_pt(&t, parent_pt, root_pt),
-        _ => parse_length_percentage(&t)?.to_pt(parent_pt, root_pt, Some(parent_pt)),
+        _ => eval_math_length_pt(&t, parent_pt, root_pt)
+            .or_else(|| parse_length_percentage(&t)?.to_pt(parent_pt, root_pt, Some(parent_pt))),
     }
+}
+
+fn parse_length_or_math(raw: &str, fs: f32, root_fs: f32) -> Option<LengthPercentage> {
+    parse_length_percentage(raw)
+        .or_else(|| eval_math_length_pt(raw, fs, root_fs).map(LengthPercentage::Pt))
 }
 
 fn parse_writing_mode(raw: &str, fallback: WritingMode) -> WritingMode {
@@ -985,32 +992,41 @@ fn apply_property(
                 _ => MarginTrim::None,
             };
         }
-        "text-indent" => style.text_indent = parse_length_percentage(trimmed),
+        "text-indent" => style.text_indent = parse_length_or_math(trimmed, fs, root_fs),
         "letter-spacing" => {
             if trimmed.eq_ignore_ascii_case("normal") {
                 style.letter_spacing_pt = 0.0;
             } else if let Some(pt) =
-                parse_length_percentage(trimmed).and_then(|l| l.to_pt(fs, root_fs, None))
+                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None))
             {
                 style.letter_spacing_pt = pt.clamp(-fs * 0.25, fs * 2.0);
             }
         }
         "white-space" => style.white_space = trimmed.to_ascii_lowercase(),
+        "object-fit" => {
+            style.object_fit = match trimmed.to_ascii_lowercase().as_str() {
+                "contain" => ObjectFit::Contain,
+                "cover" => ObjectFit::Cover,
+                "none" => ObjectFit::None,
+                "scale-down" => ObjectFit::ScaleDown,
+                _ => ObjectFit::Fill,
+            };
+        }
         "color" => style.color = Some(trimmed.to_owned()),
 
         // Logical & physical sizing normalized to logical axes using resolved `wm`
         "inline-size" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.inline_size = v;
             }
         }
         "block-size" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.block_size = v;
             }
         }
         "width" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 if wm.is_vertical() {
                     style.block_size = v;
                 } else {
@@ -1019,7 +1035,7 @@ fn apply_property(
             }
         }
         "height" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 if wm.is_vertical() {
                     style.inline_size = v;
                 } else {
@@ -1027,12 +1043,12 @@ fn apply_property(
                 }
             }
         }
-        "min-inline-size" => style.min_inline_size = parse_length_percentage(trimmed),
-        "max-inline-size" => style.max_inline_size = parse_length_percentage(trimmed),
-        "min-block-size" => style.min_block_size = parse_length_percentage(trimmed),
-        "max-block-size" => style.max_block_size = parse_length_percentage(trimmed),
+        "min-inline-size" => style.min_inline_size = parse_length_or_math(trimmed, fs, root_fs),
+        "max-inline-size" => style.max_inline_size = parse_length_or_math(trimmed, fs, root_fs),
+        "min-block-size" => style.min_block_size = parse_length_or_math(trimmed, fs, root_fs),
+        "max-block-size" => style.max_block_size = parse_length_or_math(trimmed, fs, root_fs),
         "min-width" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 if wm.is_vertical() {
                     style.min_block_size = Some(v);
                 } else {
@@ -1041,7 +1057,7 @@ fn apply_property(
             }
         }
         "max-width" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 if wm.is_vertical() {
                     style.max_block_size = Some(v);
                 } else {
@@ -1050,7 +1066,7 @@ fn apply_property(
             }
         }
         "min-height" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 if wm.is_vertical() {
                     style.min_inline_size = Some(v);
                 } else {
@@ -1059,7 +1075,7 @@ fn apply_property(
             }
         }
         "max-height" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 if wm.is_vertical() {
                     style.max_inline_size = Some(v);
                 } else {
@@ -1080,42 +1096,50 @@ fn apply_property(
                         left: l,
                     },
                 );
+            } else if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
+                style.margin = LogicalEdges::uniform(v);
             }
         }
         "margin-block" => {
             if let Some([s, e]) = parse_box_shorthand_2(trimmed) {
                 style.margin.block_start = s;
                 style.margin.block_end = e;
+            } else if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
+                style.margin.block_start = v;
+                style.margin.block_end = v;
             }
         }
         "margin-inline" => {
             if let Some([s, e]) = parse_box_shorthand_2(trimmed) {
                 style.margin.inline_start = s;
                 style.margin.inline_end = e;
+            } else if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
+                style.margin.inline_start = v;
+                style.margin.inline_end = v;
             }
         }
         "margin-block-start" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.margin.block_start = v;
             }
         }
         "margin-block-end" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.margin.block_end = v;
             }
         }
         "margin-inline-start" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.margin.inline_start = v;
             }
         }
         "margin-inline-end" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.margin.inline_end = v;
             }
         }
         "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 set_physical_edge(wm, &mut style.margin, &name["margin-".len()..], v);
             }
         }
@@ -1132,42 +1156,50 @@ fn apply_property(
                         left: l,
                     },
                 );
+            } else if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
+                style.padding = LogicalEdges::uniform(v);
             }
         }
         "padding-block" => {
             if let Some([s, e]) = parse_box_shorthand_2(trimmed) {
                 style.padding.block_start = s;
                 style.padding.block_end = e;
+            } else if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
+                style.padding.block_start = v;
+                style.padding.block_end = v;
             }
         }
         "padding-inline" => {
             if let Some([s, e]) = parse_box_shorthand_2(trimmed) {
                 style.padding.inline_start = s;
                 style.padding.inline_end = e;
+            } else if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
+                style.padding.inline_start = v;
+                style.padding.inline_end = v;
             }
         }
         "padding-block-start" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.padding.block_start = v;
             }
         }
         "padding-block-end" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.padding.block_end = v;
             }
         }
         "padding-inline-start" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.padding.inline_start = v;
             }
         }
         "padding-inline-end" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 style.padding.inline_end = v;
             }
         }
         "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
-            if let Some(v) = parse_length_percentage(trimmed) {
+            if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
                 set_physical_edge(wm, &mut style.padding, &name["padding-".len()..], v);
             }
         }
@@ -1535,9 +1567,24 @@ fn apply_property(
                 lower.parse::<u8>().ok().filter(|&n| n >= 1)
             };
         }
+        "columns" => {
+            let mut found_count = None;
+            for tok in trimmed.split_ascii_whitespace() {
+                let lower = tok.to_ascii_lowercase();
+                if lower == "auto" {
+                    continue;
+                }
+                if let Ok(n) = lower.parse::<u8>()
+                    && (1..=16).contains(&n)
+                {
+                    found_count = Some(n);
+                }
+            }
+            style.column_count = found_count;
+        }
         "column-gap" => {
             style.column_gap_pt =
-                parse_length_percentage(trimmed).and_then(|l| l.to_pt(fs, root_fs, None));
+                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None));
         }
         "column-rule" => {
             style.column_rule = (!trimmed.eq_ignore_ascii_case("none")).then(|| trimmed.to_owned());
@@ -1626,11 +1673,16 @@ fn apply_property(
             if let Some([row_g, col_g]) = parse_box_shorthand_2(trimmed) {
                 style.row_gap_pt = row_g.to_pt(fs, root_fs, None);
                 style.column_gap_pt = col_g.to_pt(fs, root_fs, None);
+            } else if let Some(pt) =
+                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None))
+            {
+                style.row_gap_pt = Some(pt);
+                style.column_gap_pt = Some(pt);
             }
         }
         "row-gap" => {
             style.row_gap_pt =
-                parse_length_percentage(trimmed).and_then(|l| l.to_pt(fs, root_fs, None));
+                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None));
         }
         "grid-template-columns" => {
             let lower = trimmed.to_ascii_lowercase();

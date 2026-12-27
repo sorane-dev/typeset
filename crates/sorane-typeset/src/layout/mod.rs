@@ -2084,15 +2084,59 @@ impl<'a> Paginator<'a> {
                 }
                 "ul" | "ol" => {
                     let ordered = tag == "ol";
+                    let enter_cols = b
+                        .style
+                        .column_count
+                        .filter(|&c| c >= 2 && self.current.col_count == 1)
+                        .map(|c| c.min(6));
+                    if let Some(cols) = enter_cols {
+                        self.current.col_count = cols;
+                        self.current.col_gap_pt = b.style.column_gap_pt.unwrap_or(18.0);
+                        self.current.col_rule =
+                            b.style.column_rule.as_deref().and_then(parse_column_rule);
+                        self.current.col_index = 0;
+                        self.current.col_used_max_index = 0;
+                        self.current.col_top_y = self.current.cursor_y;
+                        self.current.col_max_y = self.current.cursor_y;
+                    }
+                    let total_li = b
+                        .children
+                        .iter()
+                        .filter(|&&cid| self.tree.get(cid).tag.as_deref() == Some("li"))
+                        .count();
+                    let per_col = enter_cols
+                        .filter(|&c| total_li >= c as usize)
+                        .map(|c| total_li.div_ceil(c as usize));
                     let mut idx = 1usize;
+                    let mut col_items = 0usize;
                     for &cid in &b.children {
                         let child = self.tree.get(cid);
                         if child.tag.as_deref() == Some("li") {
+                            if let Some(limit) = per_col
+                                && col_items >= limit
+                                && self.current.col_index + 1 < self.current.col_count
+                            {
+                                self.current.col_max_y =
+                                    self.current.col_max_y.max(self.current.cursor_y);
+                                self.current.col_index += 1;
+                                self.current.cursor_y = self.current.col_top_y;
+                                col_items = 0;
+                            }
                             self.layout_list_item(child, ordered, idx, indent_pt);
                             idx += 1;
+                            col_items += 1;
                         } else {
                             self.layout_box(cid, indent_pt);
                         }
+                    }
+                    if enter_cols.is_some() {
+                        self.current.col_max_y = self.current.col_max_y.max(self.current.cursor_y);
+                        self.current.emit_column_rules();
+                        self.current.cursor_y = self.current.col_max_y;
+                        self.current.col_count = 1;
+                        self.current.col_index = 0;
+                        self.current.col_used_max_index = 0;
+                        self.current.col_rule = None;
                     }
                     self.current.cursor_y += 4.0;
                     self.current.mark_col_progress();
@@ -2443,7 +2487,13 @@ impl<'a> Paginator<'a> {
             .max(0.0);
 
         let mut cur_y = pad_top;
-        self.render_subtree_in_column(b.id, pad_h, (float_w - pad_h * 2.0).max(24.0), &mut cur_y);
+        self.render_subtree_in_column(
+            b.id,
+            pad_h,
+            (float_w - pad_h * 2.0).max(24.0),
+            None,
+            &mut cur_y,
+        );
         let mut items = std::mem::replace(&mut self.current.items, saved_items);
         self.current.has_content = saved_has_content;
         let height_pt = (cur_y + pad_bot).max(12.0);
@@ -2559,7 +2609,13 @@ impl<'a> Paginator<'a> {
             .max(0.0);
 
         let mut cur_y = pad_top;
-        self.render_subtree_in_column(b.id, pad_h, (box_w - pad_h * 2.0).max(16.0), &mut cur_y);
+        self.render_subtree_in_column(
+            b.id,
+            pad_h,
+            (box_w - pad_h * 2.0).max(16.0),
+            None,
+            &mut cur_y,
+        );
         let mut items = std::mem::replace(&mut self.current.items, saved_items);
         self.current.has_content = saved_has_content;
 
@@ -2657,7 +2713,13 @@ impl<'a> Paginator<'a> {
             0.0_f32
         };
         let mut cur_y = pad;
-        self.render_subtree_in_column(b.id, x + pad, (max_w - pad * 2.0).max(24.0), &mut cur_y);
+        self.render_subtree_in_column(
+            b.id,
+            x + pad,
+            (max_w - pad * 2.0).max(24.0),
+            None,
+            &mut cur_y,
+        );
         let mut items = std::mem::replace(&mut self.current.items, saved_items);
         self.current.has_content = saved_has_content;
         let height_pt = (cur_y + pad).max(12.0);
@@ -2694,8 +2756,10 @@ impl<'a> Paginator<'a> {
             self.start_new_page(pn, false);
             guard += 1;
         }
-        let last = self.current.finish();
-        self.completed.push(last);
+        if self.current.has_content || self.completed.is_empty() {
+            let last = self.current.finish();
+            self.completed.push(last);
+        }
         let total_pages = self.completed.len();
 
         let mut pages = Vec::with_capacity(total_pages);

@@ -98,6 +98,8 @@ impl Paginator<'_> {
             underline_offset_pt: b.style.text_underline_offset_pt,
             decoration_thickness_pt: b.style.text_decoration_thickness_pt,
             in_pre: false,
+            no_wrap: false,
+            footnote_seq: None,
         };
         let mut spans = Vec::new();
         for &cid in &b.children {

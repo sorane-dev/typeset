@@ -44,8 +44,8 @@ use crate::{
     font::{FontBundle, FontVariation, ShapedGlyph},
     inline::PaintColor,
     layout::{
-        DrawItem, FragmentTree, HeaderScope, ImageFormat, PageFragment, PathCommand, SemanticTag,
-        TableCellTag,
+        DrawItem, FragmentTree, HeaderScope, ImageFormat, OutlineEntry, PageFragment, PathCommand,
+        SemanticTag, TableCellTag,
     },
 };
 
@@ -916,8 +916,9 @@ pub fn render_pdf(
                 }
                 #[cfg(feature = "svg")]
                 DrawItem::Svg { rect, svg_bytes } => {
+                    let normalized = crate::svg_compat::preprocess_svg_foreign_objects(svg_bytes);
                     let opts = crate::font::hardened_usvg_options(usvg_fontdb.clone());
-                    if let Ok(svg_tree) = usvg::Tree::from_data(svg_bytes, &opts)
+                    if let Ok(svg_tree) = usvg::Tree::from_data(&normalized, &opts)
                         && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
                     {
                         surface.push_transform(&Transform::from_translate(rect.x, rect.y));
@@ -1042,13 +1043,7 @@ pub fn render_pdf(
     }
 
     if !tree.outlines.is_empty() {
-        let mut outline = Outline::new();
-        for entry in &tree.outlines {
-            let off = page_offsets.get(entry.page_index).copied().unwrap_or(0.0);
-            let dest = XyzDestination::new(entry.page_index, Point::from_xy(off, entry.y_pt + off));
-            let node = OutlineNode::new(entry.title.clone(), dest).with_open(entry.level <= 2);
-            outline.push_child(node);
-        }
+        let outline = build_hierarchical_outline(&tree.outlines, &page_offsets);
         doc.set_outline(outline);
     } else if is_ua1 && !tree.pages.is_empty() {
         let mut outline = Outline::new();
@@ -1297,4 +1292,38 @@ fn append_pdfx4_output_intent(
     }
     pdf.extend_from_slice(format!(" >>\nstartxref\n{new_xref_offset}\n%%EOF\n").as_bytes());
     Ok(pdf)
+}
+
+fn build_hierarchical_outline(entries: &[OutlineEntry], page_offsets: &[f32]) -> Outline {
+    let mut outline = Outline::new();
+    let mut stack: Vec<(u8, OutlineNode)> = Vec::new();
+
+    for entry in entries {
+        let off = page_offsets.get(entry.page_index).copied().unwrap_or(0.0);
+        let dest = XyzDestination::new(entry.page_index, Point::from_xy(off, entry.y_pt + off));
+        let node = OutlineNode::new(entry.title.clone(), dest).with_open(entry.level <= 1);
+        while let Some(&(top_level, _)) = stack.last() {
+            if top_level >= entry.level {
+                let (_, finished) = stack.pop().unwrap();
+                if let Some((_, parent)) = stack.last_mut() {
+                    parent.push_child(finished);
+                } else {
+                    outline.push_child(finished);
+                }
+            } else {
+                break;
+            }
+        }
+        stack.push((entry.level, node));
+    }
+
+    while let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.push_child(finished);
+        } else {
+            outline.push_child(finished);
+        }
+    }
+
+    outline
 }

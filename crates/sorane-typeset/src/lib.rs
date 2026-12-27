@@ -27,6 +27,8 @@ pub mod linebreak;
 pub mod math;
 pub mod pdf;
 pub mod style;
+#[cfg(feature = "svg")]
+pub(crate) mod svg_compat;
 pub mod vertical;
 pub mod wasm;
 pub mod webpub;
@@ -115,7 +117,11 @@ pub fn prepare_document(html: &str, extra_css: &[&str]) -> TypesetDocument {
         .document_element()
         .map(|id| styled.style(id).writing_mode)
         .unwrap_or(WritingMode::HorizontalTb);
-    let page_masters = PageMasterSet::from_stylesheet(&stylesheet);
+    let root_vars = dom
+        .document_element()
+        .map(|id| styled.style(id).custom_properties.clone())
+        .unwrap_or_default();
+    let page_masters = PageMasterSet::from_stylesheet_with_root_vars(&stylesheet, root_vars);
     let box_tree = build_box_tree(&dom, &styled);
 
     TypesetDocument {

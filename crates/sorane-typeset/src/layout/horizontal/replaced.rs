@@ -12,7 +12,7 @@ use crate::{
         MathEnv, is_block_math_dom, is_block_math_xml, layout_math_display, parse_mathml_dom,
         parse_mathml_xml,
     },
-    style::{ComputedStyle, TextAlign},
+    style::{ComputedStyle, ObjectFit, TextAlign},
 };
 
 use crate::layout::{
@@ -59,11 +59,25 @@ impl Paginator<'_> {
                 } else if let Some(b64) = src
                     .strip_prefix("data:image/jpeg;base64,")
                     .or_else(|| src.strip_prefix("data:image/jpg;base64,"))
+                {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                    {
+                        self.place_raster_bytes(
+                            bytes,
+                            ImageFormat::Jpeg,
+                            alt,
+                            &b.style,
+                            max_w,
+                            max_h,
+                            indent_pt,
+                        );
+                    }
+                } else if let Some(b64) = src.strip_prefix("data:image/webp;base64,")
                     && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
                 {
                     self.place_raster_bytes(
                         bytes,
-                        ImageFormat::Jpeg,
+                        ImageFormat::Webp,
                         alt,
                         &b.style,
                         max_w,
@@ -291,7 +305,17 @@ impl Paginator<'_> {
         let exp_h = style.block_size.to_pt(fs, 12.0, Some(avail_h));
 
         let (mut w, mut h) = match (exp_w, exp_h) {
-            (Some(ew), Some(eh)) => (ew.max(1.0), eh.max(1.0)),
+            (Some(ew), Some(eh)) => match style.object_fit {
+                ObjectFit::Contain => {
+                    let s = (ew / safe_iw).min(eh / safe_ih);
+                    ((safe_iw * s).max(1.0), (safe_ih * s).max(1.0))
+                }
+                ObjectFit::ScaleDown => {
+                    let s = (ew / safe_iw).min(eh / safe_ih).min(1.0);
+                    ((safe_iw * s).max(1.0), (safe_ih * s).max(1.0))
+                }
+                _ => (ew.max(1.0), eh.max(1.0)),
+            },
             (Some(ew), None) => (ew.max(1.0), (ew / aspect).max(1.0)),
             (None, Some(eh)) => ((eh * aspect).max(1.0), eh.max(1.0)),
             (None, None) => {
