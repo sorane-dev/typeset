@@ -14,6 +14,7 @@
 //! 8. [`webpub`]: Multi-chapter W3C / Vivliostyle Web Publication Manifest (`publication.json`) concatenation.
 //! 9. [`wasm`]: `wasm-bindgen` bindings and option parsers for browser/edge execution.
 
+pub mod bidi;
 pub mod box_tree;
 pub mod counter_style;
 pub mod css;

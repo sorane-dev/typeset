@@ -19,7 +19,7 @@ use krilla::{
         Color, cmyk, rgb,
         separation::{self, SeparationColorant, SeparationSpace},
     },
-    configure::{Accessibility, Archival, Configuration, ConfigurationBuilder},
+    configure::{Accessibility, Archival, Configuration, ConfigurationBuilder, PdfVersion},
     destination::{Destination, XyzDestination},
     geom::{PathBuilder, Point, Rect, Size, Transform},
     icc::ICCProfile,
@@ -31,16 +31,17 @@ use krilla::{
     paint::{Fill, FillRule, LineCap, LineJoin, Stroke},
     surface::Surface,
     tagging::{
-        Artifact, ArtifactType, ContentTag, Identifier, TableHeaderScope, Tag, TagGroup, TagTree,
+        Artifact, ArtifactType, ContentTag, Identifier, ListNumbering, TableHeaderScope, Tag,
+        TagGroup, TagTree,
     },
-    text::{Font, GlyphId, KrillaGlyph},
+    text::{Font, GlyphId, KrillaGlyph, Tag as FontTag},
 };
 #[cfg(feature = "svg")]
 use krilla_svg::{SurfaceExt as _, SvgSettings};
 
 use crate::{
     TypesetError,
-    font::{FontBundle, ShapedGlyph},
+    font::{FontBundle, FontVariation, ShapedGlyph},
     inline::PaintColor,
     layout::{
         DrawItem, FragmentTree, HeaderScope, ImageFormat, PageFragment, PathCommand, SemanticTag,
@@ -51,7 +52,7 @@ use crate::{
 /// Margin reserved around the bleed box when crop or registration marks are enabled (`pt`).
 const MARKS_PAD_PT: f32 = 18.0;
 
-/// PDF conformance standard enforced by `krilla` validators during export.
+/// PDF conformance standard enforced by `krilla` validators and prepress output intent export.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PdfStandard {
     /// Standard PDF 1.7 without strict archival/accessibility validation.
@@ -59,6 +60,10 @@ pub enum PdfStandard {
     Default,
     /// ISO 19005-2 PDF/A-2b archival conformance.
     PdfA2b,
+    /// ISO 19005-4 PDF/A-4 archival conformance (PDF 2.0).
+    PdfA4,
+    /// ISO 15930-7 PDF/X-4 commercial prepress conformance with CMYK `GTS_PDFX` OutputIntent.
+    PdfX4,
     /// ISO 14289-1 PDF/UA-1 universal accessibility conformance.
     PdfUa1,
     /// Dual PDF/A-2b + PDF/UA-1 archival and accessible PDF conformance.
@@ -73,6 +78,10 @@ impl PdfStandard {
     fn is_ua1(self) -> bool {
         matches!(self, Self::PdfUa1 | Self::PdfA2bUa1)
     }
+
+    fn is_pdfx4(self) -> bool {
+        matches!(self, Self::PdfX4)
+    }
 }
 
 /// Options controlling PDF serialization.
@@ -84,12 +93,14 @@ pub struct PdfOptions {
     pub lang: Option<String>,
     /// Emit Tagged PDF structure tree (`/StructTreeRoot`).
     pub tagged: bool,
-    /// Optional archival/accessibility conformance standard enforced during serialization.
+    /// Optional archival/accessibility/prepress conformance standard enforced during serialization.
     pub standard: PdfStandard,
     /// Emit clickable PDF link annotations for `DrawItem::TextRun` items with `href`.
     pub enable_links: bool,
-    /// Optional 4-channel CMYK ICC profile bytes required when combining CMYK with PDF/A.
+    /// Optional 4-channel CMYK ICC profile bytes required for `PdfStandard::PdfX4` or CMYK PDF/A.
     pub cmyk_profile: Option<Vec<u8>>,
+    /// Optional ICC OutputConditionIdentifier / name for PDF/X-4 `/OutputIntents` (e.g. `"Japan Color 2001 Coated"`).
+    pub output_intent_name: Option<String>,
 }
 
 impl Default for PdfOptions {
@@ -101,6 +112,7 @@ impl Default for PdfOptions {
             standard: PdfStandard::Default,
             enable_links: true,
             cmyk_profile: None,
+            output_intent_name: None,
         }
     }
 }
@@ -146,6 +158,35 @@ fn to_krilla_stroke(c: &PaintColor, width_pt: f32) -> Stroke {
     }
 }
 
+fn run_lang_override<'a>(item: &'a DrawItem, doc_lang: Option<&str>) -> Option<&'a str> {
+    let DrawItem::TextRun {
+        lang: Some(run_lang),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let trimmed = run_lang.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if doc_lang.is_some_and(|dl| dl.eq_ignore_ascii_case(trimmed)) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn wrap_ident_with_lang(ident: Identifier, lang: Option<&str>, target: &mut TagGroup) {
+    if let Some(lang) = lang {
+        let mut span = TagGroup::new(Tag::Span);
+        span.tag.set_lang(Some(lang.to_owned()));
+        span.push(ident);
+        target.push(span);
+    } else {
+        target.push(ident);
+    }
+}
+
 fn make_tag_group(tag: &SemanticTag, item: &DrawItem, is_ua1: bool) -> TagGroup {
     match tag {
         SemanticTag::Heading(level) => {
@@ -163,6 +204,18 @@ fn make_tag_group(tag: &SemanticTag, item: &DrawItem, is_ua1: bool) -> TagGroup 
         SemanticTag::BlockQuote => TagGroup::new(Tag::BlockQuote),
         SemanticTag::Code => TagGroup::new(Tag::Code),
         SemanticTag::ListItem => TagGroup::new(Tag::LI),
+        SemanticTag::ListLabel => TagGroup::new(Tag::Lbl),
+        SemanticTag::ListBody => TagGroup::new(Tag::LBody),
+        SemanticTag::Formula { alt } => {
+            let alt_opt = if !alt.trim().is_empty() {
+                Some(alt.clone())
+            } else if is_ua1 {
+                Some("Formula".to_owned())
+            } else {
+                None
+            };
+            TagGroup::new(Tag::Formula(alt_opt))
+        }
         SemanticTag::Table => TagGroup::new(Tag::Table),
         SemanticTag::TableRow => TagGroup::new(Tag::TR),
         SemanticTag::TableHeaderCell => TagGroup::new(Tag::TH(TableHeaderScope::Column)),
@@ -218,13 +271,14 @@ impl TaggedTable {
         }
     }
 
-    fn push(&mut self, cell: &TableCellTag, content: Identifier) {
-        self.rows
+    fn push(&mut self, cell: &TableCellTag, content: Identifier, lang: Option<&str>) {
+        let cell_group = self
+            .rows
             .entry(cell.row)
             .or_default()
             .entry(cell.column)
-            .or_insert_with(|| table_cell_group(cell))
-            .push(content);
+            .or_insert_with(|| table_cell_group(cell));
+        wrap_ident_with_lang(content, lang, cell_group);
     }
 
     fn finish(self) -> TagGroup {
@@ -237,6 +291,63 @@ impl TaggedTable {
             table.push(row);
         }
         table
+    }
+}
+
+/// Accumulates contiguous list labels/bodies into a proper PDF/UA-1 `L -> LI -> (Lbl, LBody)` tree.
+struct TaggedList {
+    items: Vec<TagGroup>,
+    current_li: Option<(Option<TagGroup>, Option<TagGroup>)>,
+}
+
+impl TaggedList {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            current_li: None,
+        }
+    }
+
+    fn flush_current_li(&mut self) {
+        if let Some((lbl, lbody)) = self.current_li.take() {
+            let mut li = TagGroup::new(Tag::LI);
+            if let Some(lbl) = lbl {
+                li.push(lbl);
+            }
+            if let Some(lbody) = lbody {
+                li.push(lbody);
+            }
+            self.items.push(li);
+        }
+    }
+
+    fn push_label(&mut self, ident: Identifier, lang: Option<&str>) {
+        self.flush_current_li();
+        let mut lbl = TagGroup::new(Tag::Lbl);
+        wrap_ident_with_lang(ident, lang, &mut lbl);
+        self.current_li = Some((Some(lbl), None));
+    }
+
+    fn push_body(&mut self, ident: Identifier, lang: Option<&str>) {
+        let entry = self.current_li.get_or_insert((None, None));
+        let lbody = entry.1.get_or_insert_with(|| TagGroup::new(Tag::LBody));
+        wrap_ident_with_lang(ident, lang, lbody);
+    }
+
+    fn push_legacy_item(&mut self, ident: Identifier, lang: Option<&str>) {
+        self.flush_current_li();
+        let mut li = TagGroup::new(Tag::LI);
+        wrap_ident_with_lang(ident, lang, &mut li);
+        self.items.push(li);
+    }
+
+    fn finish(mut self) -> TagGroup {
+        self.flush_current_li();
+        let mut list = TagGroup::new(Tag::L(ListNumbering::None));
+        for li in self.items {
+            list.push(li);
+        }
+        list
     }
 }
 
@@ -404,6 +515,8 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
     let builder = match standard {
         PdfStandard::Default => return Ok(Configuration::default()),
         PdfStandard::PdfA2b => ConfigurationBuilder::new().with_archival_validator(Archival::A2_B),
+        PdfStandard::PdfA4 => ConfigurationBuilder::new().with_archival_validator(Archival::A4),
+        PdfStandard::PdfX4 => ConfigurationBuilder::new().with_version(PdfVersion::Pdf16),
         PdfStandard::PdfUa1 => {
             ConfigurationBuilder::new().with_accessibility_validator(Accessibility::UA1)
         }
@@ -414,6 +527,43 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
     builder
         .finish()
         .map_err(|e| TypesetError::PdfEncode(format!("invalid PDF configuration: {e:?}")))
+}
+
+type VarFontCacheKey = (usize, Vec<([u8; 4], i32)>);
+type VarFontCache = BTreeMap<VarFontCacheKey, Font>;
+
+fn resolve_krilla_font(
+    font_id: usize,
+    variations: &[FontVariation],
+    fonts: &FontBundle,
+    krilla_fonts: &[Font],
+    var_font_cache: &mut VarFontCache,
+) -> Option<Font> {
+    let base = krilla_fonts.get(font_id)?;
+    if variations.is_empty() {
+        return Some(base.clone());
+    }
+    let key_coords: Vec<([u8; 4], i32)> = variations
+        .iter()
+        .map(|v| (v.tag, (v.value * 65536.0).round() as i32))
+        .collect();
+    let cache_key = (font_id, key_coords);
+    if let Some(cached) = var_font_cache.get(&cache_key) {
+        return Some(cached.clone());
+    }
+    let face = fonts.faces().get(font_id)?;
+    let krilla_coords: Vec<(FontTag, f32)> = variations
+        .iter()
+        .map(|v| (FontTag::new(&v.tag), v.value))
+        .collect();
+    let inst = Font::new_variable(
+        face.data.as_ref().clone().into(),
+        face.face_index,
+        &krilla_coords,
+    )
+    .unwrap_or_else(|| base.clone());
+    var_font_cache.insert(cache_key, inst.clone());
+    Some(inst)
 }
 
 /// Render a paginated [`FragmentTree`] into deterministic PDF bytes using `krilla` and `krilla-svg`.
@@ -428,6 +578,13 @@ pub fn render_pdf(
 
     let is_validated = options.standard.is_validated();
     let is_ua1 = options.standard.is_ua1();
+    let is_pdfx4 = options.standard.is_pdfx4();
+    if is_pdfx4 && options.cmyk_profile.is_none() {
+        return Err(TypesetError::PdfEncode(
+            "PdfStandard::PdfX4 requires a 4-channel CMYK ICC profile in PdfOptions::cmyk_profile"
+                .to_owned(),
+        ));
+    }
     let effective_tagged = options.tagged || is_ua1;
     let configuration = build_configuration(options.standard)?;
     let cmyk_profile = match options.cmyk_profile {
@@ -441,6 +598,7 @@ pub fn render_pdf(
     let settings = SerializeSettings {
         enable_tagging: effective_tagged,
         compress_content_streams: true,
+        no_device_cs: is_pdfx4,
         xmp_metadata: is_validated,
         cmyk_profile,
         configuration,
@@ -454,7 +612,7 @@ pub fn render_pdf(
         .title
         .clone()
         .filter(|t| !t.trim().is_empty())
-        .or_else(|| is_ua1.then(|| "Untitled Document".to_owned()));
+        .or_else(|| (is_ua1 || is_pdfx4).then(|| "Untitled Document".to_owned()));
     if let Some(ref title) = effective_title {
         meta = meta.title(title.clone());
     }
@@ -463,11 +621,11 @@ pub fn render_pdf(
         .clone()
         .filter(|l| !l.trim().is_empty())
         .or_else(|| is_ua1.then(|| "und".to_owned()));
-    if let Some(lang) = effective_lang {
-        meta = meta.language(lang);
+    if let Some(ref lang) = effective_lang {
+        meta = meta.language(lang.clone());
     }
     if is_validated {
-        // Fixed deterministic date (zero wall-clock dependency) required by PDF/A-2b.
+        // Fixed deterministic date (zero wall-clock dependency) required by PDF/A and PDF/X.
         meta = meta.creation_date(DateTime::new(2026).month(1).day(1));
     }
     doc.set_metadata(meta);
@@ -491,6 +649,7 @@ pub fn render_pdf(
         seen_fonts.push((data_slice, f.face_index, font.clone()));
         krilla_fonts.push(font);
     }
+    let mut var_font_cache: VarFontCache = BTreeMap::new();
     #[cfg(not(feature = "svg"))]
     if tree.pages.iter().any(|p| {
         p.items
@@ -513,6 +672,7 @@ pub fn render_pdf(
     let mut tag_tree = TagTree::new();
     let mut doc_group = TagGroup::new(Tag::Part);
     let mut table_tags: Option<TaggedTable> = None;
+    let mut list_tags: Option<TaggedList> = None;
 
     for (page_idx, page_frag) in tree.pages.iter().enumerate() {
         let trim_w = page_frag.size.width_pt;
@@ -662,9 +822,16 @@ pub fn render_pdf(
                     advance_pt,
                     rotation_deg,
                     href,
+                    font_variations,
+                    ..
                 } => {
-                    if let Some(font) = krilla_fonts.get(font_id.0)
-                        && !glyphs.is_empty()
+                    if let Some(font) = resolve_krilla_font(
+                        font_id.0,
+                        font_variations,
+                        fonts,
+                        &krilla_fonts,
+                        &mut var_font_cache,
+                    ) && !glyphs.is_empty()
                     {
                         let kg = build_krilla_glyphs(glyphs, text, *font_size_pt, is_validated);
                         if !kg.is_empty() {
@@ -679,7 +846,7 @@ pub fn render_pdf(
                                 surface.draw_glyphs(
                                     Point::from_xy(*x, *baseline_y),
                                     &kg,
-                                    font.clone(),
+                                    font,
                                     text,
                                     *font_size_pt,
                                     false,
@@ -689,7 +856,7 @@ pub fn render_pdf(
                                 surface.draw_glyphs(
                                     Point::from_xy(*x, *baseline_y),
                                     &kg,
-                                    font.clone(),
+                                    font,
                                     text,
                                     *font_size_pt,
                                     false,
@@ -779,22 +946,40 @@ pub fn render_pdf(
             if effective_tagged {
                 surface.end_tagged();
                 if !is_artifact && let Some(ident) = ident {
+                    let lang_override = run_lang_override(&tagged.item, effective_lang.as_deref());
                     let cell = match &tagged.tag {
                         SemanticTag::StructuredTableCell(cell) => Some(cell),
                         _ => None,
                     };
+                    let is_list_tag = matches!(
+                        tagged.tag,
+                        SemanticTag::ListLabel | SemanticTag::ListBody | SemanticTag::ListItem
+                    );
                     if let Some(table) = &table_tags
                         && cell.is_none_or(|cell| cell.table != table.id)
                         && let Some(table) = table_tags.take()
                     {
                         doc_group.push(table.finish());
                     }
+                    if !is_list_tag && let Some(list) = list_tags.take() {
+                        doc_group.push(list.finish());
+                    }
                     if let Some(cell) = cell {
                         table_tags
                             .get_or_insert_with(|| TaggedTable::new(cell.table))
-                            .push(cell, ident);
+                            .push(cell, ident, lang_override);
+                    } else if is_list_tag {
+                        let list = list_tags.get_or_insert_with(TaggedList::new);
+                        match tagged.tag {
+                            SemanticTag::ListLabel => list.push_label(ident, lang_override),
+                            SemanticTag::ListBody => list.push_body(ident, lang_override),
+                            _ => list.push_legacy_item(ident, lang_override),
+                        }
                     } else {
                         let mut group = make_tag_group(&tagged.tag, &tagged.item, is_ua1);
+                        if let Some(lang) = lang_override {
+                            group.tag.set_lang(Some(lang.to_owned()));
+                        }
                         group.push(ident);
                         doc_group.push(group);
                     }
@@ -849,6 +1034,9 @@ pub fn render_pdf(
         if let Some(table) = table_tags {
             doc_group.push(table.finish());
         }
+        if let Some(list) = list_tags {
+            doc_group.push(list.finish());
+        }
         tag_tree.push(doc_group);
         doc.set_tag_tree(tag_tree);
     }
@@ -871,6 +1059,242 @@ pub fn render_pdf(
         doc.set_outline(outline);
     }
 
-    doc.finish()
-        .map_err(|e| TypesetError::PdfEncode(format!("{e:?}")))
+    let bytes = doc
+        .finish()
+        .map_err(|e| TypesetError::PdfEncode(format!("{e:?}")))?;
+
+    if is_pdfx4 {
+        let icc_bytes = options.cmyk_profile.as_deref().ok_or_else(|| {
+            TypesetError::PdfEncode("PdfStandard::PdfX4 requires a CMYK ICC profile".to_owned())
+        })?;
+        let intent_name = options
+            .output_intent_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Custom CMYK");
+        return append_pdfx4_output_intent(bytes, icc_bytes, intent_name);
+    }
+
+    Ok(bytes)
+}
+
+fn escape_pdf_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn find_bytes_rpos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+fn parse_pdf_usize_after(slice: &[u8], key: &[u8]) -> Option<usize> {
+    let pos = slice
+        .windows(key.len())
+        .position(|w| w == key)
+        .map(|p| p + key.len())?;
+    let rest = &slice[pos..];
+    let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+    let digits = &rest[start..];
+    let end = digits
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(digits.len());
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+fn extract_balanced_dict(data: &[u8], start_search: usize) -> Option<&[u8]> {
+    let open = data[start_search..]
+        .windows(2)
+        .position(|w| w == b"<<")
+        .map(|p| start_search + p)?;
+    let mut i = open + 2;
+    let mut depth = 1usize;
+    let mut in_string = 0usize;
+    let mut escaped = false;
+    while i < data.len() {
+        let b = data[i];
+        if in_string > 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'(' {
+                in_string += 1;
+            } else if b == b')' {
+                in_string -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            in_string = 1;
+            i += 1;
+            continue;
+        }
+        if i + 1 < data.len() && data[i] == b'<' && data[i + 1] == b'<' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < data.len() && data[i] == b'>' && data[i + 1] == b'>' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&data[open + 2..i]);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_indirect_obj_dict(pdf: &[u8], obj_num: usize) -> Option<&[u8]> {
+    let needle = format!("{obj_num} 0 obj");
+    let nb = needle.as_bytes();
+    let mut search = 0usize;
+    while search + nb.len() <= pdf.len() {
+        let rel = pdf[search..].windows(nb.len()).position(|w| w == nb)?;
+        let pos = search + rel;
+        let valid_before = pos == 0 || matches!(pdf[pos - 1], b'\n' | b'\r');
+        let after_idx = pos + nb.len();
+        let valid_after = after_idx < pdf.len()
+            && (pdf[after_idx].is_ascii_whitespace() || pdf[after_idx] == b'<');
+        if valid_before && valid_after {
+            return extract_balanced_dict(pdf, after_idx);
+        }
+        search = pos + 1;
+    }
+    None
+}
+
+/// Append a standards-compliant PDF §7.5.6 incremental update embedding a CMYK `GTS_PDFX`
+/// `/OutputIntent` with `/DestOutputProfile`, plus `/GTS_PDFXVersion (PDF/X-4)` and
+/// `/Trapped /False` in the document `/Info` dictionary.
+fn append_pdfx4_output_intent(
+    mut pdf: Vec<u8>,
+    icc_bytes: &[u8],
+    intent_name: &str,
+) -> Result<Vec<u8>, TypesetError> {
+    let startxref_pos = find_bytes_rpos(&pdf, b"startxref")
+        .ok_or_else(|| TypesetError::PdfEncode("missing startxref in base PDF".to_owned()))?;
+    let prev_xref = parse_pdf_usize_after(&pdf[startxref_pos..], b"startxref")
+        .ok_or_else(|| TypesetError::PdfEncode("malformed startxref offset".to_owned()))?;
+    let trailer_pos = find_bytes_rpos(&pdf[..startxref_pos], b"trailer")
+        .ok_or_else(|| TypesetError::PdfEncode("missing trailer in base PDF".to_owned()))?;
+    let trailer_dict = extract_balanced_dict(&pdf, trailer_pos)
+        .ok_or_else(|| TypesetError::PdfEncode("malformed trailer dictionary".to_owned()))?
+        .to_vec();
+
+    let orig_size = parse_pdf_usize_after(&trailer_dict, b"/Size")
+        .ok_or_else(|| TypesetError::PdfEncode("missing /Size in PDF trailer".to_owned()))?;
+    let root_obj = parse_pdf_usize_after(&trailer_dict, b"/Root")
+        .ok_or_else(|| TypesetError::PdfEncode("missing /Root in PDF trailer".to_owned()))?;
+    let existing_info_obj = parse_pdf_usize_after(&trailer_dict, b"/Info");
+
+    // Preserve optional `/ID [...]` array from the original trailer if present.
+    let id_clause: Option<Vec<u8>> =
+        trailer_dict
+            .windows(3)
+            .position(|w| w == b"/ID")
+            .and_then(|pos| {
+                let rest = &trailer_dict[pos..];
+                let open = rest.iter().position(|&b| b == b'[')?;
+                let close = rest[open..].iter().position(|&b| b == b']')?;
+                Some(rest[..=open + close].to_vec())
+            });
+
+    let root_dict_body = find_indirect_obj_dict(&pdf, root_obj)
+        .ok_or_else(|| TypesetError::PdfEncode("missing /Root catalog object".to_owned()))?
+        .to_vec();
+    let existing_info_body = existing_info_obj
+        .and_then(|num| find_indirect_obj_dict(&pdf, num))
+        .map(|s| s.to_vec());
+
+    let icc_obj = orig_size;
+    let oi_obj = orig_size + 1;
+    let (info_obj, new_size) = match existing_info_obj {
+        Some(num) => (num, orig_size + 2),
+        None => (orig_size + 2, orig_size + 3),
+    };
+
+    if !pdf.ends_with(b"\n") {
+        pdf.push(b'\n');
+    }
+
+    let mut offsets: Vec<(usize, usize)> = Vec::new();
+    let escaped_intent = escape_pdf_literal(intent_name);
+
+    // 1. Embedded 4-channel CMYK ICC profile stream (`/DestOutputProfile`).
+    offsets.push((icc_obj, pdf.len()));
+    pdf.extend_from_slice(
+        format!(
+            "{icc_obj} 0 obj\n<< /N 4 /Length {} >>\nstream\n",
+            icc_bytes.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(icc_bytes);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    // 2. PDF/X-4 `/OutputIntent` dictionary (`/S /GTS_PDFX`).
+    offsets.push((oi_obj, pdf.len()));
+    pdf.extend_from_slice(
+        format!(
+            "{oi_obj} 0 obj\n<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier ({escaped_intent}) /OutputCondition ({escaped_intent}) /RegistryName (http://www.color.org) /Info ({escaped_intent}) /DestOutputProfile {icc_obj} 0 R >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+
+    // 3. Updated `/Info` dictionary carrying `/GTS_PDFXVersion (PDF/X-4)` and `/Trapped /False`.
+    offsets.push((info_obj, pdf.len()));
+    pdf.extend_from_slice(format!("{info_obj} 0 obj\n<< ").as_bytes());
+    if let Some(ref body) = existing_info_body {
+        pdf.extend_from_slice(body);
+        pdf.push(b' ');
+    } else {
+        pdf.extend_from_slice(b"/Producer (sorane-typeset) ");
+    }
+    pdf.extend_from_slice(b"/GTS_PDFXVersion (PDF/X-4) /Trapped /False >>\nendobj\n");
+
+    // 4. Updated `/Catalog` object referencing `/OutputIntents [oi_obj 0 R]`.
+    offsets.push((root_obj, pdf.len()));
+    pdf.extend_from_slice(format!("{root_obj} 0 obj\n<< ").as_bytes());
+    pdf.extend_from_slice(&root_dict_body);
+    pdf.extend_from_slice(format!(" /OutputIntents [{oi_obj} 0 R] >>\nendobj\n").as_bytes());
+
+    // 5. Incremental `xref` table (sorted by object number) + trailer.
+    offsets.sort_by_key(|&(num, _)| num);
+    let new_xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n");
+    for (obj_num, off) in offsets {
+        pdf.extend_from_slice(format!("{obj_num} 1\n{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {new_size} /Root {root_obj} 0 R /Info {info_obj} 0 R /Prev {prev_xref}"
+        )
+        .as_bytes(),
+    );
+    if let Some(ref id_bytes) = id_clause {
+        pdf.push(b' ');
+        pdf.extend_from_slice(id_bytes);
+    }
+    pdf.extend_from_slice(format!(" >>\nstartxref\n{new_xref_offset}\n%%EOF\n").as_bytes());
+    Ok(pdf)
 }

@@ -279,6 +279,7 @@ fn cmyk_spot_colors_pdfa2b_pdfua1_and_clickable_links() {
         standard: PdfStandard::PdfA2bUa1,
         enable_links: true,
         cmyk_profile: None,
+        output_intent_name: None,
     };
     let (_tree_a, pdf_a) = render_html_to_pdf(&pdfa_html, &[], &fonts, &pdfa_opts).unwrap();
     let (_tree_b, pdf_b) = render_html_to_pdf(&pdfa_html, &[], &fonts, &pdfa_opts).unwrap();

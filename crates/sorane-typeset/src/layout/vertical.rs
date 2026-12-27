@@ -656,11 +656,11 @@ impl Paginator<'_> {
         };
 
         if matches!(b.kind, BoxKind::Footnote) {
-            self.footnote_seq += 1;
-            let seq = self.footnote_seq;
+            let stream = b.style.footnote_stream.as_deref();
+            let seq = self.next_footnote_seq(stream);
             let call_text = self
                 .find_footnote_pseudo_text(&b, PseudoElement::FootnoteCall, seq)
-                .unwrap_or_else(|| format!("[{seq}]"));
+                .unwrap_or_else(|| self.default_footnote_call_label(stream, seq));
             out.push(VerticalInlineItem::Text {
                 text: call_text,
                 font_size_pt: (b.style.font_size_pt * 0.65).max(6.5),
@@ -908,6 +908,8 @@ impl Paginator<'_> {
                         advance_pt: run.advance_pt,
                         rotation_deg: run.rotation_deg,
                         href: run.href.clone(),
+                        font_variations: Vec::new(),
+                        lang: None,
                     },
                 });
                 if run.advance_pt > 0.0 {

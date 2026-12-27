@@ -10,7 +10,7 @@ use crate::{
     box_tree::{BoxId, BoxKind, LogicalBoxTree, ReplacedKind},
     counter_style::CounterStyleRegistry,
     css::values::{ContentItem, ContentValue, LengthPercentage, PageSize, parse_length_percentage},
-    font::{FontId, ShapedGlyph},
+    font::{FontId, FontVariation, ShapedGlyph},
     inline::{ColorRgba, InlineSpan, PaintColor, ShapedLine, parse_css_paint_color},
     math::{MathBox, MathPathCmd, MathPrimitive},
     style::{ComputedStyle, FootnotePolicy, PageMarks, PhysicalEdges},
@@ -118,10 +118,19 @@ pub enum SemanticTag {
     List,
     /// List item.
     ListItem,
+    /// List item marker / bullet / counter label (`Lbl` in PDF/UA-1).
+    ListLabel,
+    /// List item body content (`LBody` in PDF/UA-1).
+    ListBody,
     /// Block quote.
     BlockQuote,
     /// Code block.
     Code,
+    /// Mathematical formula (`Formula` in PDF/UA-1) with optional alternate text.
+    Formula {
+        /// Alternative text representation of the formula.
+        alt: String,
+    },
     /// Table container.
     Table,
     /// Table row.
@@ -214,6 +223,12 @@ pub enum DrawItem {
         rotation_deg: f32,
         /// Optional hyperlink URL.
         href: Option<String>,
+        /// Resolved Variable Font axis coordinates applied to this run (empty for static fonts).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        font_variations: Vec<FontVariation>,
+        /// Optional BCP 47 language tag for Tagged PDF `/Lang` when differing from document lang.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
     },
     /// Vector SVG artwork rendered via `krilla-svg`.
     Svg {
@@ -325,12 +340,57 @@ pub struct FragmentTree {
     pub anchors: BTreeMap<String, AnchorTarget>,
     /// Multi-pass convergence status for cross-references and page totals.
     pub convergence: ConvergenceInfo,
+    /// Collected back-of-book index entries recorded from `data-index` / `data-index-term`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub index_entries: Vec<IndexEntry>,
+}
+
+/// One collected back-of-book index reference recorded during pagination.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct IndexEntry {
+    /// Deterministic collation key (defaults to lowercased `term` unless `data-index-sort` is set).
+    pub sort_key: String,
+    /// Primary index term displayed in the generated index.
+    pub term: String,
+    /// Optional secondary sub-entry displayed indented beneath `term`.
+    pub subterm: Option<String>,
+    /// Display page number where this term occurred.
+    pub page_number: usize,
+    /// Anchor ID (`#id`) targeting this occurrence for clickable PDF index links.
+    pub anchor_id: String,
+}
+
+/// Deduplicate and compress sorted or unsorted page numbers into inclusive `(start, end)` ranges.
+///
+/// For example, `[5, 2, 1, 2, 3, 7, 8, 9]` becomes `[(1, 3), (5, 5), (7, 9)]`.
+pub fn compress_page_ranges(pages: &[usize]) -> Vec<(usize, usize)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &p in &sorted[1..] {
+        if p == end + 1 {
+            end = p;
+        } else {
+            out.push((start, end));
+            start = p;
+            end = p;
+        }
+    }
+    out.push((start, end));
+    out
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct PreparedFootnote {
     pub(super) seq: usize,
     pub(super) box_id: BoxId,
+    pub(super) stream: Option<String>,
     pub(super) policy: FootnotePolicy,
     pub(super) lines: Vec<ShapedLine>,
     pub(super) height_pt: f32,
@@ -1430,6 +1490,32 @@ pub(super) fn emit_math_box(
     tag: &SemanticTag,
     href: Option<&str>,
 ) {
+    let formula_tag = if matches!(
+        tag,
+        SemanticTag::Artifact
+            | SemanticTag::Formula { .. }
+            | SemanticTag::Footnote
+            | SemanticTag::StructuredTableCell(_)
+    ) {
+        tag.clone()
+    } else {
+        let mut alt = String::new();
+        for prim in &math.primitives {
+            if let MathPrimitive::TextRun { text, .. } = prim {
+                let t = text.trim();
+                if !t.is_empty() {
+                    if !alt.is_empty() {
+                        alt.push(' ');
+                    }
+                    alt.push_str(t);
+                }
+            }
+        }
+        if alt.is_empty() {
+            alt.push_str("Formula");
+        }
+        SemanticTag::Formula { alt }
+    };
     for prim in &math.primitives {
         match prim {
             MathPrimitive::TextRun {
@@ -1443,7 +1529,7 @@ pub(super) fn emit_math_box(
                 advance_pt,
             } => {
                 items.push(TaggedDrawItem {
-                    tag: tag.clone(),
+                    tag: formula_tag.clone(),
                     item: DrawItem::TextRun {
                         x: origin_x + x,
                         baseline_y: baseline_y + by,
@@ -1455,6 +1541,8 @@ pub(super) fn emit_math_box(
                         advance_pt: *advance_pt,
                         rotation_deg: 0.0,
                         href: href.map(str::to_owned),
+                        font_variations: Vec::new(),
+                        lang: None,
                     },
                 });
             }
@@ -1595,6 +1683,8 @@ pub(super) fn push_decorated_run(
                     advance_pt: br.advance_pt,
                     rotation_deg: 0.0,
                     href: run.href.clone(),
+                    font_variations: run.font_variations.clone(),
+                    lang: run.lang.clone(),
                 },
             });
         }
@@ -1612,6 +1702,8 @@ pub(super) fn push_decorated_run(
                     advance_pt: rr.advance_pt,
                     rotation_deg: 0.0,
                     href: run.href.clone(),
+                    font_variations: Vec::new(),
+                    lang: run.lang.clone(),
                 },
             });
         }
@@ -1716,6 +1808,8 @@ pub(super) fn push_decorated_run(
             advance_pt: run.advance_pt,
             rotation_deg: 0.0,
             href: run.href.clone(),
+            font_variations: run.font_variations.clone(),
+            lang: run.lang.clone(),
         },
     });
 

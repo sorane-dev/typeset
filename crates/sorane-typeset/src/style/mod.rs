@@ -14,11 +14,11 @@ pub use page::{
 };
 pub use types::{
     AlignItemsStyle, BorderStyle, BoxDecorationBreak, BreakInside, BreakValue, ClearValue,
-    ColumnFill, ColumnSpan, ComputedStyle, Display, FlexDirectionStyle, FlexWrapStyle, FloatValue,
-    FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak,
-    LogicalEdges, MarginTrim, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition,
-    StyledTree, TextAlign, TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation,
-    TextSpacingTrim, TextWrap, WritingMode,
+    ColumnFill, ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle, FlexWrapStyle,
+    FloatValue, FontOpticalSizing, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
+    JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim, PhysicalEdges, PositionValue,
+    PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign, TextAlignLast, TextAutospace,
+    TextCombineUpright, TextOrientation, TextSpacingTrim, TextWrap, UnicodeBidi, WritingMode,
 };
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.

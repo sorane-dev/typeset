@@ -77,10 +77,16 @@ impl Paginator<'_> {
             .is_some_and(|f| f.to_ascii_lowercase().contains("mono"));
         let heading_ctx = InlineStyleCtx {
             bold: heading_bold,
+            font_weight: b.style.font_weight,
             italic: heading_italic,
             mono: heading_mono,
             font_family: b.style.font_family.clone(),
             font_features: b.style.resolved_font_features(),
+            font_variations: b.style.font_variation_settings.clone(),
+            optical_sizing: b.style.font_optical_sizing,
+            direction: b.style.direction,
+            unicode_bidi: b.style.unicode_bidi,
+            lang: b.style.lang.clone(),
             href: None,
             superscript: false,
             subscript: false,
@@ -1399,14 +1405,14 @@ impl Paginator<'_> {
             self.emit_shaped_line(
                 ml,
                 self.current.content_x() + indent_pt + 2.0,
-                &SemanticTag::ListItem,
+                &SemanticTag::ListLabel,
             );
             self.current.cursor_y = saved_y;
         }
         self.emit_lines_paginated(
             &body_lines,
             body_indent,
-            &SemanticTag::ListItem,
+            &SemanticTag::ListBody,
             1,
             1,
             BreakInside::Auto,

@@ -73,10 +73,12 @@ pub fn parse_pdf_standard(raw: &str) -> Result<PdfStandard, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "default" => Ok(PdfStandard::Default),
         "pdf-a2b" | "pdf/a-2b" | "pdfa2b" => Ok(PdfStandard::PdfA2b),
+        "pdf-a4" | "pdf/a-4" | "pdfa4" => Ok(PdfStandard::PdfA4),
+        "pdf-x4" | "pdf/x-4" | "pdfx4" => Ok(PdfStandard::PdfX4),
         "pdf-ua1" | "pdf/ua-1" | "pdfua1" => Ok(PdfStandard::PdfUa1),
         "pdf-a2b-ua1" | "pdf/a-2b+ua-1" | "pdfa2b-ua1" | "pdfa2bua1" => Ok(PdfStandard::PdfA2bUa1),
         other => Err(format!(
-            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-ua1, or pdf-a2b-ua1"
+            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a4, pdf-x4, pdf-ua1, or pdf-a2b-ua1"
         )),
     }
 }
@@ -99,6 +101,7 @@ pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> 
         standard,
         enable_links: parsed.enable_links,
         cmyk_profile: None,
+        output_intent_name: None,
     })
 }
 

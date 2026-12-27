@@ -17,10 +17,10 @@ pub use ruby::{
 
 use crate::{
     box_tree::BoxId,
-    font::{FontBundle, FontId, OpenTypeFeature, ShapedGlyph},
+    font::{FontBundle, FontId, FontVariation, OpenTypeFeature, ShapedGlyph},
     style::{
-        HangingPunctuation, Hyphens, LineBreak, TextAlign, TextAlignLast, TextAutospace,
-        TextSpacingTrim, TextWrap,
+        Direction, FontOpticalSizing, HangingPunctuation, Hyphens, LineBreak, TextAlign,
+        TextAlignLast, TextAutospace, TextSpacingTrim, TextWrap, UnicodeBidi,
     },
 };
 
@@ -31,6 +31,8 @@ pub struct InlineSpan {
     pub text: String,
     /// Font size in typographic points (`pt`).
     pub font_size_pt: f32,
+    /// Numeric font weight (`100..=900`) used for variable font `wght` axis mapping.
+    pub font_weight: u16,
     /// Bold weight preference.
     pub bold: bool,
     /// Italic/oblique style preference.
@@ -42,6 +44,21 @@ pub struct InlineSpan {
     /// Resolved OpenType features (`font-variant-*` merged with `font-feature-settings`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub font_features: Vec<OpenTypeFeature>,
+    /// Explicit Variable Font axis coordinates (`font-variation-settings`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_variations: Vec<FontVariation>,
+    /// Automatic `opsz` axis optical sizing policy (`font-optical-sizing`).
+    pub optical_sizing: FontOpticalSizing,
+    /// Inline direction (`direction: ltr | rtl`).
+    pub direction: Direction,
+    /// Bidirectional algorithm override (`unicode-bidi`).
+    pub unicode_bidi: UnicodeBidi,
+    /// Resolved UAX #9 embedding level assigned during BiDi preprocessing (`0` = LTR, odd = RTL).
+    #[serde(default)]
+    pub bidi_level: u8,
+    /// Optional BCP 47 language tag from HTML `lang="..."` for Tagged PDF `/Lang`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// Foreground sRGBA color fallback.
     pub color: ColorRgba,
     /// Optional print-aware paint color (`DeviceCMYK` / `Separation` spot).
@@ -92,11 +109,18 @@ impl InlineSpan {
         Self {
             text,
             font_size_pt,
+            font_weight: if bold { 700 } else { 400 },
             bold,
             italic: false,
             mono,
             font_family: None,
             font_features: Vec::new(),
+            font_variations: Vec::new(),
+            optical_sizing: FontOpticalSizing::Auto,
+            direction: Direction::Ltr,
+            unicode_bidi: UnicodeBidi::Normal,
+            bidi_level: 0,
+            lang: None,
             color,
             paint: None,
             href: None,
@@ -130,11 +154,18 @@ impl InlineSpan {
         Self {
             text,
             font_size_pt,
+            font_weight: if bold { 700 } else { 400 },
             bold,
             italic: false,
             mono,
             font_family: None,
             font_features: Vec::new(),
+            font_variations: Vec::new(),
+            optical_sizing: FontOpticalSizing::Auto,
+            direction: Direction::Ltr,
+            unicode_bidi: UnicodeBidi::Normal,
+            bidi_level: 0,
+            lang: None,
             color,
             paint: Some(paint),
             href: None,
@@ -172,6 +203,15 @@ pub struct PositionedRun {
     /// OpenType features applied when shaping this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub font_features: Vec<OpenTypeFeature>,
+    /// Resolved OpenType Variable Font axis coordinates applied when shaping/rendering this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_variations: Vec<FontVariation>,
+    /// Resolved UAX #9 embedding level (`0` = LTR, odd = RTL).
+    #[serde(default)]
+    pub bidi_level: u8,
+    /// Optional BCP 47 language tag for Tagged PDF `/Lang`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// Foreground sRGBA fallback fill color.
     pub color: ColorRgba,
     /// Optional print-aware paint color (`DeviceCMYK` / `Separation` spot).
@@ -655,11 +695,21 @@ impl PendingLine {
         {
             self.footnote_calls.push(fc);
         }
-        let mut shaped = fonts.shape_run_with_features(
+        let resolved_vars = fonts.resolve_variations(
+            font_id,
+            span.font_size_pt,
+            span.font_weight,
+            span.optical_sizing == FontOpticalSizing::Auto,
+            &span.font_variations,
+        );
+        let is_rtl = span.bidi_level % 2 == 1;
+        let mut shaped = fonts.shape_run_full(
             font_id,
             run_text,
             span.font_size_pt,
+            is_rtl,
             &span.font_features,
+            &resolved_vars,
         );
         let adv = apply_letter_spacing(
             &mut shaped.glyphs,
@@ -689,6 +739,9 @@ impl PendingLine {
             font_id,
             font_size_pt: span.font_size_pt,
             font_features: span.font_features.clone(),
+            font_variations: resolved_vars,
+            bidi_level: span.bidi_level,
+            lang: span.lang.clone(),
             color: span.color,
             paint: span.paint.clone(),
             text: run_text.to_owned(),
@@ -735,6 +788,9 @@ impl PendingLine {
             font_id: FontId(0),
             font_size_pt: span.font_size_pt,
             font_features: Vec::new(),
+            font_variations: Vec::new(),
+            bidi_level: span.bidi_level,
+            lang: span.lang.clone(),
             color: span.color,
             paint: span.paint.clone(),
             text: String::new(),
@@ -781,6 +837,9 @@ impl PendingLine {
             font_id: FontId(0),
             font_size_pt: span.font_size_pt,
             font_features: Vec::new(),
+            font_variations: Vec::new(),
+            bidi_level: span.bidi_level,
+            lang: span.lang.clone(),
             color: span.color,
             paint: span.paint.clone(),
             text: String::new(),
@@ -833,6 +892,9 @@ impl PendingLine {
                 && last.font_id == run.font_id
                 && (last.font_size_pt - run.font_size_pt).abs() < 0.001
                 && last.font_features == run.font_features
+                && last.font_variations == run.font_variations
+                && last.bidi_level == run.bidi_level
+                && last.lang == run.lang
                 && (last.baseline_shift_pt - run.baseline_shift_pt).abs() < 0.01
                 && (last.letter_spacing_pt - run.letter_spacing_pt).abs() < 0.001
                 && last.color == run.color
@@ -854,11 +916,14 @@ impl PendingLine {
         }
         for (run, dirty) in merged.iter_mut().zip(needs_reshape) {
             if dirty {
-                let mut shaped = fonts.shape_run_with_features(
+                let is_rtl = run.bidi_level % 2 == 1;
+                let mut shaped = fonts.shape_run_full(
                     run.font_id,
                     &run.text,
                     run.font_size_pt,
+                    is_rtl,
                     &run.font_features,
+                    &run.font_variations,
                 );
                 run.advance_pt = apply_letter_spacing(
                     &mut shaped.glyphs,
@@ -899,6 +964,11 @@ impl PendingLine {
                     }
                 }
             }
+        }
+        // UAX #9 Rule L2: reorder visual runs on any line containing RTL levels.
+        if merged.iter().any(|r| r.bidi_level > 0) {
+            let levels: Vec<u8> = merged.iter().map(|r| r.bidi_level).collect();
+            crate::bidi::reorder_visual_runs(&mut merged, &levels);
         }
         let mut cur_x = 0.0_f32;
         for r in &mut merged {
@@ -998,6 +1068,9 @@ fn layout_leader_spans(
             font_id: leader_font,
             font_size_pt: leader_span.font_size_pt,
             font_features: leader_span.font_features.clone(),
+            font_variations: Vec::new(),
+            bidi_level: 0,
+            lang: None,
             color: leader_span.color,
             paint: leader_span.paint.clone(),
             text: leader_str,
@@ -1081,6 +1154,10 @@ pub struct HorizontalTextPolicy {
     pub hyphens: Hyphens,
     /// Hanging punctuation / optical margin policy (`hanging-punctuation`).
     pub hanging_punctuation: HangingPunctuation,
+    /// Base inline direction (`direction: ltr | rtl`).
+    pub direction: Direction,
+    /// Bidirectional algorithm mode (`unicode-bidi`).
+    pub unicode_bidi: UnicodeBidi,
 }
 
 impl From<&crate::style::ComputedStyle> for HorizontalTextPolicy {
@@ -1096,8 +1173,92 @@ impl From<&crate::style::ComputedStyle> for HorizontalTextPolicy {
             text_wrap: style.text_wrap,
             hyphens: style.hyphens,
             hanging_punctuation: style.hanging_punctuation,
+            direction: style.direction,
+            unicode_bidi: style.unicode_bidi,
         }
     }
+}
+
+fn preprocess_bidi_spans(
+    spans: &[InlineSpan],
+    policy: HorizontalTextPolicy,
+) -> (bool, Option<Vec<InlineSpan>>) {
+    let base_rtl = if policy.unicode_bidi == UnicodeBidi::Plaintext {
+        spans
+            .iter()
+            .find_map(|s| crate::bidi::detect_first_strong_rtl(&s.text))
+            .unwrap_or(policy.direction == Direction::Rtl)
+    } else {
+        policy.direction == Direction::Rtl
+    };
+    let needs_bidi = base_rtl
+        || matches!(
+            policy.unicode_bidi,
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+        )
+        || spans.iter().any(|s| {
+            s.direction == Direction::Rtl
+                || matches!(
+                    s.unicode_bidi,
+                    UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+                )
+                || crate::bidi::contains_rtl_char(&s.text)
+        });
+    if !needs_bidi {
+        return (false, None);
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if sp.inline_math.is_some()
+            || sp.inline_ruby.is_some()
+            || sp.leader_pattern.is_some()
+            || sp.text.is_empty()
+        {
+            let mut copy = sp.clone();
+            copy.bidi_level = if base_rtl { 1 } else { 0 };
+            out.push(copy);
+            continue;
+        }
+        let span_rtl = match sp.unicode_bidi {
+            UnicodeBidi::Plaintext => crate::bidi::detect_first_strong_rtl(&sp.text)
+                .unwrap_or(sp.direction == Direction::Rtl),
+            UnicodeBidi::Embed
+            | UnicodeBidi::Isolate
+            | UnicodeBidi::BidiOverride
+            | UnicodeBidi::IsolateOverride => sp.direction == Direction::Rtl,
+            UnicodeBidi::Normal => base_rtl || sp.direction == Direction::Rtl,
+        };
+        let override_rtl = match sp.unicode_bidi {
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride => {
+                Some(sp.direction == Direction::Rtl)
+            }
+            _ if matches!(
+                policy.unicode_bidi,
+                UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+            ) =>
+            {
+                Some(policy.direction == Direction::Rtl)
+            }
+            _ => None,
+        };
+        let runs = crate::bidi::split_bidi_runs(&sp.text, span_rtl, override_rtl);
+        let mut first = true;
+        for (sub, lvl) in runs {
+            let mut sub_span = sp.clone();
+            if !first {
+                sub_span.footnote_call = None;
+            }
+            first = false;
+            sub_span.bidi_level = lvl;
+            sub_span.text = if lvl % 2 == 1 {
+                crate::bidi::apply_bidi_mirroring(sub)
+            } else {
+                sub.to_owned()
+            };
+            out.push(sub_span);
+        }
+    }
+    (base_rtl, Some(out))
 }
 
 /// Lay out horizontal [`InlineSpan`] items with explicit `text-align-last` control for justification.
@@ -1173,12 +1334,23 @@ pub fn layout_inline_spans_with_policy(
     if fonts.is_empty() || spans.is_empty() {
         return Vec::new();
     }
+    let (base_rtl, bidi_owned) = preprocess_bidi_spans(spans, policy);
+    let spans: &[InlineSpan] = bidi_owned.as_deref().unwrap_or(spans);
     let max_w = max_inline_pt.max(12.0);
     let indent = opts.first_line_indent_pt.clamp(-max_w, max_w * 0.5);
     let first_max_w = (max_w - indent).max(12.0);
-    let align = opts.align;
+    let align = if base_rtl {
+        match opts.align {
+            TextAlign::Start => TextAlign::Right,
+            TextAlign::End => TextAlign::Left,
+            other => other,
+        }
+    } else {
+        opts.align
+    };
     let align_last = opts.align_last;
     let line_height_override = opts.line_height_override;
+    let eff_opts = InlineLayoutOptions { align, ..opts };
 
     if let Some(leader_idx) = spans.iter().position(|s| s.leader_pattern.is_some()) {
         return layout_leader_spans(
@@ -1201,7 +1373,7 @@ pub fn layout_inline_spans_with_policy(
             max_w,
             first_max_w,
             indent,
-            opts,
+            eff_opts,
             policy,
             &segmenter,
             fonts,
@@ -1519,7 +1691,22 @@ pub(super) fn finalize_horizontal_lines(
 }
 
 fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBundle) -> f32 {
-    let shaped = fonts.shape_run_with_features(fid, text, span.font_size_pt, &span.font_features);
+    let resolved_vars = fonts.resolve_variations(
+        fid,
+        span.font_size_pt,
+        span.font_weight,
+        span.optical_sizing == FontOpticalSizing::Auto,
+        &span.font_variations,
+    );
+    let is_rtl = span.bidi_level % 2 == 1;
+    let shaped = fonts.shape_run_full(
+        fid,
+        text,
+        span.font_size_pt,
+        is_rtl,
+        &span.font_features,
+        &resolved_vars,
+    );
     if span.letter_spacing_pt.abs() <= 0.001 || shaped.glyphs.is_empty() {
         shaped.advance_pt
     } else {

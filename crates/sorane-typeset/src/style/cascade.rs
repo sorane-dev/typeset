@@ -14,17 +14,21 @@ use crate::{
         },
     },
     dom::{Dom, NodeId},
-    font::{OpenTypeFeature, canonicalize_features, parse_font_feature_settings},
+    font::{
+        OpenTypeFeature, canonicalize_features, parse_font_feature_settings,
+        parse_font_variation_settings,
+    },
 };
 
 use super::{
     types::{
         AlignItemsStyle, BorderStyle, BoxDecorationBreak, BreakInside, BreakValue, ClearValue,
-        ColumnFill, ColumnSpan, ComputedStyle, Display, FlexDirectionStyle, FlexWrapStyle,
-        FloatValue, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
-        JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim, PhysicalEdges, PositionValue,
-        PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign, TextAlignLast, TextAutospace,
-        TextCombineUpright, TextOrientation, TextSpacingTrim, TextWrap, WritingMode,
+        ColumnFill, ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle,
+        FlexWrapStyle, FloatValue, FontOpticalSizing, FootnoteDisplay, FootnotePolicy,
+        HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
+        PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign,
+        TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim,
+        TextWrap, UnicodeBidi, WritingMode,
     },
     ua_print_stylesheet,
 };
@@ -283,7 +287,40 @@ fn resolve_element_style(
         Vec::new()
     };
     let matched = collect_matching_decls(dom, node_id, ua, author, &inline_decls, pseudo);
-    apply_matched_decls(parent_style, root_font_size_pt, &matched)
+    let mut style = apply_matched_decls(parent_style, root_font_size_pt, &matched);
+    if pseudo.is_none() {
+        if let Some(lang) = dom.attr(node_id, "lang").filter(|l| !l.trim().is_empty()) {
+            style.lang = Some(lang.trim().to_owned());
+        }
+        if !matched
+            .iter()
+            .any(|m| m.decl.name.eq_ignore_ascii_case("direction"))
+            && let Some(dir) = dom.attr(node_id, "dir")
+        {
+            match dir.trim().to_ascii_lowercase().as_str() {
+                "rtl" => style.direction = Direction::Rtl,
+                "ltr" => style.direction = Direction::Ltr,
+                _ => {}
+            }
+        }
+        if style.footnote_stream.is_none() {
+            if let Some(stream) = dom
+                .attr(node_id, "data-footnote-stream")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                style.footnote_stream = Some(stream.to_owned());
+            } else if let Some(stream) = style
+                .custom_properties
+                .get("--sorane-footnote-stream")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                style.footnote_stream = Some(stream.to_owned());
+            }
+        }
+    }
+    style
 }
 
 fn apply_matched_decls(
@@ -680,6 +717,31 @@ fn apply_property(
         "font-family" => style.font_family = Some(trimmed.to_owned()),
         "font-feature-settings" => {
             style.font_feature_settings = parse_font_feature_settings(trimmed);
+        }
+        "font-variation-settings" => {
+            style.font_variation_settings = parse_font_variation_settings(trimmed);
+        }
+        "font-optical-sizing" => {
+            style.font_optical_sizing = match trimmed.to_ascii_lowercase().as_str() {
+                "none" => FontOpticalSizing::None,
+                _ => FontOpticalSizing::Auto,
+            };
+        }
+        "direction" => {
+            style.direction = match trimmed.to_ascii_lowercase().as_str() {
+                "rtl" => Direction::Rtl,
+                _ => Direction::Ltr,
+            };
+        }
+        "unicode-bidi" => {
+            style.unicode_bidi = match trimmed.to_ascii_lowercase().as_str() {
+                "embed" => UnicodeBidi::Embed,
+                "isolate" => UnicodeBidi::Isolate,
+                "bidi-override" => UnicodeBidi::BidiOverride,
+                "isolate-override" => UnicodeBidi::IsolateOverride,
+                "plaintext" => UnicodeBidi::Plaintext,
+                _ => UnicodeBidi::Normal,
+            };
         }
         "font-variant" => {
             let lower = trimmed.to_ascii_lowercase();
@@ -1255,19 +1317,31 @@ fn apply_property(
             }
         }
         "float" => {
-            style.float = match trimmed.to_ascii_lowercase().as_str() {
-                "left" => FloatValue::Left,
-                "right" => FloatValue::Right,
-                "top" => FloatValue::Top,
-                "bottom" => FloatValue::Bottom,
-                "footnote" => FloatValue::Footnote,
-                "sidenote" | "margin-note" | "-sorane-sidenote" => FloatValue::Sidenote,
-                "block-start" => FloatValue::BlockStart,
-                "block-end" => FloatValue::BlockEnd,
-                "inline-start" => FloatValue::InlineStart,
-                "inline-end" => FloatValue::InlineEnd,
-                _ => FloatValue::None,
-            };
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("footnote(")
+                && let Some(end) = rest.find(')')
+            {
+                let start = "footnote(".len();
+                let stream = trimmed[start..start + end].trim();
+                style.float = FloatValue::Footnote;
+                if !stream.is_empty() {
+                    style.footnote_stream = Some(stream.to_owned());
+                }
+            } else {
+                style.float = match lower.as_str() {
+                    "left" => FloatValue::Left,
+                    "right" => FloatValue::Right,
+                    "top" => FloatValue::Top,
+                    "bottom" => FloatValue::Bottom,
+                    "footnote" => FloatValue::Footnote,
+                    "sidenote" | "margin-note" | "-sorane-sidenote" => FloatValue::Sidenote,
+                    "block-start" => FloatValue::BlockStart,
+                    "block-end" => FloatValue::BlockEnd,
+                    "inline-start" => FloatValue::InlineStart,
+                    "inline-end" => FloatValue::InlineEnd,
+                    _ => FloatValue::None,
+                };
+            }
         }
         "clear" => {
             style.clear = match trimmed.to_ascii_lowercase().as_str() {

@@ -9,8 +9,46 @@ use serde::Serialize;
 use crate::{
     css::values::{ContentValue, CounterOp, LengthPercentage, StringSetEntry},
     dom::NodeId,
-    font::{OpenTypeFeature, canonicalize_features},
+    font::{FontVariation, OpenTypeFeature, canonicalize_features},
 };
+
+/// Inline base direction (`direction: ltr | rtl`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum Direction {
+    /// Left-to-right inline progression (`ltr`).
+    #[default]
+    Ltr,
+    /// Right-to-left inline progression (`rtl`).
+    Rtl,
+}
+
+/// CSS `unicode-bidi` algorithm control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum UnicodeBidi {
+    /// Default bidirectional behavior (`normal`).
+    #[default]
+    Normal,
+    /// Open an additional embedding level (`embed`).
+    Embed,
+    /// Directionally isolate content (`isolate`).
+    Isolate,
+    /// Force character directionality to match `direction` (`bidi-override`).
+    BidiOverride,
+    /// Combine `isolate` and `bidi-override` (`isolate-override`).
+    IsolateOverride,
+    /// Determine paragraph base direction from first strong character (`plaintext`).
+    Plaintext,
+}
+
+/// CSS Fonts 4 `font-optical-sizing` control (`auto` | `none`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum FontOpticalSizing {
+    /// Automatically map font size (`pt`) onto the OpenType `opsz` axis when present (`auto`).
+    #[default]
+    Auto,
+    /// Disable automatic `opsz` axis adjustment (`none`).
+    None,
+}
 
 /// Writing mode controlling logical-to-physical axis projection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -581,6 +619,12 @@ pub struct PhysicalEdges<T> {
 pub struct ComputedStyle {
     /// Resolved writing mode.
     pub writing_mode: WritingMode,
+    /// Inline base direction (`direction: ltr | rtl`).
+    pub direction: Direction,
+    /// Bidirectional embedding/isolation control (`unicode-bidi`).
+    pub unicode_bidi: UnicodeBidi,
+    /// Inherited BCP 47 language tag from HTML `lang="..."` attribute.
+    pub lang: Option<String>,
     /// Vertical glyph orientation.
     pub text_orientation: TextOrientation,
     /// Tate-chu-yoko combination.
@@ -618,6 +662,10 @@ pub struct ComputedStyle {
     pub font_variant_features: Vec<OpenTypeFeature>,
     /// Explicit OpenType features from `font-feature-settings` (takes precedence over `font-variant-*`).
     pub font_feature_settings: Vec<OpenTypeFeature>,
+    /// Explicit Variable Font axis settings (`font-variation-settings`).
+    pub font_variation_settings: Vec<FontVariation>,
+    /// Optical sizing policy (`font-optical-sizing: auto | none`).
+    pub font_optical_sizing: FontOpticalSizing,
     /// Line height multiplier or raw length string.
     pub line_height: Option<String>,
     /// Inline text alignment.
@@ -708,6 +756,8 @@ pub struct ComputedStyle {
     pub footnote_display: FootnoteDisplay,
     /// GCPM footnote placement policy (`footnote-policy`).
     pub footnote_policy: FootnotePolicy,
+    /// Optional named footnote stream (`float: footnote(<name>)` or `--sorane-footnote-stream`).
+    pub footnote_stream: Option<String>,
     /// Flexbox main-axis direction (`flex-direction`).
     pub flex_direction: FlexDirectionStyle,
     /// Flexbox wrapping policy (`flex-wrap`).
@@ -759,6 +809,9 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             writing_mode: WritingMode::HorizontalTb,
+            direction: Direction::Ltr,
+            unicode_bidi: UnicodeBidi::Normal,
+            lang: None,
             text_orientation: TextOrientation::Mixed,
             text_combine_upright: TextCombineUpright::None,
             text_emphasis: None,
@@ -777,6 +830,8 @@ impl Default for ComputedStyle {
             font_family: None,
             font_variant_features: Vec::new(),
             font_feature_settings: Vec::new(),
+            font_variation_settings: Vec::new(),
+            font_optical_sizing: FontOpticalSizing::Auto,
             line_height: None,
             text_align: TextAlign::Start,
             text_align_last: TextAlignLast::Auto,
@@ -821,6 +876,7 @@ impl Default for ComputedStyle {
             column_fill: ColumnFill::Auto,
             footnote_display: FootnoteDisplay::Block,
             footnote_policy: FootnotePolicy::Auto,
+            footnote_stream: None,
             flex_direction: FlexDirectionStyle::Row,
             flex_wrap: FlexWrapStyle::NoWrap,
             flex_grow: 0.0,
@@ -864,6 +920,8 @@ impl ComputedStyle {
     pub(super) fn inherit_from(parent: &Self) -> Self {
         Self {
             writing_mode: parent.writing_mode,
+            direction: parent.direction,
+            lang: parent.lang.clone(),
             text_orientation: parent.text_orientation,
             text_combine_upright: parent.text_combine_upright,
             text_emphasis: parent.text_emphasis.clone(),
@@ -882,6 +940,8 @@ impl ComputedStyle {
             font_family: parent.font_family.clone(),
             font_variant_features: parent.font_variant_features.clone(),
             font_feature_settings: parent.font_feature_settings.clone(),
+            font_variation_settings: parent.font_variation_settings.clone(),
+            font_optical_sizing: parent.font_optical_sizing,
             line_height: parent.line_height.clone(),
             text_align: parent.text_align,
             text_align_last: parent.text_align_last,

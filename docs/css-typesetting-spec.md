@@ -80,19 +80,19 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 - ページ制御: `page`, `size`（`A4`, `A5`, `B5`, `JIS-B5`, `JIS-B4`, `letter`, `landscape`, `portrait`, 任意長さ）, `bleed`, `marks`（Phase 5）
 - 分割制御: `break-before`, `break-after`, `break-inside`（および `page-break-before`, `page-break-after`, `page-break-inside` 互換エイリアス）, `orphans`, `widows`, `box-decoration-break`
 - 生成コンテンツ・カウンタ: `content`（文字列, `attr()`, `string()`, `counter()`, `counters()`, `target-counter()`, `target-text()` [`content`/`before`/`after`/`first-letter`・マルチパス収束], `leader()`, `element()`）, `string-set`, `counter-reset`, `counter-set`, `counter-increment`, `@counter-style`（`list-style-type` / `@page` マージンボックス連動）, `quotes`
-- 脚注・傍注（Phase 3 / v0.6）: `float: footnote` / `float: sidenote`（外余白配置・衝突回避・狭余白時脚注フォールバック）, `footnote-display`（`block`, `inline`, `compact`）, `footnote-policy`（`auto`, `line`）
+- 脚注・傍注・索引（Phase 3 / v0.6 / v0.8）: `float: footnote` / `float: footnote(<stream>)`（複数独立脚注ストリーム、`data-footnote-stream` / `--sorane-footnote-stream`、独立採番とページ下部グループ表示）/ `float: sidenote`（外余白配置・衝突回避・狭余白時脚注フォールバック）, `footnote-display`（`block`, `inline`, `compact`）, `footnote-policy`（`auto`, `line`）, 巻末索引生成（`data-index` / `data-index-sub` / `data-index-sort`, `role="doc-index"` / `data-index-target` / `.sorane-index`, 重複排除・ページ範囲圧縮・クリック可能リンク・マルチパス収束）
 - ページフロート（Phase 5）: `float`（`top`, `bottom`, `block-start`, `block-end`, `inline-start`, `inline-end`, `snap-block`, `left`, `right`, `none`）, `clear`
 
-#### タイポグラフィ・日本語組版・縦書き（Phase 2, 4, v0.5–v0.6）
+#### タイポグラフィ・日本語組版・縦書き・BiDi（Phase 2, 4, v0.5–v0.8）
 
-- 基本文字組: `font`, `font-family`, `font-size`, `font-weight`, `font-style`, `font-variant*`, `font-feature-settings`, `line-height`, `letter-spacing`, `word-spacing`, `text-align`, `text-align-last`, `text-indent`, `text-decoration*`, `text-transform`, `text-wrap`（`wrap`, `pretty`, `balance`, `nowrap`）, `text-spacing-trim`, `text-autospace`, `vertical-align`, `white-space`, `word-break`, `overflow-wrap`, `hyphens`（`none`, `manual`, `auto`・Pure Rust Liang `hyphenation` feature 分離）
+- 基本文字組・Variable Fonts・BiDi: `font`, `font-family`, `font-size`, `font-weight`（連続可変軸対応）, `font-style`, `font-variant*`, `font-feature-settings`, `font-variation-settings`, `font-optical-sizing`（`auto`, `none`・`opsz`/`wght` 自動マップ）, `direction`（`ltr`, `rtl`）, `unicode-bidi`（`normal`, `embed`, `isolate`, `bidi-override`, `isolate-override`, `plaintext`・Pure Rust UAX #9 実装・括弧鏡像反転・L2 視覚並べ替え）, `line-height`, `letter-spacing`, `word-spacing`, `text-align`, `text-align-last`, `text-indent`, `text-decoration*`, `text-transform`, `text-wrap`（`wrap`, `pretty`, `balance`, `nowrap`）, `text-spacing-trim`, `text-autospace`, `vertical-align`, `white-space`, `word-break`, `overflow-wrap`, `hyphens`（`none`, `manual`, `auto`・Pure Rust Liang `hyphenation` feature 分離）
 - 縦書き・横書き日本語組版（Phase 4 / v0.6）: `writing-mode`（`horizontal-tb`, `vertical-rl`, `vertical-lr` 実レイアウト対応）, `text-orientation`（`mixed`, `upright`, `sideways`）, `text-combine-upright`（`all`, `none`, `digits` 既定2桁・上限指定2〜4桁）, `text-emphasis`（`-webkit-text-emphasis` 互換エイリアス含む）, `line-break`（`strict`, `normal`, `loose`）, `hanging-punctuation`（横組光学マージン補正・縦組ぶら下げ・複合指定 `first allow-end` 等）, 横書き2段ルビ・縦書きルビ・両側ルビ `<rtc>`・グループ/熟語ルビ行跨ぎ分割（`ruby-position: over | under`, `ruby-align: start | center | space-around | space-between`, `<rp>` 非表示, モノルビ対応）
 
-#### 段組み・色・印刷表現（Phase 2, 5）
+#### 段組み・色・印刷表現・PDF 規格（Phase 2, 5, v0.7–v0.8）
 
-- 多段組み（Phase 5）: `column-count`, `column-width`, `column-gap`, `column-rule`, `column-span`
-- 色・背景・リスト: `color`, `background`, `background-color`, `background-image`, `background-size`, `background-position`, `background-repeat`, `opacity`, `list-style`, `list-style-type`, `list-style-position`, `visibility`, `object-fit`, `aspect-ratio`, `print-color-adjust`
-- CMYK / 特色（Phase 5）: `device-cmyk()` 等の印刷用色空間指定
+- 多段組み（Phase 5 / v0.7）: `column-count`, `column-width`, `column-gap`, `column-rule`, `column-span`, `column-fill`（`balance`, `auto`）
+- 色・背景・リスト: `color`, `background`, `background-color`, `background-image`（`linear-gradient()` / `url(data:...)`）, `background-size`, `background-position`, `background-repeat`, `border-style`（`solid`/`dashed`/`dotted`/`double`）, 四隅独立 `border-radius`, `opacity`, `list-style`, `list-style-type`, `list-style-position`, `visibility`, `object-fit`, `aspect-ratio`, `print-color-adjust`
+- CMYK / 特色 / PDF 規格（Phase 5 / v0.8）: `device-cmyk()` 等の印刷用色空間指定、`PDF/A-2b`、`PDF/A-4`（PDF 2.0）、`PDF/X-4`（CMYK `GTS_PDFX` `/OutputIntents` + `/DestOutputProfile` + `/GTS_PDFXVersion`）、`PDF/UA-1` 厳密構造化タグ（`/L`/`/LI`/`/Lbl`/`/LBody`・`/Formula`・要素単位 `/Lang`）
 
 ### 画面専用プロパティの扱い
 

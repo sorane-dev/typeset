@@ -9,7 +9,7 @@ mod taffy_bridge;
 mod types;
 mod vertical;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 
@@ -22,7 +22,10 @@ use crate::{
         values::{ContentItem, LengthPercentage},
     },
     font::FontBundle,
-    inline::{PaintColor, layout_inline_spans, parse_css_paint_color},
+    inline::{
+        HorizontalTextPolicy, InlineLayoutOptions, InlineSpan, PaintColor, layout_inline_spans,
+        layout_inline_spans_with_policy, parse_css_paint_color,
+    },
     style::{
         BreakInside, BreakValue, ClearValue, ColumnFill, ColumnSpan, FloatValue, PageMasterSet,
         PositionValue, ResolvedPageMaster, TextAlign, WritingMode,
@@ -38,9 +41,9 @@ use types::{
     resolve_target_id, shift_draw_items_xy, shift_draw_items_y,
 };
 pub use types::{
-    AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, HeaderScope, ImageFormat,
+    AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, HeaderScope, ImageFormat, IndexEntry,
     LayoutDiagnostic, OutlineEntry, PageFragment, PathCommand, RectPt, SemanticTag, TableCellTag,
-    TaggedDrawItem,
+    TaggedDrawItem, compress_page_ranges,
 };
 
 /// Body-wide vertical composition. Columns flow right-to-left in each band,
@@ -306,6 +309,13 @@ impl ActivePage {
     fn push_footnote(&mut self, note: PreparedFootnote) {
         if self.footnotes.is_empty() {
             self.footnote_area_h += self.footnote_area_chrome_h();
+        } else if !self
+            .footnotes
+            .iter()
+            .any(|existing| existing.stream == note.stream)
+        {
+            let area = self.master.resolved_footnote_area();
+            self.footnote_area_h += 4.0 + area.border_top_width_pt + area.padding_top_pt;
         }
         self.footnote_area_h += note.height_pt;
         self.footnotes.push(note);
@@ -332,40 +342,56 @@ impl ActivePage {
             let content_w = self.page_content_w();
             let area_top_y =
                 self.content_y() + self.content_h() - self.footnote_area_h + area.margin_top_pt;
-            if area.border_top_width_pt > 0.0 {
-                let rule_color = area
-                    .border_top_color
-                    .as_deref()
-                    .and_then(parse_css_paint_color)
-                    .unwrap_or_else(|| PaintColor::rgb(136, 136, 136));
-                self.items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::Line {
-                        x1: content_x,
-                        y1: area_top_y,
-                        x2: content_x + content_w,
-                        y2: area_top_y,
-                        color: rule_color,
-                        width_pt: area.border_top_width_pt,
-                    },
-                });
-            }
-            let mut y = area_top_y + area.border_top_width_pt + area.padding_top_pt;
+            let rule_color = area
+                .border_top_color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or_else(|| PaintColor::rgb(136, 136, 136));
+            // Group footnotes by stream name: primary (`None`) first, then named streams sorted.
+            let mut grouped: BTreeMap<Option<String>, Vec<&PreparedFootnote>> = BTreeMap::new();
             for note in &self.footnotes {
-                for line in &note.lines {
-                    let baseline_y = y + line.ascent_pt;
-                    for run in &line.runs {
-                        push_decorated_run(
-                            &mut self.items,
-                            run,
-                            content_x,
-                            baseline_y,
-                            &SemanticTag::Footnote,
-                        );
-                    }
-                    y += line.line_height_pt;
+                grouped.entry(note.stream.clone()).or_default().push(note);
+            }
+            let mut y = area_top_y;
+            for (group_idx, (_stream, group_notes)) in grouped.into_iter().enumerate() {
+                if group_idx > 0 {
+                    y += 4.0;
                 }
-                y += 2.0;
+                if area.border_top_width_pt > 0.0 {
+                    let rule_w = if group_idx == 0 {
+                        content_w
+                    } else {
+                        (content_w * 0.45).max(36.0)
+                    };
+                    self.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::Line {
+                            x1: content_x,
+                            y1: y,
+                            x2: content_x + rule_w,
+                            y2: y,
+                            color: rule_color.clone(),
+                            width_pt: area.border_top_width_pt,
+                        },
+                    });
+                }
+                y += area.border_top_width_pt + area.padding_top_pt;
+                for note in group_notes {
+                    for line in &note.lines {
+                        let baseline_y = y + line.ascent_pt;
+                        for run in &line.runs {
+                            push_decorated_run(
+                                &mut self.items,
+                                run,
+                                content_x,
+                                baseline_y,
+                                &SemanticTag::Footnote,
+                            );
+                        }
+                        y += line.line_height_pt;
+                    }
+                    y += 2.0;
+                }
             }
         }
         let frag = PageFragment {
@@ -416,10 +442,15 @@ struct Paginator<'a> {
     anchor_pages: &'a BTreeMap<String, usize>,
     anchor_texts: &'a BTreeMap<String, AnchorText>,
     collected_anchor_texts: BTreeMap<String, AnchorText>,
+    known_index_entries: &'a [IndexEntry],
+    collected_index_entries: Vec<IndexEntry>,
+    recorded_index_boxes: BTreeSet<BoxId>,
+    index_anchor_seq: usize,
     prev_total_pages: usize,
     used_forward_refs: bool,
     pending_break: Option<BreakValue>,
     footnote_seq: usize,
+    footnote_stream_seqs: BTreeMap<String, usize>,
     deferred_footnotes: Vec<PreparedFootnote>,
     deferred_top_floats: Vec<PreparedPageFloat>,
     deferred_bottom_floats: Vec<PreparedPageFloat>,
@@ -440,9 +471,13 @@ struct PaginatorSnapshot {
     outlines_len: usize,
     anchors: BTreeMap<String, AnchorTarget>,
     collected_anchor_texts: BTreeMap<String, AnchorText>,
+    collected_index_entries: Vec<IndexEntry>,
+    recorded_index_boxes: BTreeSet<BoxId>,
+    index_anchor_seq: usize,
     used_forward_refs: bool,
     pending_break: Option<BreakValue>,
     footnote_seq: usize,
+    footnote_stream_seqs: BTreeMap<String, usize>,
     deferred_footnotes: Vec<PreparedFootnote>,
     deferred_top_floats: Vec<PreparedPageFloat>,
     deferred_bottom_floats: Vec<PreparedPageFloat>,
@@ -456,6 +491,7 @@ impl<'a> Paginator<'a> {
         fonts: &'a FontBundle,
         anchor_pages: &'a BTreeMap<String, usize>,
         anchor_texts: &'a BTreeMap<String, AnchorText>,
+        known_index_entries: &'a [IndexEntry],
         prev_total_pages: usize,
     ) -> Self {
         let rtl_progression = doc.reading_progression == WritingMode::VerticalRl;
@@ -524,10 +560,15 @@ impl<'a> Paginator<'a> {
             anchor_pages,
             anchor_texts,
             collected_anchor_texts: BTreeMap::new(),
+            known_index_entries,
+            collected_index_entries: Vec::new(),
+            recorded_index_boxes: BTreeSet::new(),
+            index_anchor_seq: 0,
             prev_total_pages,
             used_forward_refs: false,
             pending_break: None,
             footnote_seq: 0,
+            footnote_stream_seqs: BTreeMap::new(),
             deferred_footnotes: Vec::new(),
             deferred_top_floats: Vec::new(),
             deferred_bottom_floats: Vec::new(),
@@ -539,6 +580,55 @@ impl<'a> Paginator<'a> {
 
     pub(super) fn effective_content_w(&self) -> f32 {
         (self.current.content_w() - self.right_inset_pt).max(48.0)
+    }
+
+    pub(in crate::layout) fn next_footnote_seq(&mut self, stream: Option<&str>) -> usize {
+        match stream {
+            None => {
+                self.footnote_seq += 1;
+                self.footnote_seq
+            }
+            Some(name) => {
+                let entry = self
+                    .footnote_stream_seqs
+                    .entry(name.to_owned())
+                    .or_insert(0);
+                *entry += 1;
+                *entry
+            }
+        }
+    }
+
+    pub(in crate::layout) fn default_footnote_call_label(
+        &self,
+        stream: Option<&str>,
+        seq: usize,
+    ) -> String {
+        match stream {
+            None => format!("[{seq}]"),
+            Some(_) => {
+                let formatted = self
+                    .counter_styles
+                    .format_representation(seq as i32, Some("lower-alpha"));
+                format!("[{formatted}]")
+            }
+        }
+    }
+
+    pub(in crate::layout) fn default_footnote_marker_label(
+        &self,
+        stream: Option<&str>,
+        seq: usize,
+    ) -> String {
+        match stream {
+            None => format!("{seq}. "),
+            Some(_) => {
+                let formatted = self
+                    .counter_styles
+                    .format_representation(seq as i32, Some("lower-alpha"));
+                format!("{formatted}. ")
+            }
+        }
     }
 
     fn snapshot(&self) -> PaginatorSnapshot {
@@ -553,9 +643,13 @@ impl<'a> Paginator<'a> {
             outlines_len: self.outlines.len(),
             anchors: self.anchors.clone(),
             collected_anchor_texts: self.collected_anchor_texts.clone(),
+            collected_index_entries: self.collected_index_entries.clone(),
+            recorded_index_boxes: self.recorded_index_boxes.clone(),
+            index_anchor_seq: self.index_anchor_seq,
             used_forward_refs: self.used_forward_refs,
             pending_break: self.pending_break,
             footnote_seq: self.footnote_seq,
+            footnote_stream_seqs: self.footnote_stream_seqs.clone(),
             deferred_footnotes: self.deferred_footnotes.clone(),
             deferred_top_floats: self.deferred_top_floats.clone(),
             deferred_bottom_floats: self.deferred_bottom_floats.clone(),
@@ -575,9 +669,13 @@ impl<'a> Paginator<'a> {
         self.outlines.truncate(snap.outlines_len);
         self.anchors = snap.anchors;
         self.collected_anchor_texts = snap.collected_anchor_texts;
+        self.collected_index_entries = snap.collected_index_entries;
+        self.recorded_index_boxes = snap.recorded_index_boxes;
+        self.index_anchor_seq = snap.index_anchor_seq;
         self.used_forward_refs = snap.used_forward_refs;
         self.pending_break = snap.pending_break;
         self.footnote_seq = snap.footnote_seq;
+        self.footnote_stream_seqs = snap.footnote_stream_seqs;
         self.deferred_footnotes = snap.deferred_footnotes;
         self.deferred_top_floats = snap.deferred_top_floats;
         self.deferred_bottom_floats = snap.deferred_bottom_floats;
@@ -1055,6 +1153,260 @@ impl<'a> Paginator<'a> {
         }
     }
 
+    pub(in crate::layout) fn record_index_marker(&mut self, b: &LayoutBox) {
+        let Some(nid) = b.dom_node else {
+            return;
+        };
+        let raw_term = self
+            .doc
+            .dom
+            .attr(nid, "data-index-term")
+            .or_else(|| self.doc.dom.attr(nid, "data-index"));
+        let Some(raw_term) = raw_term else {
+            return;
+        };
+        if !self.recorded_index_boxes.insert(b.id) {
+            return;
+        }
+        let term = if raw_term.trim().is_empty() {
+            types::collect_plain_text(self.tree, b.id).trim().to_owned()
+        } else {
+            raw_term.trim().to_owned()
+        };
+        if term.is_empty() {
+            return;
+        }
+        let subterm = self
+            .doc
+            .dom
+            .attr(nid, "data-index-sub")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sort_key = self
+            .doc
+            .dom
+            .attr(nid, "data-index-sort")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| term.to_lowercase());
+        let anchor_id = if let Some(ref id) = b.html_id {
+            self.anchors.entry(id.clone()).or_insert(AnchorTarget {
+                page_index: self.current.page_number - 1,
+                display_page_number: self.current.display_page_number,
+                y_pt: self.current.cursor_y,
+            });
+            id.clone()
+        } else {
+            self.index_anchor_seq += 1;
+            let id = format!("sorane-idx-{}", self.index_anchor_seq);
+            self.anchors.insert(
+                id.clone(),
+                AnchorTarget {
+                    page_index: self.current.page_number - 1,
+                    display_page_number: self.current.display_page_number,
+                    y_pt: self.current.cursor_y,
+                },
+            );
+            id
+        };
+        self.collected_index_entries.push(IndexEntry {
+            sort_key,
+            term,
+            subterm,
+            page_number: self.current.display_page_number,
+            anchor_id,
+        });
+    }
+
+    fn is_index_container(&self, b: &LayoutBox) -> bool {
+        let Some(nid) = b.dom_node else {
+            return false;
+        };
+        self.doc
+            .dom
+            .attr(nid, "role")
+            .is_some_and(|r| r.eq_ignore_ascii_case("doc-index"))
+            || self.doc.dom.attr(nid, "data-index-target").is_some()
+            || self.doc.dom.has_class(nid, "sorane-index")
+    }
+
+    fn layout_index_container(&mut self, b: &LayoutBox, indent_pt: f32) {
+        self.used_forward_refs = true;
+
+        // First render any authored children (such as an `<h2>索引</h2>` heading).
+        for &cid in &b.children {
+            self.layout_box(cid, indent_pt);
+        }
+
+        let entries: Vec<IndexEntry> = self.known_index_entries.to_vec();
+        if entries.is_empty() {
+            return;
+        }
+
+        let enter_cols = b
+            .style
+            .column_count
+            .filter(|&c| c >= 2 && self.current.col_count == 1);
+        if let Some(cols) = enter_cols {
+            let cols = cols.min(6);
+            self.current.col_count = cols;
+            self.current.col_gap_pt = b.style.column_gap_pt.unwrap_or(18.0);
+            self.current.col_rule = b.style.column_rule.as_deref().and_then(parse_column_rule);
+            self.current.col_index = 0;
+            self.current.col_used_max_index = 0;
+            self.current.col_top_y = self.current.cursor_y;
+            self.current.col_max_y = self.current.cursor_y;
+            self.current.col_limit_y = None;
+        }
+
+        #[derive(Default)]
+        struct IndexGroup {
+            direct_refs: Vec<(usize, String)>,
+            subterms: BTreeMap<String, Vec<(usize, String)>>,
+        }
+
+        let mut grouped: BTreeMap<(String, String), IndexGroup> = BTreeMap::new();
+        for entry in &entries {
+            let group = grouped
+                .entry((entry.sort_key.clone(), entry.term.clone()))
+                .or_default();
+            if let Some(ref sub) = entry.subterm {
+                group
+                    .subterms
+                    .entry(sub.clone())
+                    .or_default()
+                    .push((entry.page_number, entry.anchor_id.clone()));
+            } else {
+                group
+                    .direct_refs
+                    .push((entry.page_number, entry.anchor_id.clone()));
+            }
+        }
+
+        let fs = b.style.font_size_pt.clamp(7.5, 16.0);
+        let paint = b
+            .style
+            .color
+            .as_deref()
+            .and_then(parse_css_paint_color)
+            .unwrap_or(PaintColor::BLACK);
+        let link_paint = PaintColor::rgb(26, 86, 160);
+        let policy = HorizontalTextPolicy::from(&b.style);
+
+        let build_entry_spans =
+            |label: &str, refs: &[(usize, String)], bold_term: bool| -> Vec<InlineSpan> {
+                let mut spans = vec![InlineSpan {
+                    font_family: b.style.font_family.clone(),
+                    lang: b.style.lang.clone(),
+                    ..InlineSpan::plain_paint(label.to_owned(), fs, bold_term, false, paint.clone())
+                }];
+                if !refs.is_empty() {
+                    let mut page_anchor: BTreeMap<usize, String> = BTreeMap::new();
+                    let mut pages: Vec<usize> = Vec::with_capacity(refs.len());
+                    for (pg, anchor) in refs {
+                        pages.push(*pg);
+                        page_anchor.entry(*pg).or_insert_with(|| anchor.clone());
+                    }
+                    let ranges = compress_page_ranges(&pages);
+                    spans.push(InlineSpan {
+                        font_family: b.style.font_family.clone(),
+                        ..InlineSpan::plain_paint(", ".to_owned(), fs, false, false, paint.clone())
+                    });
+                    for (idx, (start, end)) in ranges.into_iter().enumerate() {
+                        if idx > 0 {
+                            spans.push(InlineSpan {
+                                font_family: b.style.font_family.clone(),
+                                ..InlineSpan::plain_paint(
+                                    ", ".to_owned(),
+                                    fs,
+                                    false,
+                                    false,
+                                    paint.clone(),
+                                )
+                            });
+                        }
+                        let text = if start == end {
+                            format!("{start}")
+                        } else {
+                            format!("{start}\u{2013}{end}")
+                        };
+                        let href = page_anchor.get(&start).map(|id| format!("#{id}"));
+                        spans.push(InlineSpan {
+                            font_family: b.style.font_family.clone(),
+                            href,
+                            ..InlineSpan::plain_paint(text, fs, false, false, link_paint.clone())
+                        });
+                    }
+                }
+                spans
+            };
+
+        for ((_sort_key, term), group) in grouped {
+            let max_w = (self.effective_content_w() - indent_pt).max(48.0);
+            let spans = build_entry_spans(&term, &group.direct_refs, false);
+            let lines = layout_inline_spans_with_policy(
+                &spans,
+                max_w,
+                InlineLayoutOptions {
+                    align: TextAlign::Left,
+                    align_last: crate::style::TextAlignLast::Auto,
+                    line_height_override: Some(1.35),
+                    first_line_indent_pt: 0.0,
+                },
+                policy,
+                self.fonts,
+            );
+            self.emit_lines_paginated(
+                &lines,
+                indent_pt,
+                &SemanticTag::Paragraph,
+                1,
+                1,
+                BreakInside::Auto,
+            );
+
+            for (subterm, sub_refs) in &group.subterms {
+                let sub_indent = indent_pt + 14.0;
+                let sub_max_w = (self.effective_content_w() - sub_indent).max(48.0);
+                let sub_spans = build_entry_spans(subterm, sub_refs, false);
+                let sub_lines = layout_inline_spans_with_policy(
+                    &sub_spans,
+                    sub_max_w,
+                    InlineLayoutOptions {
+                        align: TextAlign::Left,
+                        align_last: crate::style::TextAlignLast::Auto,
+                        line_height_override: Some(1.35),
+                        first_line_indent_pt: 0.0,
+                    },
+                    policy,
+                    self.fonts,
+                );
+                self.emit_lines_paginated(
+                    &sub_lines,
+                    sub_indent,
+                    &SemanticTag::Paragraph,
+                    1,
+                    1,
+                    BreakInside::Auto,
+                );
+            }
+            self.current.cursor_y += 1.5;
+        }
+
+        if enter_cols.is_some() {
+            self.current.mark_col_progress();
+            self.current.emit_column_rules();
+            self.current.cursor_y = self.current.col_max_y.max(self.current.cursor_y);
+            self.current.col_count = 1;
+            self.current.col_index = 0;
+            self.current.col_used_max_index = 0;
+            self.current.col_rule = None;
+        }
+        self.current.mark_col_progress();
+    }
+
     fn capture_anchor_text(&mut self, b: &LayoutBox) {
         let Some(ref id) = b.html_id else {
             return;
@@ -1131,6 +1483,11 @@ impl<'a> Paginator<'a> {
                     y_pt: self.current.cursor_y,
                 },
             );
+            for entry in &mut self.collected_index_entries {
+                if entry.anchor_id == *id {
+                    entry.page_number = self.current.display_page_number;
+                }
+            }
         }
     }
 
@@ -1347,6 +1704,7 @@ impl<'a> Paginator<'a> {
         }
 
         self.record_anchor(b);
+        self.record_index_marker(b);
 
         // Handle explicit column break (`break-before: column`, e.g. `<hr class="sorane-columnbreak">`).
         if b.style.break_before == BreakValue::Column {
@@ -1582,6 +1940,12 @@ impl<'a> Paginator<'a> {
                 None
             };
 
+        if self.is_index_container(b) {
+            self.layout_index_container(b, indent_pt);
+            self.restore_columns_after_span(saved_cols_for_span);
+            return;
+        }
+
         if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer)
             && can_delegate_to_taffy(self.tree, b.id)
         {
@@ -1599,8 +1963,7 @@ impl<'a> Paginator<'a> {
                 self.layout_table(b, indent_pt);
             }
             BoxKind::Sidenote => {
-                self.footnote_seq += 1;
-                let seq = self.footnote_seq;
+                let seq = self.next_footnote_seq(b.style.footnote_stream.as_deref());
                 let anchor_y = self.current.cursor_y;
                 if let Some(fallback) = self.place_sidenote(seq, b.id, anchor_y) {
                     if fallback.height_pt <= self.current.remaining_h() {
@@ -2370,6 +2733,7 @@ impl<'a> Paginator<'a> {
                 outlines: self.outlines,
                 anchors: self.anchors,
                 convergence: ConvergenceInfo::default(),
+                index_entries: self.collected_index_entries,
             },
             used_forward_refs,
             collected_anchor_texts,
@@ -2382,9 +2746,17 @@ fn run_single_pass(
     fonts: &FontBundle,
     anchor_pages: &BTreeMap<String, usize>,
     anchor_texts: &BTreeMap<String, AnchorText>,
+    known_index_entries: &[IndexEntry],
     prev_total_pages: usize,
 ) -> (FragmentTree, bool, BTreeMap<String, AnchorText>) {
-    let mut paginator = Paginator::new(doc, fonts, anchor_pages, anchor_texts, prev_total_pages);
+    let mut paginator = Paginator::new(
+        doc,
+        fonts,
+        anchor_pages,
+        anchor_texts,
+        known_index_entries,
+        prev_total_pages,
+    );
     let root_id = doc.box_tree.root;
     let root_children = doc.box_tree.get(root_id).children.clone();
     if root_children.is_empty() {
@@ -2408,6 +2780,7 @@ pub fn paginate_document(
     const MAX_PASSES: usize = 5;
     let mut anchor_pages: BTreeMap<String, usize> = BTreeMap::new();
     let mut anchor_texts: BTreeMap<String, AnchorText> = BTreeMap::new();
+    let mut known_index_entries: Vec<IndexEntry> = Vec::new();
     let mut prev_total_pages = 0usize;
     let mut final_tree: Option<FragmentTree> = None;
     let mut passes_run = 0usize;
@@ -2415,8 +2788,14 @@ pub fn paginate_document(
 
     for pass in 1..=MAX_PASSES {
         passes_run = pass;
-        let (tree, used_forward_refs, next_anchor_texts) =
-            run_single_pass(doc, fonts, &anchor_pages, &anchor_texts, prev_total_pages);
+        let (tree, used_forward_refs, next_anchor_texts) = run_single_pass(
+            doc,
+            fonts,
+            &anchor_pages,
+            &anchor_texts,
+            &known_index_entries,
+            prev_total_pages,
+        );
         let next_total_pages = tree.pages.len();
         let next_anchor_pages: BTreeMap<String, usize> = tree
             .anchors
@@ -2428,7 +2807,8 @@ pub fn paginate_document(
             || (pass >= 2
                 && next_total_pages == prev_total_pages
                 && next_anchor_pages == anchor_pages
-                && next_anchor_texts == anchor_texts)
+                && next_anchor_texts == anchor_texts
+                && tree.index_entries == known_index_entries)
         {
             converged = true;
             final_tree = Some(tree);
@@ -2436,6 +2816,7 @@ pub fn paginate_document(
         }
         anchor_pages = next_anchor_pages;
         anchor_texts = next_anchor_texts;
+        known_index_entries = tree.index_entries.clone();
         prev_total_pages = next_total_pages;
         final_tree = Some(tree);
     }

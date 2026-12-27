@@ -105,6 +105,105 @@ pub fn parse_font_feature_settings(raw: &str) -> Vec<OpenTypeFeature> {
     canonicalize_features(&out)
 }
 
+/// An OpenType Variable Font axis setting (e.g., `"wght" 650`, `"opsz" 10`, `"wdth" 85`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FontVariation {
+    /// Four-byte ASCII OpenType variation axis tag (e.g. `*b"wght"`, `*b"opsz"`).
+    pub tag: [u8; 4],
+    /// Design-space coordinate along the axis.
+    pub value: f32,
+}
+
+impl FontVariation {
+    /// Create a variation setting from a 4-byte ASCII tag and coordinate value.
+    pub const fn new(tag: [u8; 4], value: f32) -> Self {
+        Self { tag, value }
+    }
+
+    /// Parse a 4-character printable ASCII axis tag with a finite float value.
+    pub fn from_tag_str(tag: &str, value: f32) -> Option<Self> {
+        let b = tag.as_bytes();
+        if b.len() != 4 || !b.iter().all(|c| (0x20..=0x7E).contains(c)) || !value.is_finite() {
+            return None;
+        }
+        Some(Self {
+            tag: [b[0], b[1], b[2], b[3]],
+            value,
+        })
+    }
+
+    /// Return a deterministic fixed-point (`1/64`) key for hashing and caching.
+    pub fn quantized_key(&self) -> ([u8; 4], i32) {
+        (self.tag, (self.value * 64.0).round() as i32)
+    }
+}
+
+/// Metadata for a single variation axis declared in a font's `fvar` table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FontAxisInfo {
+    /// Four-byte OpenType axis tag (e.g. `*b"wght"`, `*b"opsz"`).
+    pub tag: [u8; 4],
+    /// Minimum allowed axis coordinate.
+    pub min_value: f32,
+    /// Default axis coordinate.
+    pub default_value: f32,
+    /// Maximum allowed axis coordinate.
+    pub max_value: f32,
+}
+
+/// Canonicalize a slice of OpenType variation settings into deterministic tag-sorted order
+/// (last value wins for duplicate tags).
+pub fn canonicalize_variations(variations: &[FontVariation]) -> Vec<FontVariation> {
+    if variations.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<FontVariation> = Vec::with_capacity(variations.len());
+    for &v in variations {
+        if !v.value.is_finite() {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|e| e.tag == v.tag) {
+            existing.value = v.value;
+        } else {
+            out.push(v);
+        }
+    }
+    out.sort_unstable_by_key(|v| v.tag);
+    out
+}
+
+/// Parse a CSS `font-variation-settings` declaration value (e.g., `"wght" 650, 'opsz' 14`).
+pub fn parse_font_variation_settings(raw: &str) -> Vec<FontVariation> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("normal") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in trimmed.split(',') {
+        let e = entry.trim();
+        if e.len() < 7 {
+            continue;
+        }
+        let quote = match e.as_bytes()[0] {
+            b'"' => '"',
+            b'\'' => '\'',
+            _ => continue,
+        };
+        let rest = &e[1..];
+        let Some(end_q) = rest.find(quote) else {
+            continue;
+        };
+        let tag_str = &rest[..end_q];
+        let val_str = rest[end_q + 1..].trim();
+        if let Ok(val) = val_str.parse::<f32>()
+            && let Some(var) = FontVariation::from_tag_str(tag_str, val)
+        {
+            out.push(var);
+        }
+    }
+    canonicalize_variations(&out)
+}
+
 /// Parse a CSS `@font-face` `unicode-range` descriptor (e.g., `U+0025-00FF, U+4??, U+26`).
 pub fn parse_unicode_range(raw: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
@@ -249,6 +348,8 @@ pub struct FontFaceEntry {
     pub ascent_em: f32,
     /// Normalized descent (`descent / units_per_em`, positive).
     pub descent_em: f32,
+    /// Declared OpenType Variable Font (`fvar`) axes, if any.
+    pub axes: Vec<FontAxisInfo>,
 }
 
 impl FontFaceEntry {
@@ -273,7 +374,9 @@ const MAX_CHARMAP_CACHE_ENTRIES: usize = 65_536;
 struct ShapeCacheKey {
     font_id: FontId,
     vertical: bool,
+    rtl: bool,
     features: Vec<OpenTypeFeature>,
+    variations: Vec<([u8; 4], i32)>,
     text: String,
 }
 
@@ -722,6 +825,16 @@ impl FontBundle {
         let ascent_em = (metrics.ascent / upem).max(0.5);
         let descent_em = (-metrics.descent / upem).max(0.15);
         let open_type_families = extract_opentype_families(&font_ref);
+        let axes: Vec<FontAxisInfo> = font_ref
+            .axes()
+            .iter()
+            .map(|a| FontAxisInfo {
+                tag: a.tag().to_be_bytes(),
+                min_value: a.min_value(),
+                default_value: a.default_value(),
+                max_value: a.max_value(),
+            })
+            .collect();
 
         let id = FontId(self.faces.len());
         self.faces.push(FontFaceEntry {
@@ -737,8 +850,60 @@ impl FontBundle {
             units_per_em: upem,
             ascent_em,
             descent_em,
+            axes,
         });
         Ok(id)
+    }
+
+    /// Return the declared OpenType Variable Font (`fvar`) axes for `id` (empty for static fonts).
+    pub fn font_axes(&self, id: FontId) -> &[FontAxisInfo] {
+        self.faces
+            .get(id.0)
+            .map(|e| e.axes.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Resolve effective variable font axis coordinates for `id` given font size, CSS weight,
+    /// `font-optical-sizing: auto`, and explicit `font-variation-settings`.
+    ///
+    /// Returns an empty vector for static fonts (zero overhead and 100% compatibility).
+    pub fn resolve_variations(
+        &self,
+        id: FontId,
+        font_size_pt: f32,
+        font_weight: u16,
+        optical_sizing_auto: bool,
+        explicit: &[FontVariation],
+    ) -> Vec<FontVariation> {
+        let axes = self.font_axes(id);
+        if axes.is_empty() {
+            return Vec::new();
+        }
+        let mut resolved: Vec<FontVariation> = Vec::with_capacity(explicit.len() + 2);
+        // 1. Automatic `opsz` axis when `font-optical-sizing: auto` and font exposes `opsz`.
+        if optical_sizing_auto && let Some(ax) = axes.iter().find(|a| &a.tag == b"opsz") {
+            resolved.push(FontVariation::new(
+                *b"opsz",
+                font_size_pt.clamp(ax.min_value, ax.max_value),
+            ));
+        }
+        // 2. Map CSS `font-weight` onto `wght` axis if present and different from default.
+        if let Some(ax) = axes.iter().find(|a| &a.tag == b"wght") {
+            let w = f32::from(font_weight).clamp(ax.min_value, ax.max_value);
+            if (w - ax.default_value).abs() > 0.01 {
+                resolved.push(FontVariation::new(*b"wght", w));
+            }
+        }
+        // 3. Explicit `font-variation-settings` override automatic axes (clamped to font bounds).
+        for &v in explicit {
+            if let Some(ax) = axes.iter().find(|a| a.tag == v.tag) {
+                resolved.push(FontVariation::new(
+                    v.tag,
+                    v.value.clamp(ax.min_value, ax.max_value),
+                ));
+            }
+        }
+        canonicalize_variations(&resolved)
     }
 
     /// Return whether no font faces have been registered.
@@ -1169,6 +1334,7 @@ impl FontBundle {
         face: &rustybuzz::Face<'_>,
         text: &str,
         vertical: bool,
+        rtl: bool,
         canonical_features: &[OpenTypeFeature],
     ) -> Arc<[CachedRawGlyph]> {
         let mut buffer = rustybuzz::UnicodeBuffer::new();
@@ -1176,6 +1342,8 @@ impl FontBundle {
         buffer.guess_segment_properties();
         if vertical {
             buffer.set_direction(rustybuzz::Direction::TopToBottom);
+        } else if rtl {
+            buffer.set_direction(rustybuzz::Direction::RightToLeft);
         }
         let mut rb_features: Vec<rustybuzz::Feature> =
             Vec::with_capacity(canonical_features.len() + usize::from(vertical));
@@ -1211,13 +1379,16 @@ impl FontBundle {
         Arc::from(raw)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shape_cached_inner(
         &self,
         id: FontId,
         text: &str,
         font_size_pt: f32,
         vertical: bool,
+        rtl: bool,
         features: &[OpenTypeFeature],
+        variations: &[FontVariation],
         preparsed_face: Option<&rustybuzz::Face<'_>>,
     ) -> ShapedGlyphRun {
         let Some(entry) = self.faces.get(id.0) else {
@@ -1235,10 +1406,17 @@ impl FontBundle {
             };
         }
         let canonical = canonicalize_features(features);
+        let canonical_vars = canonicalize_variations(variations);
+        let var_keys: Vec<([u8; 4], i32)> = canonical_vars
+            .iter()
+            .map(FontVariation::quantized_key)
+            .collect();
         let key = ShapeCacheKey {
             font_id: id,
             vertical,
+            rtl,
             features: canonical,
+            variations: var_keys,
             text: text.to_owned(),
         };
         if let Ok(mut cache) = self.cache.lock()
@@ -1248,21 +1426,41 @@ impl FontBundle {
             return Self::scale_cached_run(id, entry, &raw, font_size_pt, vertical);
         }
         let owned_face;
-        let face = match preparsed_face {
-            Some(f) => f,
-            None => {
-                let Some(f) = rustybuzz::Face::from_slice(&entry.data, entry.face_index) else {
-                    return ShapedGlyphRun {
-                        font_id: id,
-                        glyphs: Vec::new(),
-                        advance_pt: 0.0,
-                    };
+        let face = if !canonical_vars.is_empty() {
+            let Some(mut f) = rustybuzz::Face::from_slice(&entry.data, entry.face_index) else {
+                return ShapedGlyphRun {
+                    font_id: id,
+                    glyphs: Vec::new(),
+                    advance_pt: 0.0,
                 };
-                owned_face = f;
-                &owned_face
+            };
+            let rb_vars: Vec<rustybuzz::Variation> = canonical_vars
+                .iter()
+                .map(|v| rustybuzz::Variation {
+                    tag: rustybuzz::ttf_parser::Tag::from_bytes(&v.tag),
+                    value: v.value,
+                })
+                .collect();
+            f.set_variations(&rb_vars);
+            owned_face = f;
+            &owned_face
+        } else {
+            match preparsed_face {
+                Some(f) => f,
+                None => {
+                    let Some(f) = rustybuzz::Face::from_slice(&entry.data, entry.face_index) else {
+                        return ShapedGlyphRun {
+                            font_id: id,
+                            glyphs: Vec::new(),
+                            advance_pt: 0.0,
+                        };
+                    };
+                    owned_face = f;
+                    &owned_face
+                }
             }
         };
-        let raw = Self::shape_raw_with_face(face, text, vertical, &key.features);
+        let raw = Self::shape_raw_with_face(face, text, vertical, rtl, &key.features);
         if let Ok(mut cache) = self.cache.lock() {
             cache.shape_misses += 1;
             if cache.shapes.len() >= MAX_SHAPE_CACHE_ENTRIES {
@@ -1275,7 +1473,7 @@ impl FontBundle {
 
     /// Shape a font-homogeneous UTF-8 string using `rustybuzz` (with deterministic memoization).
     pub fn shape_run(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, false, &[], None)
+        self.shape_cached_inner(id, text, font_size_pt, false, false, &[], &[], None)
     }
 
     /// Shape a font-homogeneous UTF-8 string horizontally with explicit OpenType features.
@@ -1286,7 +1484,30 @@ impl FontBundle {
         font_size_pt: f32,
         features: &[OpenTypeFeature],
     ) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, false, features, None)
+        self.shape_cached_inner(id, text, font_size_pt, false, false, features, &[], None)
+    }
+
+    /// Shape a font-homogeneous UTF-8 string horizontally with explicit RTL direction, OpenType
+    /// features, and Variable Font axis coordinates.
+    pub fn shape_run_full(
+        &self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        rtl: bool,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+    ) -> ShapedGlyphRun {
+        self.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            false,
+            rtl,
+            features,
+            variations,
+            None,
+        )
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically (`Direction::TopToBottom` + OpenType `vert` GSUB).
@@ -1295,7 +1516,7 @@ impl FontBundle {
     /// moves downward along the column), while [`ShapedGlyphRun::advance_pt`] reports the positive
     /// downward vertical span in points (`pt`).
     pub fn shape_run_vertical(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, true, &[], None)
+        self.shape_cached_inner(id, text, font_size_pt, true, false, &[], &[], None)
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically with explicit OpenType features
@@ -1307,7 +1528,29 @@ impl FontBundle {
         font_size_pt: f32,
         features: &[OpenTypeFeature],
     ) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, true, features, None)
+        self.shape_cached_inner(id, text, font_size_pt, true, false, features, &[], None)
+    }
+
+    /// Shape a font-homogeneous UTF-8 string vertically with explicit OpenType features and
+    /// Variable Font axis coordinates.
+    pub fn shape_run_vertical_full(
+        &self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+    ) -> ShapedGlyphRun {
+        self.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            true,
+            false,
+            features,
+            variations,
+            None,
+        )
     }
 
     /// Read raw bytes of an OpenType table (e.g. `*b"MATH"`) together with the face's `units_per_em`.
@@ -1460,7 +1703,7 @@ impl<'a> ShapingSession<'a> {
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
         let face = self.rb_face(id);
-        bundle.shape_cached_inner(id, text, font_size_pt, false, features, face)
+        bundle.shape_cached_inner(id, text, font_size_pt, false, false, features, &[], face)
     }
 
     /// Shape a font-homogeneous UTF-8 string horizontally with default features.
@@ -1478,7 +1721,7 @@ impl<'a> ShapingSession<'a> {
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
         let face = self.rb_face(id);
-        bundle.shape_cached_inner(id, text, font_size_pt, true, features, face)
+        bundle.shape_cached_inner(id, text, font_size_pt, true, false, features, &[], face)
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically with default `vert` feature.

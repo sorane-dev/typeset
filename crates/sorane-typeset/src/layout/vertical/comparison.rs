@@ -149,6 +149,7 @@ impl Paginator<'_> {
             groups.push(sides);
         }
         let saved_fn_seq = self.footnote_seq;
+        let saved_fn_streams = self.footnote_stream_seqs.clone();
         let max_page_strip_w = (self.current.page_content_w() - 2.0 * PAD).max(36.0);
         let mut pairs = groups.into_iter().peekable();
         let header = if pairs.len() > 1
@@ -193,6 +194,7 @@ impl Paginator<'_> {
             .any(|row| row.pitches.iter().any(|p| p + 2. * PAD > capacity))
         {
             self.footnote_seq = saved_fn_seq;
+            self.footnote_stream_seqs = saved_fn_streams;
             return false;
         }
         self.current.island_x = None;
