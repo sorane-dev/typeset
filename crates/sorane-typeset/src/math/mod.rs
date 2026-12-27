@@ -28,8 +28,11 @@ pub mod opentype;
 mod operators;
 mod parse;
 
-pub use layout::layout_math;
-pub use opentype::{MathConstantsTable, MathGlyphVariant, OpenTypeMathTable, ResolvedMathMetrics};
+pub use layout::{layout_math, layout_math_display};
+pub use opentype::{
+    MathConstantsTable, MathGlyphKern, MathGlyphVariant, MathKernCorner, MathKernTable,
+    OpenTypeMathTable, ResolvedMathMetrics,
+};
 pub use parse::{is_block_math_dom, is_block_math_xml, parse_mathml_dom, parse_mathml_xml};
 
 /// Vector path command emitted by 2D math layout in box-local coordinates.

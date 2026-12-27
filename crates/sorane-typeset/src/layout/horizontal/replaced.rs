@@ -9,7 +9,7 @@ use crate::{
     css::values::LengthPercentage,
     inline::{PaintColor, parse_css_paint_color},
     math::{
-        MathEnv, is_block_math_dom, is_block_math_xml, layout_math, parse_mathml_dom,
+        MathEnv, is_block_math_dom, is_block_math_xml, layout_math_display, parse_mathml_dom,
         parse_mathml_xml,
     },
     style::{ComputedStyle, TextAlign},
@@ -109,11 +109,6 @@ impl Paginator<'_> {
             variant: None,
             background: None,
         };
-        let mut math = layout_math(&math_node, &env, self.fonts);
-        if math.width_pt <= 0.0 && math.primitives.is_empty() {
-            return;
-        }
-
         let avail_w = (self.effective_content_w() - indent_pt).max(48.0);
         let (box_x, box_w) =
             resolve_horizontal_box_bounds(&b.style, self.current.content_x() + indent_pt, avail_w);
@@ -161,6 +156,10 @@ impl Paginator<'_> {
             .max(0.0);
 
         let inner_w = (box_w - pad_l - pad_r).max(24.0);
+        let mut math = layout_math_display(&math_node, &env, inner_w, self.fonts);
+        if math.width_pt <= 0.0 && math.primitives.is_empty() {
+            return;
+        }
         if math.width_pt > inner_w {
             math.scale(inner_w / math.width_pt);
         }

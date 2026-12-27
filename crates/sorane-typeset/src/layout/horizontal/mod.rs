@@ -22,8 +22,9 @@ use super::{
     Paginator,
     types::{
         ActiveContainerAxis, ContainerChromeSpec, DrawItem, OutlineEntry, PreparedFootnote, RectPt,
-        SemanticTag, TaggedDrawItem, collect_plain_text, make_rect_item, push_decorated_run,
-        resolve_horizontal_box_bounds, resolve_line_height_mult,
+        SemanticTag, TaggedDrawItem, collect_plain_text, make_box_chrome_items, make_rect_item,
+        push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
+        resolve_line_height_mult,
     },
 };
 
@@ -208,21 +209,30 @@ impl Paginator<'_> {
             .background_color
             .as_deref()
             .and_then(parse_css_paint_color);
-        if bg_fill.is_some() {
-            self.current.items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: make_rect_item(
-                    RectPt {
-                        x: box_x,
-                        y: box_top_y,
-                        w: box_w,
-                        h: block_h,
-                    },
-                    b.style.border_radius_pt,
-                    bg_fill,
-                    None,
-                ),
-            });
+        if bg_fill.is_some() || b.style.background_image.is_some() {
+            let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+                b.style.border_radii_pt
+            } else {
+                [b.style.border_radius_pt; 4]
+            };
+            for item in make_box_chrome_items(
+                RectPt {
+                    x: box_x,
+                    y: box_top_y,
+                    w: box_w,
+                    h: block_h,
+                },
+                radii,
+                bg_fill,
+                b.style.background_image.as_deref(),
+                None,
+                b.style.border_style,
+            ) {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item,
+                });
+            }
         }
         if b.style.border_width.inline_start > 0.0
             && let Some(bar_color) = b
@@ -262,17 +272,23 @@ impl Paginator<'_> {
                 .and_then(parse_css_paint_color)
                 .unwrap_or(PaintColor::rgb(180, 180, 180));
             let y = self.current.cursor_y + border_bottom_w * 0.5;
-            self.current.items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: DrawItem::Line {
-                    x1: box_x,
-                    y1: y,
-                    x2: box_x + box_w,
-                    y2: y,
-                    color: rule_color,
-                    width_pt: border_bottom_w,
-                },
-            });
+            let mut line_items = Vec::new();
+            push_styled_line(
+                &mut line_items,
+                box_x,
+                y,
+                box_x + box_w,
+                y,
+                &rule_color,
+                border_bottom_w,
+                b.style.border_style,
+            );
+            for item in line_items {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item,
+                });
+            }
             self.current.cursor_y += border_bottom_w;
         }
 
@@ -392,6 +408,134 @@ impl Paginator<'_> {
             .and_then(|l| l.to_pt(fs, 12.0, Some(max_w)))
             .unwrap_or(0.0);
         let first_line_indent_pt = raw_first_indent.max(indent_pt - eff_indent);
+        let mt = b
+            .style
+            .margin
+            .block_start
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mb = b
+            .style
+            .margin
+            .block_end
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(0.0)
+            .max(0.0);
+
+        // True L-shaped wraparound when `float: left | right` overlaps the current Y band.
+        if !self.current.inline_floats.is_empty() {
+            let probe_y = if mt > 0.0 && self.current.has_content {
+                self.current.cursor_y + mt
+            } else {
+                self.current.cursor_y
+            };
+            let (fl_left, fl_right, fl_bottom_opt) = self.current.inline_float_insets_at(probe_y);
+            if let Some(fl_bottom) = fl_bottom_opt
+                && (fl_left > 0.5 || fl_right > 0.5)
+            {
+                let narrow_w = (max_w - fl_left - fl_right).max(48.0);
+                let policy = HorizontalTextPolicy::from(&b.style);
+                let narrow_lines = layout_inline_spans_with_policy(
+                    &spans,
+                    narrow_w,
+                    InlineLayoutOptions {
+                        align: b.style.text_align,
+                        align_last: b.style.text_align_last,
+                        line_height_override: Some(line_height_mult),
+                        first_line_indent_pt,
+                    },
+                    policy,
+                    self.fonts,
+                );
+                if narrow_lines.is_empty() {
+                    return;
+                }
+                if mt > 0.0 && self.current.has_content {
+                    self.current.cursor_y += mt;
+                }
+                self.update_anchor(b);
+
+                let mut beside_count = 0usize;
+                let mut sim_y = self.current.cursor_y;
+                for line in &narrow_lines {
+                    if sim_y < fl_bottom - 0.5 {
+                        beside_count += 1;
+                        sim_y += line.line_height_pt;
+                    } else {
+                        break;
+                    }
+                }
+                let beside_x = self.current.content_x() + eff_indent + fl_left;
+                for line in &narrow_lines[..beside_count] {
+                    if line.line_height_pt > self.current.remaining_h() && self.current.has_content
+                    {
+                        self.advance_column_or_page();
+                    }
+                    self.emit_shaped_line(line, beside_x, &tag);
+                }
+                if beside_count < narrow_lines.len() {
+                    // Rebuild remaining spans from the overflow lines and flow at full width below float.
+                    let mut rem_spans: Vec<InlineSpan> = Vec::new();
+                    for (li, line) in narrow_lines[beside_count..].iter().enumerate() {
+                        if li > 0
+                            && let Some(last_sp) = rem_spans.last_mut()
+                            && !last_sp.text.ends_with(' ')
+                        {
+                            last_sp.text.push(' ');
+                        }
+                        for run in &line.runs {
+                            let mut sp = InlineSpan::plain_paint(
+                                run.text.clone(),
+                                run.font_size_pt,
+                                false,
+                                false,
+                                PaintColor::Rgba(run.color),
+                            );
+                            sp.font_family = b.style.font_family.clone();
+                            sp.font_features = b.style.resolved_font_features();
+                            sp.href = run.href.clone();
+                            sp.underline = run.underline;
+                            sp.line_through = run.line_through;
+                            sp.inline_bg = run.inline_bg.clone();
+                            sp.inline_border = run.inline_border.clone();
+                            rem_spans.push(sp);
+                        }
+                    }
+                    let full_lines = layout_inline_spans_with_policy(
+                        &rem_spans,
+                        max_w,
+                        InlineLayoutOptions {
+                            align: b.style.text_align,
+                            align_last: b.style.text_align_last,
+                            line_height_override: Some(line_height_mult),
+                            first_line_indent_pt: 0.0,
+                        },
+                        policy,
+                        self.fonts,
+                    );
+                    let full_x = self.current.content_x() + eff_indent;
+                    for line in &full_lines {
+                        if line.line_height_pt > self.current.remaining_h()
+                            && self.current.has_content
+                        {
+                            self.advance_column_or_page();
+                        }
+                        self.emit_shaped_line(line, full_x, &tag);
+                    }
+                }
+                let cy = self.current.cursor_y;
+                self.current
+                    .inline_floats
+                    .retain(|fl| fl.bottom_y > cy + 0.5);
+                if mb > 0.0 {
+                    self.current.cursor_y += mb;
+                }
+                self.current.mark_col_progress();
+                return;
+            }
+        }
+
         let lines = layout_inline_spans_with_policy(
             &spans,
             max_w,
@@ -407,20 +551,6 @@ impl Paginator<'_> {
         if lines.is_empty() {
             return;
         }
-        let mt = b
-            .style
-            .margin
-            .block_start
-            .to_pt(fs, 12.0, None)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let mb = b
-            .style
-            .margin
-            .block_end
-            .to_pt(fs, 12.0, None)
-            .unwrap_or(0.0)
-            .max(0.0);
         if mt > 0.0 && self.current.has_content {
             self.current.cursor_y += mt;
         }
@@ -884,9 +1014,16 @@ impl Paginator<'_> {
             ContainerChromeSpec {
                 tag: SemanticTag::Code,
                 fill: Some(fill),
+                background_image: b.style.background_image.clone(),
                 stroke: Some((stroke_color, stroke_w)),
+                border_style: b.style.border_style,
                 accent_bar: None,
                 radius_pt: radius,
+                radii_pt: if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+                    b.style.border_radii_pt
+                } else {
+                    [radius; 4]
+                },
                 pad_block_start: pt,
                 clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
             },
@@ -1031,9 +1168,12 @@ impl Paginator<'_> {
             ContainerChromeSpec {
                 tag,
                 fill: Some(bg_fill),
+                background_image: b.style.background_image.clone(),
                 stroke: outer_stroke,
+                border_style: b.style.border_style,
                 accent_bar: Some((bar_color, bar_w)),
                 radius_pt: b.style.border_radius_pt,
+                radii_pt: b.style.border_radii_pt,
                 pad_block_start: eff_pad_top,
                 clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
             },
@@ -1155,9 +1295,12 @@ impl Paginator<'_> {
             ContainerChromeSpec {
                 tag: SemanticTag::Artifact,
                 fill,
+                background_image: b.style.background_image.clone(),
                 stroke,
+                border_style: b.style.border_style,
                 accent_bar,
                 radius_pt: b.style.border_radius_pt,
+                radii_pt: b.style.border_radii_pt,
                 pad_block_start: pad_top,
                 clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
             },
@@ -1288,17 +1431,35 @@ impl Paginator<'_> {
         }
         let y = self.current.cursor_y + 5.0;
         let x = self.current.content_x() + indent_pt;
-        self.current.items.push(TaggedDrawItem {
-            tag: SemanticTag::Artifact,
-            item: DrawItem::Line {
-                x1: x,
-                y1: y,
-                x2: x + (self.effective_content_w() - indent_pt).max(32.0),
-                y2: y,
-                color: PaintColor::rgb(200, 200, 200),
-                width_pt: 0.75,
-            },
-        });
+        let hr_color = b
+            .style
+            .border_color
+            .as_deref()
+            .and_then(parse_css_paint_color)
+            .unwrap_or_else(|| PaintColor::rgb(200, 200, 200));
+        let hr_w = b
+            .style
+            .border_width
+            .block_start
+            .max(b.style.border_width.block_end);
+        let width_pt = if hr_w > 0.0 { hr_w } else { 0.75 };
+        let mut line_items = Vec::new();
+        push_styled_line(
+            &mut line_items,
+            x,
+            y,
+            x + (self.effective_content_w() - indent_pt).max(32.0),
+            y,
+            &hr_color,
+            width_pt,
+            b.style.border_style,
+        );
+        for item in line_items {
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item,
+            });
+        }
         self.current.cursor_y += 10.0;
         self.current.mark_col_progress();
     }

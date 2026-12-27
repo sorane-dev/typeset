@@ -942,12 +942,12 @@ pub(super) fn parse_non_repeated_track(
     minmax(auto(), auto())
 }
 
-enum DecodedDataImage {
+pub(super) enum DecodedDataImage {
     Svg(Vec<u8>),
     Raster(Vec<u8>, ImageFormat),
 }
 
-fn decode_data_uri_image(
+pub(super) fn decode_data_uri_image(
     src: &str,
     usvg_fontdb: &SvgFontDb,
 ) -> Option<(DecodedDataImage, f32, f32)> {

@@ -314,9 +314,12 @@ impl Paginator<'_> {
             super::types::ContainerChromeSpec {
                 tag,
                 fill: Some(bg_fill),
+                background_image: b.style.background_image.clone(),
                 stroke: None,
+                border_style: b.style.border_style,
                 accent_bar: Some((bar_color, bar_w)),
                 radius_pt: b.style.border_radius_pt,
+                radii_pt: b.style.border_radii_pt,
                 pad_block_start: pad_right,
                 clone_decorations: b.style.box_decoration_break
                     == crate::style::BoxDecorationBreak::Clone,

@@ -32,7 +32,7 @@ fn parse_mathml_dom_depth(dom: &Dom, node_id: NodeId, depth: usize) -> Option<Ma
         return None;
     }
     let el = dom.element(node_id)?;
-    let attrs = MathAttrs {
+    let mut attrs = MathAttrs {
         pairs: el.attrs.clone(),
     };
     let tag = el.tag.as_str();
@@ -248,13 +248,11 @@ fn parse_mathml_dom_depth(dom: &Dom, node_id: NodeId, depth: usize) -> Option<Ma
             rows: parse_child_nodes(dom, node_id, depth + 1),
         }),
         "mtr" | "mlabeledtr" => {
-            let mut cells = parse_child_nodes(dom, node_id, depth + 1);
-            if tag == "mlabeledtr" && !cells.is_empty() {
-                // Keep label as first cell only if there are no other cells; otherwise place at end.
-                if cells.len() > 1 {
-                    let label = cells.remove(0);
-                    cells.push(label);
-                }
+            let cells = parse_child_nodes(dom, node_id, depth + 1);
+            if tag == "mlabeledtr" && cells.len() > 1 {
+                attrs
+                    .pairs
+                    .push(("_sorane_labeled".to_owned(), "true".to_owned()));
             }
             Some(MathNode::Mtr { attrs, cells })
         }

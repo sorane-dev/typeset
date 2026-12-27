@@ -11,7 +11,7 @@ use crate::{
     counter_style::CounterStyleRegistry,
     css::values::{ContentItem, ContentValue, LengthPercentage, PageSize, parse_length_percentage},
     font::{FontId, ShapedGlyph},
-    inline::{InlineSpan, PaintColor, ShapedLine, parse_css_paint_color},
+    inline::{ColorRgba, InlineSpan, PaintColor, ShapedLine, parse_css_paint_color},
     math::{MathBox, MathPathCmd, MathPrimitive},
     style::{ComputedStyle, FootnotePolicy, PageMarks, PhysicalEdges},
 };
@@ -349,9 +349,12 @@ pub(super) struct PreparedPageFloat {
 pub(super) struct ContainerChromeSpec {
     pub(super) tag: SemanticTag,
     pub(super) fill: Option<PaintColor>,
+    pub(super) background_image: Option<String>,
     pub(super) stroke: Option<(PaintColor, f32)>,
+    pub(super) border_style: crate::style::BorderStyle,
     pub(super) accent_bar: Option<(PaintColor, f32)>,
     pub(super) radius_pt: f32,
+    pub(super) radii_pt: [f32; 4],
     pub(super) pad_block_start: f32,
     pub(super) clone_decorations: bool,
 }
@@ -432,31 +435,72 @@ pub(super) fn resolve_horizontal_box_bounds(
     (box_x, w)
 }
 
+/// Active horizontal `float: left | right` exclusion zone on the current page/column.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActiveInlineFloat {
+    /// `false` for left float, `true` for right float.
+    pub(super) is_right: bool,
+    /// Horizontal exclusion width including gutter (`pt`).
+    pub(super) width_pt: f32,
+    /// Top Y coordinate (`pt`).
+    pub(super) top_y: f32,
+    /// Bottom Y coordinate including vertical clearance (`pt`).
+    pub(super) bottom_y: f32,
+}
+
 pub(super) fn shift_draw_items_y(items: &mut [TaggedDrawItem], dy: f32) {
+    shift_draw_items_xy(items, 0.0, dy);
+}
+
+pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
     for ti in items {
         match &mut ti.item {
             DrawItem::Rect { rect, .. }
             | DrawItem::RoundedRect { rect, .. }
             | DrawItem::Svg { rect, .. }
-            | DrawItem::RasterImage { rect, .. } => rect.y += dy,
-            DrawItem::Line { y1, y2, .. } => {
+            | DrawItem::RasterImage { rect, .. } => {
+                rect.x += dx;
+                rect.y += dy;
+            }
+            DrawItem::Line { x1, y1, x2, y2, .. } => {
+                *x1 += dx;
                 *y1 += dy;
+                *x2 += dx;
                 *y2 += dy;
             }
             DrawItem::Path { commands, .. } => {
                 for cmd in commands {
                     match cmd {
-                        PathCommand::MoveTo { y, .. } | PathCommand::LineTo { y, .. } => *y += dy,
-                        PathCommand::CubicTo { cy1, cy2, y, .. } => {
+                        PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => {
+                            *x += dx;
+                            *y += dy;
+                        }
+                        PathCommand::CubicTo {
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                            x,
+                            y,
+                        } => {
+                            *cx1 += dx;
                             *cy1 += dy;
+                            *cx2 += dx;
                             *cy2 += dy;
+                            *x += dx;
                             *y += dy;
                         }
                         PathCommand::Close => {}
                     }
                 }
             }
-            DrawItem::TextRun { baseline_y, .. } => *baseline_y += dy,
+            DrawItem::TextRun { x, baseline_y, .. } => {
+                *x += dx;
+                *baseline_y += dy;
+            }
         }
     }
 }
@@ -922,6 +966,427 @@ pub(super) fn make_rect_item(
     } else {
         DrawItem::Rect { rect, fill, stroke }
     }
+}
+
+/// Emit a straight line segment styled with `solid`, `dashed`, `dotted`, or `double`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_styled_line(
+    out: &mut Vec<DrawItem>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    color: &PaintColor,
+    width_pt: f32,
+    style: crate::style::BorderStyle,
+) {
+    use crate::style::BorderStyle;
+    if width_pt <= 0.0 || style == BorderStyle::None {
+        return;
+    }
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.01 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    match style {
+        BorderStyle::Solid => {
+            out.push(DrawItem::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                color: color.clone(),
+                width_pt,
+            });
+        }
+        BorderStyle::Dashed => {
+            let dash = (width_pt * 3.5).max(3.0);
+            let gap = (width_pt * 2.0).max(2.0);
+            let mut t = 0.0_f32;
+            while t < len {
+                let t_end = (t + dash).min(len);
+                out.push(DrawItem::Line {
+                    x1: x1 + ux * t,
+                    y1: y1 + uy * t,
+                    x2: x1 + ux * t_end,
+                    y2: y1 + uy * t_end,
+                    color: color.clone(),
+                    width_pt,
+                });
+                t += dash + gap;
+            }
+        }
+        BorderStyle::Dotted => {
+            let dot = width_pt.max(0.8);
+            let step = (dot * 2.4).max(2.2);
+            let mut t = 0.0_f32;
+            while t < len {
+                let t_end = (t + dot).min(len);
+                out.push(DrawItem::Line {
+                    x1: x1 + ux * t,
+                    y1: y1 + uy * t,
+                    x2: x1 + ux * t_end,
+                    y2: y1 + uy * t_end,
+                    color: color.clone(),
+                    width_pt,
+                });
+                t += step;
+            }
+        }
+        BorderStyle::Double => {
+            // Twin parallel lines of 1/3 thickness separated by 1/3 gap (min 0.45pt each).
+            let sub_w = (width_pt / 3.0).max(0.45);
+            let off = (width_pt * 0.33).max(sub_w);
+            let nx = -uy * off;
+            let ny = ux * off;
+            for sign in [-1.0_f32, 1.0_f32] {
+                out.push(DrawItem::Line {
+                    x1: x1 + nx * sign,
+                    y1: y1 + ny * sign,
+                    x2: x2 + nx * sign,
+                    y2: y2 + ny * sign,
+                    color: color.clone(),
+                    width_pt: sub_w,
+                });
+            }
+        }
+        BorderStyle::None => {}
+    }
+}
+
+/// Build an exact cubic-Bezier rounded rectangle path supporting distinct per-corner radii
+/// `[top_left, top_right, bottom_right, bottom_left]`.
+fn make_per_corner_rounded_path(
+    rect: RectPt,
+    radii_pt: [f32; 4],
+    fill: Option<PaintColor>,
+    stroke: Option<(PaintColor, f32)>,
+) -> DrawItem {
+    const K: f32 = 0.552_284_8;
+    let max_r = (rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+    let tl = radii_pt[0].clamp(0.0, max_r);
+    let tr = radii_pt[1].clamp(0.0, max_r);
+    let br = radii_pt[2].clamp(0.0, max_r);
+    let bl = radii_pt[3].clamp(0.0, max_r);
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x + rect.w;
+    let y1 = rect.y + rect.h;
+
+    let mut cmds = Vec::with_capacity(12);
+    cmds.push(PathCommand::MoveTo { x: x0 + tl, y: y0 });
+    cmds.push(PathCommand::LineTo { x: x1 - tr, y: y0 });
+    if tr > 0.05 {
+        cmds.push(PathCommand::CubicTo {
+            cx1: x1 - tr * (1.0 - K),
+            cy1: y0,
+            cx2: x1,
+            cy2: y0 + tr * (1.0 - K),
+            x: x1,
+            y: y0 + tr,
+        });
+    }
+    cmds.push(PathCommand::LineTo { x: x1, y: y1 - br });
+    if br > 0.05 {
+        cmds.push(PathCommand::CubicTo {
+            cx1: x1,
+            cy1: y1 - br * (1.0 - K),
+            cx2: x1 - br * (1.0 - K),
+            cy2: y1,
+            x: x1 - br,
+            y: y1,
+        });
+    }
+    cmds.push(PathCommand::LineTo { x: x0 + bl, y: y1 });
+    if bl > 0.05 {
+        cmds.push(PathCommand::CubicTo {
+            cx1: x0 + bl * (1.0 - K),
+            cy1: y1,
+            cx2: x0,
+            cy2: y1 - bl * (1.0 - K),
+            x: x0,
+            y: y1 - bl,
+        });
+    }
+    cmds.push(PathCommand::LineTo { x: x0, y: y0 + tl });
+    if tl > 0.05 {
+        cmds.push(PathCommand::CubicTo {
+            cx1: x0,
+            cy1: y0 + tl * (1.0 - K),
+            cx2: x0 + tl * (1.0 - K),
+            cy2: y0,
+            x: x0 + tl,
+            y: y0,
+        });
+    }
+    cmds.push(PathCommand::Close);
+    DrawItem::Path {
+        commands: cmds,
+        fill,
+        stroke,
+    }
+}
+
+/// Emit deterministic box background, `background-image` (`linear-gradient(...)` or `url(data:...)`),
+/// per-corner rounded rectangles, and styled (`solid`/`dashed`/`dotted`/`double`) borders.
+pub(super) fn make_box_chrome_items(
+    rect: RectPt,
+    radii_pt: [f32; 4],
+    fill: Option<PaintColor>,
+    background_image: Option<&str>,
+    stroke: Option<(PaintColor, f32)>,
+    border_style: crate::style::BorderStyle,
+) -> Vec<DrawItem> {
+    use crate::style::BorderStyle;
+
+    let mut out = Vec::new();
+    let uniform = (radii_pt[0] - radii_pt[1]).abs() < 0.05
+        && (radii_pt[1] - radii_pt[2]).abs() < 0.05
+        && (radii_pt[2] - radii_pt[3]).abs() < 0.05;
+    let has_any_radius = radii_pt.iter().any(|&r| r > 0.05);
+
+    let inline_stroke = if border_style == BorderStyle::Solid {
+        stroke.clone()
+    } else {
+        None
+    };
+
+    if fill.is_some() || inline_stroke.is_some() {
+        if uniform {
+            out.push(make_rect_item(rect, radii_pt[0], fill, inline_stroke));
+        } else if has_any_radius {
+            out.push(make_per_corner_rounded_path(
+                rect,
+                radii_pt,
+                fill,
+                inline_stroke,
+            ));
+        } else {
+            out.push(DrawItem::Rect {
+                rect,
+                fill,
+                stroke: inline_stroke,
+            });
+        }
+    }
+
+    if let Some(bg_img) = background_image {
+        emit_css_background_image(&mut out, rect, bg_img);
+    }
+
+    if let Some((ref sc, sw)) = stroke
+        && matches!(
+            border_style,
+            BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double
+        )
+        && sw > 0.0
+    {
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.x + rect.w;
+        let y1 = rect.y + rect.h;
+        push_styled_line(&mut out, x0, y0, x1, y0, sc, sw, border_style);
+        push_styled_line(&mut out, x1, y0, x1, y1, sc, sw, border_style);
+        push_styled_line(&mut out, x1, y1, x0, y1, sc, sw, border_style);
+        push_styled_line(&mut out, x0, y1, x0, y0, sc, sw, border_style);
+    }
+
+    out
+}
+
+fn emit_css_background_image(out: &mut Vec<DrawItem>, rect: RectPt, raw: &str) {
+    if rect.w <= 0.5 || rect.h <= 0.5 {
+        return;
+    }
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(start) = lower.find("linear-gradient(")
+        && let Some(end_rel) = trimmed[start..].rfind(')')
+    {
+        let inner = &trimmed[start + "linear-gradient(".len()..start + end_rel];
+        emit_linear_gradient(out, rect, inner);
+        return;
+    }
+    if let Some(start) = lower.find("url(")
+        && let Some(end_rel) = trimmed[start..].find(')')
+    {
+        let uri = trimmed[start + 4..start + end_rel]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        if let Some(svg_bytes) = decode_data_uri_svg(uri) {
+            out.push(DrawItem::Svg { rect, svg_bytes });
+        } else if let Some((data, format)) = decode_data_uri_raster(uri) {
+            out.push(DrawItem::RasterImage { rect, data, format });
+        }
+    }
+}
+
+fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, inner: &str) {
+    // Split top-level comma arguments (respecting parentheses inside `rgb(...)`).
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    if parts.len() < 2 {
+        return;
+    }
+
+    let mut horizontal = false;
+    let mut reverse = false;
+    let mut color_start_idx = 0usize;
+    let first_low = parts[0].to_ascii_lowercase();
+    if first_low.starts_with("to ") {
+        color_start_idx = 1;
+        if first_low.contains("right") {
+            horizontal = true;
+        } else if first_low.contains("left") {
+            horizontal = true;
+            reverse = true;
+        } else if first_low.contains("top") {
+            reverse = true;
+        }
+    } else if let Some(deg_str) = first_low.strip_suffix("deg")
+        && let Ok(deg) = deg_str.trim().parse::<f32>()
+    {
+        color_start_idx = 1;
+        let norm = deg.rem_euclid(360.0);
+        if (45.0..135.0).contains(&norm) {
+            horizontal = true;
+        } else if (225.0..315.0).contains(&norm) {
+            horizontal = true;
+            reverse = true;
+        } else if norm < 45.0 || norm >= 315.0 {
+            reverse = true;
+        }
+    }
+
+    let mut stops: Vec<ColorRgba> = parts[color_start_idx..]
+        .iter()
+        .filter_map(|p| {
+            // Strip optional trailing percentage stop (`#fff 50%` -> `#fff`).
+            let tok = if p.contains('(') {
+                p.rsplit_once(')')
+                    .map(|(head, _)| format!("{head})"))
+                    .unwrap_or_else(|| (*p).to_owned())
+            } else {
+                p.split_ascii_whitespace().next().unwrap_or("").to_owned()
+            };
+            crate::inline::parse_css_color(&tok)
+        })
+        .collect();
+    if stops.len() < 2 {
+        return;
+    }
+    if reverse {
+        stops.reverse();
+    }
+
+    const STEPS: usize = 24;
+    let n_segs = (stops.len() - 1) as f32;
+    for i in 0..STEPS {
+        let t = (i as f32 + 0.5) / STEPS as f32;
+        let pos = (t * n_segs).clamp(0.0, n_segs);
+        let idx = (pos.floor() as usize).min(stops.len() - 2);
+        let local_t = pos - idx as f32;
+        let c0 = stops[idx];
+        let c1 = stops[idx + 1];
+        let lerp = |a: u8, b: u8| -> u8 {
+            ((a as f32) + (b as f32 - a as f32) * local_t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let c = ColorRgba {
+            r: lerp(c0.r, c1.r),
+            g: lerp(c0.g, c1.g),
+            b: lerp(c0.b, c1.b),
+            a: lerp(c0.a, c1.a),
+        };
+        let strip = if horizontal {
+            let sw = rect.w / STEPS as f32;
+            RectPt {
+                x: rect.x + sw * i as f32,
+                y: rect.y,
+                w: sw + 0.15,
+                h: rect.h,
+            }
+        } else {
+            let sh = rect.h / STEPS as f32;
+            RectPt {
+                x: rect.x,
+                y: rect.y + sh * i as f32,
+                w: rect.w,
+                h: sh + 0.15,
+            }
+        };
+        out.push(DrawItem::Rect {
+            rect: strip,
+            fill: Some(PaintColor::Rgba(c)),
+            stroke: None,
+        });
+    }
+}
+
+fn decode_data_uri_svg(uri: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let rest = uri.strip_prefix("data:image/svg+xml")?;
+    if let Some(b64) = rest
+        .strip_prefix(";base64,")
+        .or_else(|| rest.strip_prefix(";charset=utf-8;base64,"))
+    {
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok();
+    }
+    let (_, body) = rest.split_once(',')?;
+    let mut bytes = Vec::with_capacity(body.len());
+    let raw = body.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    Some(bytes)
+}
+
+fn decode_data_uri_raster(uri: &str) -> Option<(Vec<u8>, ImageFormat)> {
+    use base64::Engine as _;
+    let (fmt, b64) = if let Some(b) = uri.strip_prefix("data:image/png;base64,") {
+        (ImageFormat::Png, b)
+    } else {
+        let b = uri
+            .strip_prefix("data:image/jpeg;base64,")
+            .or_else(|| uri.strip_prefix("data:image/jpg;base64,"))?;
+        (ImageFormat::Jpeg, b)
+    };
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    Some((data, fmt))
 }
 
 /// Resolve a CSS `line-height` string into a multiplier relative to `font_size_pt`.

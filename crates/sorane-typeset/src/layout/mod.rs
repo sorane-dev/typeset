@@ -24,17 +24,18 @@ use crate::{
     font::FontBundle,
     inline::{PaintColor, layout_inline_spans, parse_css_paint_color},
     style::{
-        BreakInside, BreakValue, ColumnSpan, FloatValue, PageMasterSet, PositionValue,
-        ResolvedPageMaster, TextAlign, WritingMode,
+        BreakInside, BreakValue, ClearValue, ColumnFill, ColumnSpan, FloatValue, PageMasterSet,
+        PositionValue, ResolvedPageMaster, TextAlign, WritingMode,
     },
 };
 
 use taffy_bridge::can_delegate_to_taffy;
 use types::{
-    ActiveContainerAxis, ActiveContainerFrame, AnchorText, ContainerChromeSpec, CounterState,
-    PreparedFootnote, PreparedPageFloat, RunningElementData, RunningEntry, SavedColumnState,
-    SvgFontDb, contains_replaced, eval_margin_box_spans, make_rect_item, parse_column_rule,
-    push_decorated_run, resolve_horizontal_box_bounds, resolve_target_id, shift_draw_items_y,
+    ActiveContainerAxis, ActiveContainerFrame, ActiveInlineFloat, AnchorText, ContainerChromeSpec,
+    CounterState, PreparedFootnote, PreparedPageFloat, RunningElementData, RunningEntry,
+    SavedColumnState, SvgFontDb, contains_replaced, eval_margin_box_spans, make_box_chrome_items,
+    make_rect_item, parse_column_rule, push_decorated_run, resolve_horizontal_box_bounds,
+    resolve_target_id, shift_draw_items_xy, shift_draw_items_y,
 };
 pub use types::{
     AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, HeaderScope, ImageFormat,
@@ -105,6 +106,7 @@ struct ActivePage {
     col_rule: Option<(PaintColor, f32)>,
     col_top_y: f32,
     col_max_y: f32,
+    col_limit_y: Option<f32>,
     col_used_max_index: u8,
     items: Vec<TaggedDrawItem>,
     running_strings: BTreeMap<String, RunningEntry<String>>,
@@ -114,6 +116,7 @@ struct ActivePage {
     footnote_area_h: f32,
     bottom_floats: Vec<PreparedPageFloat>,
     bottom_float_h: f32,
+    inline_floats: Vec<ActiveInlineFloat>,
     sidenote_next_y_left: f32,
     sidenote_next_y_right: f32,
     has_content: bool,
@@ -197,11 +200,35 @@ impl ActivePage {
     }
 
     fn remaining_h(&self) -> f32 {
-        (self.content_y() + self.content_h()
-            - self.footnote_area_h
-            - self.bottom_float_h
-            - self.cursor_y)
-            .max(0.0)
+        let natural_bottom =
+            self.content_y() + self.content_h() - self.footnote_area_h - self.bottom_float_h;
+        let eff_bottom = self
+            .col_limit_y
+            .map(|lim| lim.min(natural_bottom))
+            .unwrap_or(natural_bottom);
+        (eff_bottom - self.cursor_y).max(0.0)
+    }
+
+    /// Return `(left_inset_pt, right_inset_pt, nearest_bottom_y)` for any `float: left | right`
+    /// exclusion zones overlapping `y`.
+    pub(super) fn inline_float_insets_at(&self, y: f32) -> (f32, f32, Option<f32>) {
+        let mut left = 0.0_f32;
+        let mut right = 0.0_f32;
+        let mut nearest_bottom: Option<f32> = None;
+        for fl in &self.inline_floats {
+            if y < fl.bottom_y - 0.5 && y + 1000.0 > fl.top_y {
+                if fl.is_right {
+                    right = right.max(fl.width_pt);
+                } else {
+                    left = left.max(fl.width_pt);
+                }
+                nearest_bottom = Some(match nearest_bottom {
+                    Some(cur) => cur.min(fl.bottom_y),
+                    None => fl.bottom_y,
+                });
+            }
+        }
+        (left, right, nearest_bottom)
     }
 
     fn vertical_start_x(&self) -> f32 {
@@ -401,6 +428,7 @@ struct Paginator<'a> {
     in_avoid_retry: bool,
 }
 
+#[derive(Clone)]
 struct PaginatorSnapshot {
     completed_len: usize,
     current: ActivePage,
@@ -471,6 +499,7 @@ impl<'a> Paginator<'a> {
                 col_rule: None,
                 col_top_y: cursor_y,
                 col_max_y: cursor_y,
+                col_limit_y: None,
                 col_used_max_index: 0,
                 items: Vec::new(),
                 running_strings: BTreeMap::new(),
@@ -480,6 +509,7 @@ impl<'a> Paginator<'a> {
                 footnote_area_h: 0.0,
                 bottom_floats: Vec::new(),
                 bottom_float_h: 0.0,
+                inline_floats: Vec::new(),
                 sidenote_next_y_left: cursor_y,
                 sidenote_next_y_right: cursor_y,
                 has_content: false,
@@ -596,32 +626,44 @@ impl<'a> Paginator<'a> {
                 let w = box_width_pt.unwrap_or_else(|| {
                     (self.current.content_w() - *left_offset_pt - *right_offset_pt).max(32.0)
                 });
-                let radius = if (frame.is_first_fragment && is_last_fragment)
+                let radii = if (frame.is_first_fragment && is_last_fragment)
                     || frame.spec.clone_decorations
                 {
-                    frame.spec.radius_pt
+                    if frame.spec.radii_pt.iter().any(|&r| r > 0.0) {
+                        frame.spec.radii_pt
+                    } else {
+                        [frame.spec.radius_pt; 4]
+                    }
                 } else {
-                    0.0
+                    [0.0; 4]
                 };
-                if frame.spec.fill.is_some() || frame.spec.stroke.is_some() {
+                if frame.spec.fill.is_some()
+                    || frame.spec.background_image.is_some()
+                    || frame.spec.stroke.is_some()
+                {
                     let idx = frame.bg_insert_idx.min(self.current.items.len());
-                    self.current.items.insert(
-                        idx,
-                        TaggedDrawItem {
-                            tag: SemanticTag::Artifact,
-                            item: make_rect_item(
-                                RectPt {
-                                    x,
-                                    y: *start_y,
-                                    w,
-                                    h,
-                                },
-                                radius,
-                                frame.spec.fill.clone(),
-                                frame.spec.stroke.clone(),
-                            ),
+                    let chrome_items = make_box_chrome_items(
+                        RectPt {
+                            x,
+                            y: *start_y,
+                            w,
+                            h,
                         },
+                        radii,
+                        frame.spec.fill.clone(),
+                        frame.spec.background_image.as_deref(),
+                        frame.spec.stroke.clone(),
+                        frame.spec.border_style,
                     );
+                    for (off, item) in chrome_items.into_iter().enumerate() {
+                        self.current.items.insert(
+                            idx + off,
+                            TaggedDrawItem {
+                                tag: SemanticTag::Artifact,
+                                item,
+                            },
+                        );
+                    }
                 }
                 if let Some((ref bar_color, bar_w)) = frame.spec.accent_bar {
                     self.current.items.push(TaggedDrawItem {
@@ -664,27 +706,39 @@ impl<'a> Paginator<'a> {
                 };
                 let y = self.current.vertical_top() + *top_indent_pt;
                 let h = (self.current.vertical_inline_h() - *top_indent_pt).max(24.0);
-                let radius = if (frame.is_first_fragment && is_last_fragment)
+                let radii = if (frame.is_first_fragment && is_last_fragment)
                     || frame.spec.clone_decorations
                 {
-                    frame.spec.radius_pt
+                    if frame.spec.radii_pt.iter().any(|&r| r > 0.0) {
+                        frame.spec.radii_pt
+                    } else {
+                        [frame.spec.radius_pt; 4]
+                    }
                 } else {
-                    0.0
+                    [0.0; 4]
                 };
-                if frame.spec.fill.is_some() || frame.spec.stroke.is_some() {
+                if frame.spec.fill.is_some()
+                    || frame.spec.background_image.is_some()
+                    || frame.spec.stroke.is_some()
+                {
                     let idx = frame.bg_insert_idx.min(self.current.items.len());
-                    self.current.items.insert(
-                        idx,
-                        TaggedDrawItem {
-                            tag: SemanticTag::Artifact,
-                            item: make_rect_item(
-                                RectPt { x, y, w, h },
-                                radius,
-                                frame.spec.fill.clone(),
-                                frame.spec.stroke.clone(),
-                            ),
-                        },
+                    let chrome_items = make_box_chrome_items(
+                        RectPt { x, y, w, h },
+                        radii,
+                        frame.spec.fill.clone(),
+                        frame.spec.background_image.as_deref(),
+                        frame.spec.stroke.clone(),
+                        frame.spec.border_style,
                     );
+                    for (off, item) in chrome_items.into_iter().enumerate() {
+                        self.current.items.insert(
+                            idx + off,
+                            TaggedDrawItem {
+                                tag: SemanticTag::Artifact,
+                                item,
+                            },
+                        );
+                    }
                 }
                 if let Some((ref bar_color, bar_w)) = frame.spec.accent_bar {
                     let bar_x = if self.current.vertical_lr {
@@ -810,6 +864,7 @@ impl<'a> Paginator<'a> {
                 col_rule: None,
                 col_top_y: next_y,
                 col_max_y: next_y,
+                col_limit_y: None,
                 col_used_max_index: 0,
                 items: Vec::new(),
                 running_strings: seeded_strings,
@@ -819,6 +874,7 @@ impl<'a> Paginator<'a> {
                 footnote_area_h: 0.0,
                 bottom_floats: Vec::new(),
                 bottom_float_h: 0.0,
+                inline_floats: Vec::new(),
                 sidenote_next_y_left: next_y,
                 sidenote_next_y_right: next_y,
                 has_content: false,
@@ -897,6 +953,7 @@ impl<'a> Paginator<'a> {
             self.current.col_max_y = self.current.col_max_y.max(self.current.cursor_y);
             self.current.col_index += 1;
             self.current.cursor_y = self.current.col_top_y;
+            self.current.inline_floats.clear();
             if !self.active_frames.is_empty() {
                 self.reopen_active_frames_after_break();
             }
@@ -1306,6 +1363,64 @@ impl<'a> Paginator<'a> {
             }
         }
 
+        // Honor CSS `clear: left | right | both` before laying out this box.
+        if !self.doc.reading_progression.is_vertical()
+            && b.style.clear != ClearValue::None
+            && !self.current.inline_floats.is_empty()
+        {
+            let mut clear_y = self.current.cursor_y;
+            for fl in &self.current.inline_floats {
+                let matches_side = match b.style.clear {
+                    ClearValue::Left => !fl.is_right,
+                    ClearValue::Right => fl.is_right,
+                    ClearValue::Both => true,
+                    ClearValue::None => false,
+                };
+                if matches_side {
+                    clear_y = clear_y.max(fl.bottom_y);
+                }
+            }
+            if clear_y > self.current.cursor_y {
+                self.current.cursor_y = clear_y;
+            }
+            let cy = self.current.cursor_y;
+            self.current
+                .inline_floats
+                .retain(|fl| fl.bottom_y > cy + 0.5);
+        }
+
+        // Handle `position: absolute | fixed` out-of-flow placement without disturbing flow cursor.
+        if !self.doc.reading_progression.is_vertical()
+            && matches!(
+                b.style.position,
+                PositionValue::Absolute | PositionValue::Fixed
+            )
+        {
+            self.layout_positioned_absolute(b);
+            if changed_page_name {
+                self.switch_page_name(prev_page_name);
+            }
+            return;
+        }
+
+        // Handle `float: left | right | inline-start | inline-end` exclusion floats with wraparound.
+        if !self.doc.reading_progression.is_vertical()
+            && matches!(
+                b.style.float,
+                FloatValue::Left
+                    | FloatValue::Right
+                    | FloatValue::InlineStart
+                    | FloatValue::InlineEnd
+            )
+        {
+            let is_right = matches!(b.style.float, FloatValue::Right | FloatValue::InlineEnd);
+            self.place_inline_float(b, indent_pt, is_right);
+            if changed_page_name {
+                self.switch_page_name(prev_page_name);
+            }
+            return;
+        }
+
         // Handle page floats (`float: top | bottom | block-start | block-end`).
         if !self.doc.reading_progression.is_vertical()
             && matches!(
@@ -1357,6 +1472,43 @@ impl<'a> Paginator<'a> {
             self.apply_string_set(b, None);
         }
 
+        let rel_shift_start = if !self.doc.reading_progression.is_vertical()
+            && b.style.position == PositionValue::Relative
+        {
+            let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+            let cb_w = self.effective_content_w();
+            let cb_h = self.current.content_h();
+            let dx = b
+                .style
+                .inset_left
+                .and_then(|l| l.to_pt(fs, 12.0, Some(cb_w)))
+                .or_else(|| {
+                    b.style
+                        .inset_right
+                        .and_then(|r| r.to_pt(fs, 12.0, Some(cb_w)))
+                        .map(|v| -v)
+                })
+                .unwrap_or(0.0);
+            let dy = b
+                .style
+                .inset_top
+                .and_then(|t| t.to_pt(fs, 12.0, Some(cb_h)))
+                .or_else(|| {
+                    b.style
+                        .inset_bottom
+                        .and_then(|bt| bt.to_pt(fs, 12.0, Some(cb_h)))
+                        .map(|v| -v)
+                })
+                .unwrap_or(0.0);
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                Some((self.completed.len(), self.current.items.len(), dx, dy))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let should_guard_avoid = b.style.break_inside == BreakInside::Avoid
             && !self.in_avoid_retry
             && self.current.has_content
@@ -1384,6 +1536,13 @@ impl<'a> Paginator<'a> {
             }
         } else {
             self.layout_box_inner(b, indent_pt);
+        }
+
+        if let Some((start_page, start_idx, dx, dy)) = rel_shift_start
+            && self.completed.len() == start_page
+            && start_idx < self.current.items.len()
+        {
+            shift_draw_items_xy(&mut self.current.items[start_idx..], dx, dy);
         }
 
         if matches!(
@@ -1552,16 +1711,25 @@ impl<'a> Paginator<'a> {
                                 .column_count
                                 .filter(|&c| c >= 2 && self.current.col_count == 1);
                             if let Some(cols) = enter_cols {
-                                self.current.col_count = cols.min(6);
-                                self.current.col_gap_pt = b.style.column_gap_pt.unwrap_or(18.0);
-                                self.current.col_rule =
+                                let cols = cols.min(6);
+                                let gap = b.style.column_gap_pt.unwrap_or(18.0);
+                                let rule =
                                     b.style.column_rule.as_deref().and_then(parse_column_rule);
+                                if b.style.column_fill == ColumnFill::Balance {
+                                    self.layout_balanced_columns(b, cols, gap, rule, indent_pt);
+                                    return;
+                                }
+                                self.current.col_count = cols;
+                                self.current.col_gap_pt = gap;
+                                self.current.col_rule = rule;
                                 self.current.col_index = 0;
                                 self.current.col_used_max_index = 0;
                                 self.current.col_top_y = self.current.cursor_y;
                                 self.current.col_max_y = self.current.cursor_y;
+                                self.current.col_limit_y = None;
                             }
                             let has_explicit_box_style = b.style.background_color.is_some()
+                                || b.style.background_image.is_some()
                                 || b.style.border_radius_pt > 0.0
                                 || b.style.border_width.block_start > 0.0
                                 || b.style.border_width.block_end > 0.0
@@ -1652,6 +1820,351 @@ impl<'a> Paginator<'a> {
             self.current.col_top_y = self.current.cursor_y;
             self.current.col_max_y = self.current.cursor_y;
         }
+    }
+
+    /// Lay out a multi-column container with `column-fill: balance` by finding the minimal
+    /// column height (via 8-step deterministic binary search on paginator snapshots) where all
+    /// children fit within `cols` columns on the current page. Falls back to sequential columns
+    /// if the container spans multiple pages.
+    fn layout_balanced_columns(
+        &mut self,
+        b: &LayoutBox,
+        cols: u8,
+        gap: f32,
+        rule: Option<(PaintColor, f32)>,
+        indent_pt: f32,
+    ) {
+        let base_snap = self.snapshot();
+        let start_pages = self.completed.len();
+        let start_y = self.current.cursor_y;
+
+        // First run an unconstrained multi-column pass to see if it fits on one page.
+        self.current.col_count = cols;
+        self.current.col_gap_pt = gap;
+        self.current.col_rule = rule.clone();
+        self.current.col_index = 0;
+        self.current.col_used_max_index = 0;
+        self.current.col_top_y = start_y;
+        self.current.col_max_y = start_y;
+        self.current.col_limit_y = None;
+        for &cid in &b.children {
+            self.layout_box(cid, indent_pt);
+        }
+        let natural_end_y = self.current.col_max_y.max(self.current.cursor_y);
+        let fits_one_page = self.completed.len() == start_pages;
+        if !fits_one_page || natural_end_y <= start_y + 18.0 {
+            self.current.mark_col_progress();
+            self.current.emit_column_rules();
+            self.current.cursor_y = natural_end_y;
+            self.current.col_count = 1;
+            self.current.col_index = 0;
+            self.current.col_used_max_index = 0;
+            self.current.col_rule = None;
+            self.current.col_limit_y = None;
+            return;
+        }
+
+        // Binary-search the tightest column height ceiling `h` in `[16.0, natural_h]` that keeps
+        // all children on the same page within `cols` columns.
+        let mut lo = 16.0_f32;
+        let mut hi = (natural_end_y - start_y).max(16.0);
+        for _ in 0..8 {
+            let mid = (lo + hi) * 0.5;
+            self.restore(base_snap.clone());
+            self.current.col_count = cols;
+            self.current.col_gap_pt = gap;
+            self.current.col_rule = rule.clone();
+            self.current.col_index = 0;
+            self.current.col_used_max_index = 0;
+            self.current.col_top_y = start_y;
+            self.current.col_max_y = start_y;
+            self.current.col_limit_y = Some(start_y + mid);
+            for &cid in &b.children {
+                self.layout_box(cid, indent_pt);
+            }
+            if self.completed.len() == start_pages {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+
+        // Final commit pass at the converged balanced column ceiling `hi`.
+        self.restore(base_snap);
+        self.current.col_count = cols;
+        self.current.col_gap_pt = gap;
+        self.current.col_rule = rule;
+        self.current.col_index = 0;
+        self.current.col_used_max_index = 0;
+        self.current.col_top_y = start_y;
+        self.current.col_max_y = start_y;
+        self.current.col_limit_y = Some(start_y + hi + 1.0);
+        for &cid in &b.children {
+            self.layout_box(cid, indent_pt);
+        }
+        self.current.mark_col_progress();
+        self.current.emit_column_rules();
+        self.current.cursor_y = self.current.col_max_y.max(self.current.cursor_y);
+        self.current.col_count = 1;
+        self.current.col_index = 0;
+        self.current.col_used_max_index = 0;
+        self.current.col_rule = None;
+        self.current.col_limit_y = None;
+    }
+
+    /// Place a `float: left | right` box into an offscreen sub-layout, position it at the
+    /// column edge starting at `cursor_y`, and record its exclusion zone for text wraparound.
+    fn place_inline_float(&mut self, b: &LayoutBox, indent_pt: f32, is_right: bool) {
+        let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+        let col_w = (self.effective_content_w() - indent_pt).max(72.0);
+        let default_w = (col_w * 0.40).clamp(64.0, (col_w * 0.65).max(64.0));
+        let explicit_w = b
+            .style
+            .inline_size
+            .to_pt(fs, 12.0, Some(col_w))
+            .or_else(|| {
+                b.style
+                    .max_inline_size
+                    .and_then(|m| m.to_pt(fs, 12.0, Some(col_w)))
+            });
+        let float_w = explicit_w
+            .unwrap_or(default_w)
+            .clamp(36.0, (col_w - 36.0).max(36.0));
+
+        let saved_items = std::mem::take(&mut self.current.items);
+        let saved_has_content = self.current.has_content;
+        let fill = b
+            .style
+            .background_color
+            .as_deref()
+            .and_then(parse_css_paint_color);
+        let stroke = if b.style.border_width.block_start > 0.0 {
+            let sc = b
+                .style
+                .border_color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or_else(|| PaintColor::rgb(180, 188, 200));
+            Some((sc, b.style.border_width.block_start.clamp(0.5, 4.0)))
+        } else {
+            None
+        };
+        let pad_top = b
+            .style
+            .padding
+            .block_start
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(if fill.is_some() || stroke.is_some() {
+                6.0
+            } else {
+                0.0
+            })
+            .max(0.0);
+        let pad_bot = b
+            .style
+            .padding
+            .block_end
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(pad_top)
+            .max(0.0);
+        let pad_h = b
+            .style
+            .padding
+            .inline_start
+            .to_pt(fs, 12.0, Some(float_w))
+            .unwrap_or(if fill.is_some() || stroke.is_some() {
+                6.0
+            } else {
+                0.0
+            })
+            .max(0.0);
+
+        let mut cur_y = pad_top;
+        self.render_subtree_in_column(b.id, pad_h, (float_w - pad_h * 2.0).max(24.0), &mut cur_y);
+        let mut items = std::mem::replace(&mut self.current.items, saved_items);
+        self.current.has_content = saved_has_content;
+        let height_pt = (cur_y + pad_bot).max(12.0);
+        if fill.is_some() || b.style.background_image.is_some() || stroke.is_some() {
+            let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+                b.style.border_radii_pt
+            } else {
+                [b.style.border_radius_pt; 4]
+            };
+            let chrome = make_box_chrome_items(
+                RectPt {
+                    x: 0.0,
+                    y: 0.0,
+                    w: float_w,
+                    h: height_pt,
+                },
+                radii,
+                fill,
+                b.style.background_image.as_deref(),
+                stroke,
+                b.style.border_style,
+            );
+            for (off, item) in chrome.into_iter().enumerate() {
+                items.insert(
+                    off,
+                    TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item,
+                    },
+                );
+            }
+        }
+
+        if height_pt > self.current.remaining_h() && self.current.has_content {
+            self.advance_column_or_page();
+        }
+        let top_y = self.current.cursor_y;
+        let float_x = if is_right {
+            self.current.content_x() + self.effective_content_w() - float_w
+        } else {
+            self.current.content_x() + indent_pt
+        };
+        shift_draw_items_xy(&mut items, float_x, top_y);
+        self.current.items.extend(items);
+        self.current.inline_floats.push(ActiveInlineFloat {
+            is_right,
+            width_pt: float_w + 10.0,
+            top_y,
+            bottom_y: top_y + height_pt + 6.0,
+        });
+        self.current.has_content = true;
+    }
+
+    /// Place a `position: absolute | fixed` box out of normal flow relative to the current
+    /// page content area using `top`/`right`/`bottom`/`left` offsets.
+    fn layout_positioned_absolute(&mut self, b: &LayoutBox) {
+        let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+        let cb_x = self.current.page_content_x();
+        let cb_y = self.current.content_y();
+        let cb_w = self.current.page_content_w();
+        let cb_h = self.current.content_h();
+
+        let box_w = b
+            .style
+            .inline_size
+            .to_pt(fs, 12.0, Some(cb_w))
+            .or_else(|| {
+                b.style
+                    .max_inline_size
+                    .and_then(|m| m.to_pt(fs, 12.0, Some(cb_w)))
+            })
+            .unwrap_or_else(|| (cb_w * 0.45).clamp(48.0, cb_w))
+            .clamp(24.0, cb_w);
+
+        let saved_items = std::mem::take(&mut self.current.items);
+        let saved_has_content = self.current.has_content;
+        let fill = b
+            .style
+            .background_color
+            .as_deref()
+            .and_then(parse_css_paint_color);
+        let stroke = if b.style.border_width.block_start > 0.0 {
+            let sc = b
+                .style
+                .border_color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or_else(|| PaintColor::rgb(180, 188, 200));
+            Some((sc, b.style.border_width.block_start.clamp(0.5, 4.0)))
+        } else {
+            None
+        };
+        let pad_top = b
+            .style
+            .padding
+            .block_start
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let pad_bot = b
+            .style
+            .padding
+            .block_end
+            .to_pt(fs, 12.0, None)
+            .unwrap_or(pad_top)
+            .max(0.0);
+        let pad_h = b
+            .style
+            .padding
+            .inline_start
+            .to_pt(fs, 12.0, Some(box_w))
+            .unwrap_or(0.0)
+            .max(0.0);
+
+        let mut cur_y = pad_top;
+        self.render_subtree_in_column(b.id, pad_h, (box_w - pad_h * 2.0).max(16.0), &mut cur_y);
+        let mut items = std::mem::replace(&mut self.current.items, saved_items);
+        self.current.has_content = saved_has_content;
+
+        let explicit_h = b.style.block_size.to_pt(fs, 12.0, Some(cb_h));
+        let box_h = explicit_h.unwrap_or(cur_y + pad_bot).max(12.0);
+        if fill.is_some() || b.style.background_image.is_some() || stroke.is_some() {
+            let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+                b.style.border_radii_pt
+            } else {
+                [b.style.border_radius_pt; 4]
+            };
+            let chrome = make_box_chrome_items(
+                RectPt {
+                    x: 0.0,
+                    y: 0.0,
+                    w: box_w,
+                    h: box_h,
+                },
+                radii,
+                fill,
+                b.style.background_image.as_deref(),
+                stroke,
+                b.style.border_style,
+            );
+            for (off, item) in chrome.into_iter().enumerate() {
+                items.insert(
+                    off,
+                    TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item,
+                    },
+                );
+            }
+        }
+
+        let abs_x = if let Some(l) = b
+            .style
+            .inset_left
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_w)))
+        {
+            cb_x + l
+        } else if let Some(r) = b
+            .style
+            .inset_right
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_w)))
+        {
+            cb_x + cb_w - r - box_w
+        } else {
+            self.current.content_x()
+        };
+        let abs_y = if let Some(t) = b
+            .style
+            .inset_top
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_h)))
+        {
+            cb_y + t
+        } else if let Some(bt) = b
+            .style
+            .inset_bottom
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_h)))
+        {
+            cb_y + cb_h - bt - box_h
+        } else {
+            self.current.cursor_y
+        };
+        shift_draw_items_xy(&mut items, abs_x, abs_y);
+        self.current.items.extend(items);
+        self.current.has_content = true;
     }
 
     fn prepare_page_float(&mut self, b: &LayoutBox) -> PreparedPageFloat {

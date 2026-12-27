@@ -19,12 +19,12 @@ use crate::{
 
 use super::{
     types::{
-        AlignItemsStyle, BoxDecorationBreak, BreakInside, BreakValue, ColumnSpan, ComputedStyle,
-        Display, FlexDirectionStyle, FlexWrapStyle, FloatValue, FootnoteDisplay, FootnotePolicy,
-        HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
-        PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign,
-        TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim,
-        TextWrap, WritingMode,
+        AlignItemsStyle, BorderStyle, BoxDecorationBreak, BreakInside, BreakValue, ClearValue,
+        ColumnFill, ColumnSpan, ComputedStyle, Display, FlexDirectionStyle, FlexWrapStyle,
+        FloatValue, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
+        JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim, PhysicalEdges, PositionValue,
+        PseudoStyles, RubyAlign, RubyPosition, StyledTree, TextAlign, TextAlignLast, TextAutospace,
+        TextCombineUpright, TextOrientation, TextSpacingTrim, TextWrap, WritingMode,
     },
     ua_print_stylesheet,
 };
@@ -991,8 +991,14 @@ fn apply_property(
             }
         }
 
-        // Border widths, radius, and colors
+        // Border widths, style, radius, and colors
         "border" => {
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+                if bs == BorderStyle::None {
+                    style.border_width = LogicalEdges::uniform(0.0);
+                }
+            }
             if let Some(pt) = parse_border_width_pt(trimmed, fs, root_fs) {
                 style.border_width = LogicalEdges::uniform(pt);
             }
@@ -1000,12 +1006,76 @@ fn apply_property(
                 style.border_color = Some(col);
             }
         }
+        "border-style"
+        | "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style" => {
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+            }
+        }
         "border-radius" => {
-            if let Some(first) = trimmed.split_ascii_whitespace().next()
-                && let Some(pt) =
-                    parse_length_percentage(first).and_then(|l| l.to_pt(fs, root_fs, None))
+            let vals: Vec<f32> = trimmed
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .filter_map(|t| parse_length_percentage(t)?.to_pt(fs, root_fs, None))
+                .map(|v| v.max(0.0))
+                .collect();
+            let radii = match vals.as_slice() {
+                [a] => [*a, *a, *a, *a],
+                [a, b] => [*a, *b, *a, *b],
+                [a, b, c] => [*a, *b, *c, *b],
+                [a, b, c, d, ..] => [*a, *b, *c, *d],
+                [] => style.border_radii_pt,
+            };
+            style.border_radii_pt = radii;
+            style.border_radius_pt = radii.into_iter().fold(0.0_f32, f32::max);
+        }
+        "border-top-left-radius" => {
+            if let Some(pt) = trimmed
+                .split_ascii_whitespace()
+                .next()
+                .and_then(parse_length_percentage)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
             {
-                style.border_radius_pt = pt.max(0.0);
+                style.border_radii_pt[0] = pt.max(0.0);
+                style.border_radius_pt = style.border_radii_pt.into_iter().fold(0.0_f32, f32::max);
+            }
+        }
+        "border-top-right-radius" => {
+            if let Some(pt) = trimmed
+                .split_ascii_whitespace()
+                .next()
+                .and_then(parse_length_percentage)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+            {
+                style.border_radii_pt[1] = pt.max(0.0);
+                style.border_radius_pt = style.border_radii_pt.into_iter().fold(0.0_f32, f32::max);
+            }
+        }
+        "border-bottom-right-radius" => {
+            if let Some(pt) = trimmed
+                .split_ascii_whitespace()
+                .next()
+                .and_then(parse_length_percentage)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+            {
+                style.border_radii_pt[2] = pt.max(0.0);
+                style.border_radius_pt = style.border_radii_pt.into_iter().fold(0.0_f32, f32::max);
+            }
+        }
+        "border-bottom-left-radius" => {
+            if let Some(pt) = trimmed
+                .split_ascii_whitespace()
+                .next()
+                .and_then(parse_length_percentage)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+            {
+                style.border_radii_pt[3] = pt.max(0.0);
+                style.border_radius_pt = style.border_radii_pt.into_iter().fold(0.0_f32, f32::max);
             }
         }
         "border-color" => {
@@ -1052,12 +1122,25 @@ fn apply_property(
             style.background_color =
                 (!matches!(lower.as_str(), "none" | "transparent")).then(|| trimmed.to_owned());
         }
+        "background-image" => {
+            let lower = trimmed.to_ascii_lowercase();
+            style.background_image =
+                (!matches!(lower.as_str(), "none" | "")).then(|| trimmed.to_owned());
+        }
         "background" => {
             let lower = trimmed.to_ascii_lowercase();
             if matches!(lower.as_str(), "none" | "transparent") {
                 style.background_color = None;
-            } else if let Some(col) = extract_color_token(trimmed) {
-                style.background_color = Some(col);
+                style.background_image = None;
+            } else {
+                if lower.contains("linear-gradient(") || lower.contains("url(") {
+                    style.background_image = Some(trimmed.to_owned());
+                }
+                if !lower.starts_with("linear-gradient(")
+                    && let Some(col) = extract_color_token(trimmed)
+                {
+                    style.background_color = Some(col);
+                }
             }
         }
         "border-width" => {
@@ -1074,6 +1157,9 @@ fn apply_property(
             }
         }
         "border-block-start" => {
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+            }
             if let Some(pt) = parse_border_width_pt(trimmed, fs, root_fs) {
                 style.border_width.block_start = pt;
             }
@@ -1082,6 +1168,9 @@ fn apply_property(
             }
         }
         "border-block-end" => {
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+            }
             if let Some(pt) = parse_border_width_pt(trimmed, fs, root_fs) {
                 style.border_width.block_end = pt;
             }
@@ -1090,6 +1179,9 @@ fn apply_property(
             }
         }
         "border-inline-start" => {
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+            }
             if let Some(pt) = parse_border_width_pt(trimmed, fs, root_fs) {
                 style.border_width.inline_start = pt;
             }
@@ -1101,6 +1193,9 @@ fn apply_property(
             }
         }
         "border-inline-end" => {
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+            }
             if let Some(pt) = parse_border_width_pt(trimmed, fs, root_fs) {
                 style.border_width.inline_end = pt;
             }
@@ -1110,6 +1205,9 @@ fn apply_property(
         }
         "border-top" | "border-right" | "border-bottom" | "border-left" => {
             let side = &name["border-".len()..];
+            if let Some(bs) = extract_border_style_token(trimmed) {
+                style.border_style = bs;
+            }
             if let Some(pt) = parse_border_width_pt(trimmed, fs, root_fs) {
                 set_physical_edge(wm, &mut style.border_width, side, pt);
             }
@@ -1171,6 +1269,14 @@ fn apply_property(
                 _ => FloatValue::None,
             };
         }
+        "clear" => {
+            style.clear = match trimmed.to_ascii_lowercase().as_str() {
+                "left" | "inline-start" => ClearValue::Left,
+                "right" | "inline-end" => ClearValue::Right,
+                "both" => ClearValue::Both,
+                _ => ClearValue::None,
+            };
+        }
         "position" => {
             let lower = trimmed.to_ascii_lowercase();
             if let Some(rest) = lower.strip_prefix("running(")
@@ -1189,6 +1295,18 @@ fn apply_property(
                     "sticky" => PositionValue::Sticky,
                     _ => PositionValue::Static,
                 };
+            }
+        }
+        "top" => style.inset_top = parse_length_percentage(trimmed),
+        "right" => style.inset_right = parse_length_percentage(trimmed),
+        "bottom" => style.inset_bottom = parse_length_percentage(trimmed),
+        "left" => style.inset_left = parse_length_percentage(trimmed),
+        "inset" => {
+            if let Some([t, r, b, l]) = parse_box_shorthand_4(trimmed) {
+                style.inset_top = Some(t);
+                style.inset_right = Some(r);
+                style.inset_bottom = Some(b);
+                style.inset_left = Some(l);
             }
         }
         "string-set" => style.string_set = parse_string_set(trimmed),
@@ -1230,6 +1348,12 @@ fn apply_property(
         }
         "column-rule" => {
             style.column_rule = (!trimmed.eq_ignore_ascii_case("none")).then(|| trimmed.to_owned());
+        }
+        "column-fill" => {
+            style.column_fill = match trimmed.to_ascii_lowercase().as_str() {
+                "balance" | "balance-all" => ColumnFill::Balance,
+                _ => ColumnFill::Auto,
+            };
         }
         "column-span" => {
             style.column_span = match trimmed.to_ascii_lowercase().as_str() {
@@ -1424,4 +1548,18 @@ fn apply_font_variant_tokens(
         }
     }
     *target = canonicalize_features(target);
+}
+
+fn extract_border_style_token(raw: &str) -> Option<BorderStyle> {
+    for tok in raw.split_ascii_whitespace() {
+        match tok.to_ascii_lowercase().as_str() {
+            "solid" => return Some(BorderStyle::Solid),
+            "dashed" => return Some(BorderStyle::Dashed),
+            "dotted" => return Some(BorderStyle::Dotted),
+            "double" => return Some(BorderStyle::Double),
+            "none" | "hidden" => return Some(BorderStyle::None),
+            _ => {}
+        }
+    }
+    None
 }

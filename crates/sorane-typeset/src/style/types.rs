@@ -350,6 +350,46 @@ pub enum FloatValue {
     InlineEnd,
 }
 
+/// CSS `border-style` keyword.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum BorderStyle {
+    /// Continuous solid stroke (`solid`, default).
+    #[default]
+    Solid,
+    /// Dashed stroke (`dashed`).
+    Dashed,
+    /// Dotted stroke (`dotted`).
+    Dotted,
+    /// Twin parallel stroke (`double`).
+    Double,
+    /// Suppress border stroke (`none` / `hidden`).
+    None,
+}
+
+/// CSS `clear` value for clearing left/right inline floats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ClearValue {
+    /// Do not clear floats (`none`).
+    #[default]
+    None,
+    /// Clear left floats (`left` / `inline-start`).
+    Left,
+    /// Clear right floats (`right` / `inline-end`).
+    Right,
+    /// Clear both left and right floats (`both`).
+    Both,
+}
+
+/// CSS Multi-column `column-fill` mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ColumnFill {
+    /// Fill columns sequentially (`auto`).
+    #[default]
+    Auto,
+    /// Balance content heights evenly across columns (`balance`).
+    Balance,
+}
+
 /// CSS `position` property value including GCPM `running(<ident>)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub enum PositionValue {
@@ -630,6 +670,16 @@ pub struct ComputedStyle {
     pub position: PositionValue,
     /// Float / footnote placement.
     pub float: FloatValue,
+    /// Float clearing (`clear: none | left | right | both`).
+    pub clear: ClearValue,
+    /// Positioning offsets (`top`, `right`, `bottom`, `left` / `inset`).
+    pub inset_top: Option<LengthPercentage>,
+    /// Physical `right` offset for positioned elements.
+    pub inset_right: Option<LengthPercentage>,
+    /// Physical `bottom` offset for positioned elements.
+    pub inset_bottom: Option<LengthPercentage>,
+    /// Physical `left` offset for positioned elements.
+    pub inset_left: Option<LengthPercentage>,
     /// GCPM `string-set` captures.
     pub string_set: Vec<StringSetEntry>,
     /// CSS `counter-reset` operations.
@@ -652,6 +702,8 @@ pub struct ComputedStyle {
     pub column_rule: Option<String>,
     /// Multi-column span behavior (`column-span`).
     pub column_span: ColumnSpan,
+    /// Multi-column fill strategy (`column-fill: auto | balance`).
+    pub column_fill: ColumnFill,
     /// GCPM footnote display mode (`footnote-display`).
     pub footnote_display: FootnoteDisplay,
     /// GCPM footnote placement policy (`footnote-policy`).
@@ -674,12 +726,18 @@ pub struct ComputedStyle {
     pub justify_content: JustifyContentStyle,
     /// Background color literal (`background-color` / `background`).
     pub background_color: Option<String>,
+    /// Optional CSS `background-image` (`linear-gradient(...)` or `url(...)`).
+    pub background_image: Option<String>,
     /// Border color literal (`border-color` / `border`).
     pub border_color: Option<String>,
+    /// Border stroke style (`solid`, `dashed`, `dotted`, `double`, `none`).
+    pub border_style: BorderStyle,
     /// Logical inline-start accent border color (`border-inline-start` / `border-left`).
     pub border_inline_start_color: Option<String>,
     /// Uniform corner radius in points (`border-radius`).
     pub border_radius_pt: f32,
+    /// Per-corner radii `[top_left, top_right, bottom_right, bottom_left]` in points (`pt`).
+    pub border_radii_pt: [f32; 4],
     /// Additional horizontal/vertical glyph tracking in points (`letter-spacing`).
     pub letter_spacing_pt: f32,
     /// Text underline decoration (`text-decoration: underline`).
@@ -744,6 +802,11 @@ impl Default for ComputedStyle {
             widows: 2,
             position: PositionValue::Static,
             float: FloatValue::None,
+            clear: ClearValue::None,
+            inset_top: None,
+            inset_right: None,
+            inset_bottom: None,
+            inset_left: None,
             string_set: Vec::new(),
             counter_reset: Vec::new(),
             counter_set: Vec::new(),
@@ -755,6 +818,7 @@ impl Default for ComputedStyle {
             column_gap_pt: None,
             column_rule: None,
             column_span: ColumnSpan::None,
+            column_fill: ColumnFill::Auto,
             footnote_display: FootnoteDisplay::Block,
             footnote_policy: FootnotePolicy::Auto,
             flex_direction: FlexDirectionStyle::Row,
@@ -766,9 +830,12 @@ impl Default for ComputedStyle {
             align_items: AlignItemsStyle::Stretch,
             justify_content: JustifyContentStyle::Start,
             background_color: None,
+            background_image: None,
             border_color: None,
+            border_style: BorderStyle::Solid,
             border_inline_start_color: None,
             border_radius_pt: 0.0,
+            border_radii_pt: [0.0; 4],
             letter_spacing_pt: 0.0,
             text_decoration_underline: false,
             text_decoration_line_through: false,

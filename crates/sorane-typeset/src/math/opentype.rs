@@ -111,6 +111,71 @@ pub struct MathGlyphVariant {
     pub advance_measurement_em: f32,
 }
 
+/// Corner selector for OpenType `MATH` staircase kerning (`MathKernInfoRecord`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MathKernCorner {
+    /// Top-right corner of a glyph (typically a base before a superscript).
+    TopRight,
+    /// Top-left corner of a glyph (typically a subscript after a base).
+    TopLeft,
+    /// Bottom-right corner of a glyph (typically a base before a subscript).
+    BottomRight,
+    /// Bottom-left corner of a glyph (typically a superscript after a base).
+    BottomLeft,
+}
+
+/// Staircase kerning function from an OpenType `MathKern` subtable (normalized in `em` units).
+///
+/// OpenType stores `N` ascending `correction_heights_em` and `N + 1` corresponding
+/// `kern_values_em`. Negative values tuck the script closer to the base.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MathKernTable {
+    /// Ascending vertical correction height thresholds (`em`).
+    pub correction_heights_em: Vec<f32>,
+    /// Horizontal kerning adjustments (`em`), length `correction_heights_em.len() + 1`.
+    pub kern_values_em: Vec<f32>,
+}
+
+impl MathKernTable {
+    /// Evaluate the staircase kern value (`em`) at `correction_height_em`.
+    pub fn evaluate(&self, correction_height_em: f32) -> f32 {
+        if self.kern_values_em.is_empty() {
+            return 0.0;
+        }
+        for (i, &h) in self.correction_heights_em.iter().enumerate() {
+            if correction_height_em < h {
+                return self.kern_values_em[i];
+            }
+        }
+        *self.kern_values_em.last().unwrap_or(&0.0)
+    }
+}
+
+/// Per-glyph corner staircase kerning tables from `MathKernInfoRecord`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MathGlyphKern {
+    /// Top-right corner kerning table.
+    pub top_right: Option<MathKernTable>,
+    /// Top-left corner kerning table.
+    pub top_left: Option<MathKernTable>,
+    /// Bottom-right corner kerning table.
+    pub bottom_right: Option<MathKernTable>,
+    /// Bottom-left corner kerning table.
+    pub bottom_left: Option<MathKernTable>,
+}
+
+impl MathGlyphKern {
+    /// Look up the staircase table for a specific corner.
+    pub fn corner(&self, corner: MathKernCorner) -> Option<&MathKernTable> {
+        match corner {
+            MathKernCorner::TopRight => self.top_right.as_ref(),
+            MathKernCorner::TopLeft => self.top_left.as_ref(),
+            MathKernCorner::BottomRight => self.bottom_right.as_ref(),
+            MathKernCorner::BottomLeft => self.bottom_left.as_ref(),
+        }
+    }
+}
+
 /// Parsed OpenType `MATH` v1.0 table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenTypeMathTable {
@@ -120,6 +185,8 @@ pub struct OpenTypeMathTable {
     pub italics_correction: HashMap<u16, f32>,
     /// Per-glyph horizontal top accent attachment positions (`em`).
     pub top_accent_attachment: HashMap<u16, f32>,
+    /// Per-glyph 4-corner staircase kerning tables (`MathKernInfoTable`).
+    pub math_kerns: HashMap<u16, MathGlyphKern>,
     /// Minimum overlap between assembled glyph construction parts (`em`).
     pub min_connector_overlap_em: f32,
     /// Vertical growing variants keyed by base glyph ID.
@@ -144,10 +211,10 @@ impl OpenTypeMathTable {
         let variants_off = read_u16(data, 8)? as usize;
 
         let constants = parse_constants(data, const_off, units_per_em)?;
-        let (italics_correction, top_accent_attachment) = if glyph_info_off > 0 {
+        let (italics_correction, top_accent_attachment, math_kerns) = if glyph_info_off > 0 {
             parse_glyph_info(data, glyph_info_off, units_per_em).unwrap_or_default()
         } else {
-            (HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), HashMap::new())
         };
         let (min_connector_overlap_em, vert_variants, horiz_variants) = if variants_off > 0 {
             parse_variants(data, variants_off, units_per_em).unwrap_or_default()
@@ -159,6 +226,7 @@ impl OpenTypeMathTable {
             constants,
             italics_correction,
             top_accent_attachment,
+            math_kerns,
             min_connector_overlap_em,
             vert_variants,
             horiz_variants,
@@ -179,6 +247,19 @@ impl OpenTypeMathTable {
     /// Look up per-glyph top accent horizontal attachment coordinate in em units.
     pub fn top_accent_attachment_em(&self, glyph_id: u16) -> Option<f32> {
         self.top_accent_attachment.get(&glyph_id).copied()
+    }
+
+    /// Evaluate per-glyph staircase math kerning (`em`) for `corner` at `correction_height_em`.
+    pub fn math_kern_em(
+        &self,
+        glyph_id: u16,
+        corner: MathKernCorner,
+        correction_height_em: f32,
+    ) -> Option<f32> {
+        self.math_kerns
+            .get(&glyph_id)
+            .and_then(|g| g.corner(corner))
+            .map(|tbl| tbl.evaluate(correction_height_em))
     }
 
     /// Return ordered vertical glyph variants for `glyph_id`.
@@ -571,13 +652,70 @@ fn parse_math_value_map(data: &[u8], table_off: usize, upem: f32) -> HashMap<u16
     map
 }
 
-fn parse_glyph_info(
-    data: &[u8],
-    base: usize,
-    upem: f32,
-) -> Option<(HashMap<u16, f32>, HashMap<u16, f32>)> {
+fn parse_math_kern_table(data: &[u8], off: usize, upem: f32) -> Option<MathKernTable> {
+    let height_count = read_u16(data, off)? as usize;
+    let mut correction_heights_em = Vec::with_capacity(height_count);
+    for i in 0..height_count {
+        correction_heights_em.push(read_math_val_em(data, off + 2 + i * 4, upem)?);
+    }
+    let kern_base = off + 2 + height_count * 4;
+    let mut kern_values_em = Vec::with_capacity(height_count + 1);
+    for i in 0..=height_count {
+        kern_values_em.push(read_math_val_em(data, kern_base + i * 4, upem)?);
+    }
+    Some(MathKernTable {
+        correction_heights_em,
+        kern_values_em,
+    })
+}
+
+fn parse_math_kern_info(data: &[u8], table_off: usize, upem: f32) -> HashMap<u16, MathGlyphKern> {
+    let mut map = HashMap::new();
+    let (Some(cov_rel), Some(count)) = (read_u16(data, table_off), read_u16(data, table_off + 2))
+    else {
+        return map;
+    };
+    if cov_rel == 0 || count == 0 {
+        return map;
+    }
+    let glyphs = parse_coverage_glyphs(data, table_off + usize::from(cov_rel));
+    let lim = usize::from(count).min(glyphs.len());
+    for (i, &gid) in glyphs.iter().take(lim).enumerate() {
+        let rec_off = table_off + 4 + i * 8;
+        let read_corner = |delta: usize| -> Option<MathKernTable> {
+            let rel = read_u16(data, rec_off + delta)? as usize;
+            if rel == 0 {
+                return None;
+            }
+            parse_math_kern_table(data, table_off + rel, upem)
+        };
+        let entry = MathGlyphKern {
+            top_right: read_corner(0),
+            top_left: read_corner(2),
+            bottom_right: read_corner(4),
+            bottom_left: read_corner(6),
+        };
+        if entry.top_right.is_some()
+            || entry.top_left.is_some()
+            || entry.bottom_right.is_some()
+            || entry.bottom_left.is_some()
+        {
+            map.insert(gid, entry);
+        }
+    }
+    map
+}
+
+type GlyphInfoMaps = (
+    HashMap<u16, f32>,
+    HashMap<u16, f32>,
+    HashMap<u16, MathGlyphKern>,
+);
+
+fn parse_glyph_info(data: &[u8], base: usize, upem: f32) -> Option<GlyphInfoMaps> {
     let italics_rel = read_u16(data, base)? as usize;
     let accent_rel = read_u16(data, base + 2)? as usize;
+    let kern_rel = read_u16(data, base + 6).unwrap_or(0) as usize;
     let italics = if italics_rel > 0 {
         parse_math_value_map(data, base + italics_rel, upem)
     } else {
@@ -588,7 +726,12 @@ fn parse_glyph_info(
     } else {
         HashMap::new()
     };
-    Some((italics, accents))
+    let kerns = if kern_rel > 0 {
+        parse_math_kern_info(data, base + kern_rel, upem)
+    } else {
+        HashMap::new()
+    };
+    Some((italics, accents, kerns))
 }
 
 type VariantsMap = HashMap<u16, Vec<MathGlyphVariant>>;
