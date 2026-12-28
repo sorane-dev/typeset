@@ -19,6 +19,7 @@ struct EmbeddedStrip {
 
 struct Cell {
     lines: Vec<VerticalShapedLine>,
+    langs: Vec<Vec<Option<String>>>,
     segments: Vec<(std::ops::Range<usize>, TableCellTag)>,
     extras: Vec<EmbeddedStrip>,
 }
@@ -257,6 +258,7 @@ impl Paginator<'_> {
         let mut cells = Vec::new();
         for (column, ids) in sides.into_iter().enumerate() {
             let mut lines = Vec::new();
+            let mut langs = Vec::new();
             let mut segments = Vec::new();
             let mut extras = Vec::new();
             let mut row = first_row;
@@ -298,6 +300,7 @@ impl Paginator<'_> {
                         length,
                         max_strip_w,
                         &mut lines,
+                        &mut langs,
                         &mut extras,
                     );
                 }
@@ -309,11 +312,13 @@ impl Paginator<'_> {
                         has_ruby: false,
                         footnote_calls: Vec::new(),
                     });
+                    langs.push(Vec::new());
                 }
                 segments.push((before..lines.len(), tag));
             }
             cells.push(Cell {
                 lines,
+                langs,
                 segments,
                 extras,
             });
@@ -340,6 +345,7 @@ impl Paginator<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shape_comparison_block(
         &mut self,
         block: BoxId,
@@ -347,6 +353,7 @@ impl Paginator<'_> {
         length: f32,
         max_strip_w: f32,
         lines: &mut Vec<VerticalShapedLine>,
+        langs: &mut Vec<Vec<Option<String>>>,
         extras: &mut Vec<EmbeddedStrip>,
     ) {
         let kind = self.tree.get(block).kind.clone();
@@ -362,6 +369,7 @@ impl Paginator<'_> {
                         has_ruby: false,
                         footnote_calls: Vec::new(),
                     });
+                    langs.push(Vec::new());
                     extras.push(strip);
                 }
                 return;
@@ -377,12 +385,15 @@ impl Paginator<'_> {
                         has_ruby: false,
                         footnote_calls: Vec::new(),
                     });
+                    langs.push(Vec::new());
                     extras.push(strip);
                 }
                 return;
             }
             _ => {}
         }
+
+        let block_lang = self.tree.get(block).style.lang.clone();
 
         // If a block container wraps embedded Replaced/Table children, split around them so
         // surrounding text stays vertical while embedded elements occupy their own strips.
@@ -392,51 +403,82 @@ impl Paginator<'_> {
             .any(|&c| matches!(self.tree.get(c).kind, BoxKind::Replaced(_) | BoxKind::Table));
         if has_direct_embedded {
             let mut pending_items = Vec::new();
+            let mut pending_langs = Vec::new();
             for child in children {
                 if matches!(
                     self.tree.get(child).kind,
                     BoxKind::Replaced(_) | BoxKind::Table
                 ) {
                     if !pending_items.is_empty() {
-                        self.flush_comparison_vertical_items(block, &pending_items, length, lines);
+                        self.flush_comparison_vertical_items(
+                            block,
+                            &pending_items,
+                            &pending_langs,
+                            length,
+                            lines,
+                            langs,
+                        );
                         pending_items.clear();
+                        pending_langs.clear();
                     }
-                    self.shape_comparison_block(child, header, length, max_strip_w, lines, extras);
+                    self.shape_comparison_block(
+                        child,
+                        header,
+                        length,
+                        max_strip_w,
+                        lines,
+                        langs,
+                        extras,
+                    );
                 } else {
                     self.collect_vertical_items(
                         child,
                         &mut pending_items,
+                        &mut pending_langs,
                         &VerticalStyleCtx {
                             bold: header,
+                            lang: block_lang.clone(),
                             ..Default::default()
                         },
                     );
                 }
             }
             if !pending_items.is_empty() {
-                self.flush_comparison_vertical_items(block, &pending_items, length, lines);
+                self.flush_comparison_vertical_items(
+                    block,
+                    &pending_items,
+                    &pending_langs,
+                    length,
+                    lines,
+                    langs,
+                );
             }
             return;
         }
 
         let mut items = Vec::new();
+        let mut item_langs = Vec::new();
         self.collect_vertical_items(
             block,
             &mut items,
+            &mut item_langs,
             &VerticalStyleCtx {
                 bold: header,
+                lang: block_lang,
                 ..Default::default()
             },
         );
-        self.flush_comparison_vertical_items(block, &items, length, lines);
+        self.flush_comparison_vertical_items(block, &items, &item_langs, length, lines, langs);
     }
 
     fn flush_comparison_vertical_items(
         &self,
         style_box: BoxId,
         items: &[VerticalInlineItem],
+        item_langs: &[Option<String>],
         length: f32,
         lines: &mut Vec<VerticalShapedLine>,
+        langs: &mut Vec<Vec<Option<String>>>,
     ) {
         let style = &self.tree.get(style_box).style;
         let start = style
@@ -450,8 +492,9 @@ impl Paginator<'_> {
             .and_then(|v| v.to_pt(style.font_size_pt, 12., Some(length)))
             .unwrap_or(0.)
             .max(-start);
-        let mut paragraph = layout_vertical_with_spacing(
+        let (mut paragraph, p_langs) = layout_vertical_with_spacing_and_langs(
             items,
+            item_langs,
             length - start,
             style.into(),
             HangingPunctuation::None,
@@ -486,6 +529,7 @@ impl Paginator<'_> {
             l.inline_size_pt += start;
         }
         lines.extend(paragraph);
+        langs.extend(p_langs);
     }
 
     fn render_embedded_replaced_strip(
@@ -744,6 +788,7 @@ impl Paginator<'_> {
             side,
             Cell {
                 lines,
+                langs,
                 segments,
                 extras,
             },
@@ -818,7 +863,13 @@ impl Paginator<'_> {
                             },
                         });
                     }
-                    self.emit_vertical_lines_paginated(fragment, &tag, offset + PAD);
+                    self.emit_vertical_lines_paginated(
+                        fragment,
+                        Some(&langs[start..end]),
+                        None,
+                        &tag,
+                        offset + PAD,
+                    );
                 }
             }
             let inner_h = (half - 2.0 * PAD).max(1.0);

@@ -89,6 +89,8 @@ CSS & PDF options:
       --no-tagged                   Disable Tagged PDF (/StructTreeRoot)
       --no-links                    Disable clickable PDF link annotations
       --pdf-standard default|pdf-a2b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1
+      --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4)
+      --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4 /OutputIntents
   -h, --help                        Print this help message
   -V, --version                     Print version
 ";
@@ -319,6 +321,39 @@ where
             "--pdf-standard" => {
                 let val = next_value(&mut args, "--pdf-standard")?;
                 cfg.pdf.standard = parse_pdf_standard(&val)?;
+            }
+            "--cmyk-profile" => {
+                const MAX_CMYK_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
+                let path_str = next_value(&mut args, "--cmyk-profile")?;
+                let file = fs::File::open(&path_str)
+                    .map_err(|e| format!("failed to open --cmyk-profile {path_str:?}: {e}"))?;
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("failed to stat --cmyk-profile {path_str:?}: {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("--cmyk-profile {path_str:?} is not a regular file"));
+                }
+                if meta.len() > MAX_CMYK_PROFILE_BYTES {
+                    return Err(format!(
+                        "--cmyk-profile {path_str:?} exceeds 16 MiB limit ({} bytes)",
+                        meta.len()
+                    ));
+                }
+                let mut buf = Vec::new();
+                file.take(MAX_CMYK_PROFILE_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("failed to read --cmyk-profile {path_str:?}: {e}"))?;
+                if buf.len() as u64 > MAX_CMYK_PROFILE_BYTES {
+                    return Err(format!("--cmyk-profile {path_str:?} exceeds 16 MiB limit"));
+                }
+                cfg.pdf.cmyk_profile = Some(buf);
+            }
+            "--output-intent-name" => {
+                let val = next_value(&mut args, "--output-intent-name")?;
+                if val.trim().is_empty() {
+                    return Err("--output-intent-name must not be empty".to_owned());
+                }
+                cfg.pdf.output_intent_name = Some(val);
             }
             other => return Err(format!("unknown option: {other}\n\n{USAGE}")),
         }

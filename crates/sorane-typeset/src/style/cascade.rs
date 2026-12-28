@@ -669,6 +669,7 @@ fn apply_property(
                 "table-row" => Display::TableRow,
                 "table-cell" => Display::TableCell,
                 "table-caption" => Display::TableCaption,
+                "table-column-group" | "table-column" => Display::Inline,
                 "flex" | "inline-flex" => Display::Flex,
                 "grid" | "inline-grid" => Display::Grid,
                 "ruby" => Display::Ruby,
@@ -677,6 +678,15 @@ fn apply_property(
                 "none" => Display::None,
                 _ => style.display,
             };
+        }
+        "caption-side" => {
+            let side = match trimmed.to_ascii_lowercase().as_str() {
+                "bottom" | "block-end" => "bottom",
+                _ => "top",
+            };
+            style
+                .custom_properties
+                .insert("--sorane-caption-side".to_owned(), side.to_owned());
         }
         "text-orientation" => {
             style.text_orientation = match trimmed.to_ascii_lowercase().as_str() {

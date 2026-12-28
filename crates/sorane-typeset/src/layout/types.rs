@@ -411,7 +411,6 @@ pub(super) struct PreparedPageFloat {
 /// Visual decoration descriptor for a container box that may fragment across pages or columns.
 #[derive(Debug, Clone)]
 pub(super) struct ContainerChromeSpec {
-    pub(super) tag: SemanticTag,
     pub(super) fill: Option<PaintColor>,
     pub(super) background_image: Option<String>,
     pub(super) stroke: Option<(PaintColor, f32)>,

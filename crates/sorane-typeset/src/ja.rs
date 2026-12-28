@@ -140,6 +140,9 @@ fn is_transformed_upright(ch: char) -> bool {
             | '〙'
             | '〚'
             | '〛'
+            | '〝'
+            | '〞'
+            | '〟'
             | '、'
             | '。'
             | '，'
@@ -213,7 +216,7 @@ pub fn is_inseparable_pair(prev: char, next: char) -> bool {
     matches!(prev, '０'..='９') && matches!(next, '０'..='９')
         || matches!(
             (prev, next),
-            ('…', '…') | ('‥', '‥') | ('―', '―') | ('—', '—')
+            ('…', '…') | ('‥', '‥') | ('―', '―') | ('—', '—') | ('〳', '〵') | ('〴', '〵')
         )
 }
 
@@ -304,15 +307,13 @@ pub enum JlreqCharClass {
 /// Classify `ch` into a simplified [`JlreqCharClass`].
 pub fn classify_jlreq(ch: char) -> JlreqCharClass {
     match ch {
-        '「' | '『' | '（' | '［' | '｛' | '〈' | '《' | '【' | '〔' | '〖' | '〘' | '〚' => {
-            JlreqCharClass::OpeningBracket
-        }
-        '」' | '』' | '）' | '］' | '｝' | '〉' | '》' | '】' | '〕' | '〗' | '〙' | '〛' => {
-            JlreqCharClass::ClosingBracket
-        }
+        '「' | '『' | '（' | '［' | '｛' | '〈' | '《' | '【' | '〔' | '〖' | '〘' | '〚'
+        | '〝' => JlreqCharClass::OpeningBracket,
+        '」' | '』' | '）' | '］' | '｝' | '〉' | '》' | '】' | '〕' | '〗' | '〙' | '〛'
+        | '〟' | '〞' => JlreqCharClass::ClosingBracket,
         '、' | '。' | '，' | '．' => JlreqCharClass::CommaPeriod,
         '・' | '：' | '；' => JlreqCharClass::MiddleDot,
-        '々' | 'ー' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => JlreqCharClass::FullwidthIdeograph,
+        '々' | '〻' | 'ー' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => JlreqCharClass::FullwidthIdeograph,
         _ => {
             let cp = ch as u32;
             if matches!(
@@ -358,7 +359,7 @@ pub fn is_jlreq_opening_bracket(ch: char) -> bool {
 /// ruby-em units per JLREQ §3.3.3.
 ///
 /// - Hiragana / Katakana / prolonged sound mark `'ー'`: `1.0` ruby-em (0.5 base-em)
-/// - CJK ideographs / `'々'`: `0.5` ruby-em (0.25 base-em)
+/// - CJK ideographs / `'々'` / `'〻'`: `0.5` ruby-em (0.25 base-em)
 /// - Punctuation, brackets, Latin, whitespace, etc.: `0.0` (no overhang)
 pub fn ruby_overhang_limit_ruby_em(ch: char) -> f32 {
     let cp = ch as u32;
@@ -372,7 +373,7 @@ pub fn ruby_overhang_limit_ruby_em(ch: char) -> f32 {
     if matches!(
         cp,
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF
-    ) || ch == '々'
+    ) || matches!(ch, '々' | '〻')
     {
         return 0.5;
     }

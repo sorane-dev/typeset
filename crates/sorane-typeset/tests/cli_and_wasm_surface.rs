@@ -459,4 +459,102 @@ mod cli_tests {
 
         let _ = fs::remove_dir_all(&out_dir);
     }
+
+    #[test]
+    fn cli_pdfx4_flags_emit_output_intent_and_validate_profile() {
+        let out_dir = temp_dir("pdfx4");
+        let html_path = out_dir.join("proof.html");
+        let icc_path = out_dir.join("cmyk.icc");
+        let pdf_path = out_dir.join("proof.pdf");
+        let oversized_path = out_dir.join("oversized.icc");
+
+        fs::write(
+            &html_path,
+            r#"<!doctype html><html lang="en"><head><style>
+              @page { size: A5; margin: 15mm; }
+              p { color: device-cmyk(0.1, 0.2, 0.0, 0.8); }
+            </style></head><body><h1>PDF/X-4 Proof</h1><p>CLI prepress output.</p></body></html>"#,
+        )
+        .unwrap();
+
+        let mut icc = vec![0u8; 128];
+        icc[0..4].copy_from_slice(&128u32.to_be_bytes());
+        icc[8] = 2;
+        icc[9] = 0x10;
+        icc[12..16].copy_from_slice(b"prtr");
+        icc[16..20].copy_from_slice(b"CMYK");
+        icc[20..24].copy_from_slice(b"XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        fs::write(&icc_path, &icc).unwrap();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"));
+        push_test_font_args(&mut cmd);
+        let ok = cmd
+            .args([
+                "--title",
+                "CLI PDF/X-4 Proof",
+                "--lang",
+                "en",
+                "--pdf-standard",
+                "pdf-x4",
+                "--cmyk-profile",
+            ])
+            .arg(&icc_path)
+            .args(["--output-intent-name", "Japan Color 2001 Coated", "-o"])
+            .arg(&pdf_path)
+            .arg(&html_path)
+            .output()
+            .expect("run sorane-typeset CLI");
+        assert!(
+            ok.status.success(),
+            "PDF/X-4 CLI failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let pdf_bytes = fs::read(&pdf_path).unwrap();
+        assert!(
+            pdf_bytes
+                .windows(b"/GTS_PDFX".len())
+                .any(|w| w == b"/GTS_PDFX"),
+            "expected /GTS_PDFX in CLI PDF/X-4 output"
+        );
+        assert!(
+            pdf_bytes
+                .windows(b"Japan Color 2001 Coated".len())
+                .any(|w| w == b"Japan Color 2001 Coated"),
+            "expected output intent name in CLI PDF/X-4 output"
+        );
+
+        // Missing profile must fail cleanly.
+        let mut missing_cmd = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"));
+        push_test_font_args(&mut missing_cmd);
+        let missing = missing_cmd
+            .args(["--pdf-standard", "pdf-x4", "--cmyk-profile"])
+            .arg(out_dir.join("does-not-exist.icc"))
+            .arg(&html_path)
+            .output()
+            .expect("run CLI with missing profile");
+        assert!(!missing.status.success());
+
+        // Oversized (> 16 MiB) profile must fail cleanly using a sparse file.
+        let f = fs::File::create(&oversized_path).unwrap();
+        f.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        let mut over_cmd = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"));
+        push_test_font_args(&mut over_cmd);
+        let over = over_cmd
+            .args(["--pdf-standard", "pdf-x4", "--cmyk-profile"])
+            .arg(&oversized_path)
+            .arg(&html_path)
+            .output()
+            .expect("run CLI with oversized profile");
+        assert!(!over.status.success());
+        assert!(
+            String::from_utf8_lossy(&over.stderr).contains("16 MiB")
+                || String::from_utf8_lossy(&over.stderr).contains("limit"),
+            "unexpected oversized error: {}",
+            String::from_utf8_lossy(&over.stderr)
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
 }

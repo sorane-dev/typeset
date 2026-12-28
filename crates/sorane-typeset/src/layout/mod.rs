@@ -836,7 +836,7 @@ impl<'a> Paginator<'a> {
                 }
                 if let Some((ref bar_color, bar_w)) = frame.spec.accent_bar {
                     self.current.items.push(TaggedDrawItem {
-                        tag: frame.spec.tag.clone(),
+                        tag: SemanticTag::Artifact,
                         item: DrawItem::Line {
                             x1: x + bar_w * 0.5,
                             y1: *start_y,
@@ -916,7 +916,7 @@ impl<'a> Paginator<'a> {
                         *start_x - bar_w * 0.5
                     };
                     self.current.items.push(TaggedDrawItem {
-                        tag: frame.spec.tag.clone(),
+                        tag: SemanticTag::Artifact,
                         item: DrawItem::Line {
                             x1: bar_x,
                             y1: y,
@@ -2172,10 +2172,10 @@ impl<'a> Paginator<'a> {
                     }
                 }
                 "blockquote" => {
-                    self.layout_chrome_container(b, SemanticTag::BlockQuote, indent_pt, true);
+                    self.layout_chrome_container(b, indent_pt, true);
                 }
                 "aside" | "details" => {
-                    self.layout_chrome_container(b, SemanticTag::Section, indent_pt, false);
+                    self.layout_chrome_container(b, indent_pt, false);
                 }
                 "p" | "dt" | "dd" | "figcaption" | "summary" => {
                     let is_dt = tag == "dt";

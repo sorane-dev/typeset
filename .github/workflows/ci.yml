@@ -179,3 +179,72 @@ jobs:
           export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap}"
           cargo build --locked --release -p sorane-typeset --features cli --bin sorane-typeset
           scripts/check-binary-paths.sh target/release/sorane-typeset
+
+  pdf-standards-audit:
+    name: PDF standards audit (veraPDF + PDF/X-4)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Use Ubuntu archives for fonts and Java
+        run: |
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo tee /etc/apt/apt.conf.d/99-sorane-archives >/dev/null <<'EOF'
+          Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";
+          Dir::Etc::sourceparts "-";
+          EOF
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install deterministic test fonts and Java runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-ipafont-gothic unzip
+          if ! command -v java >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends openjdk-21-jre-headless
+          fi
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "pdf-standards"
+      - name: Cache veraPDF CLI
+        id: cache-verapdf
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/verapdf
+          key: verapdf-cli-${{ runner.os }}-v1
+      - name: Install veraPDF CLI
+        if: steps.cache-verapdf.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/verapdf-installer.zip" https://software.verapdf.org/releases/verapdf-installer.zip
+          unzip -q "$tmp/verapdf-installer.zip" -d "$tmp/extract"
+          cat > "$tmp/auto-install.xml" <<EOF
+          <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+          <AutomatedInstallation langpack="eng">
+            <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+            <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+              <installpath>${HOME}/.local/verapdf</installpath>
+            </com.izforge.izpack.panels.target.TargetPanel>
+            <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select">
+              <pack index="0" name="veraPDF GUI" selected="false"/>
+              <pack index="1" name="veraPDF Mac and *nix Scripts" selected="true"/>
+              <pack index="2" name="veraPDF Corpus and Validation Model" selected="false"/>
+              <pack index="3" name="veraPDF Documentation" selected="false"/>
+              <pack index="4" name="veraPDF Sample Plugins" selected="false"/>
+            </com.izforge.izpack.panels.packs.PacksPanel>
+            <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+            <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+          mkdir -p "$HOME/.local/verapdf"
+          installer_dir="$(find "$tmp/extract" -maxdepth 2 -name "verapdf-install" -printf '%h\n' | head -n 1)"
+          "$installer_dir/verapdf-install" "$tmp/auto-install.xml"
+      - name: Build CLI and verify PDF/A-2b, PDF/A-4, PDF/UA-1, and PDF/X-4
+        run: |
+          cargo build --locked -p sorane-typeset --features cli --bin sorane-typeset
+          VERAPDF_BIN="$HOME/.local/verapdf/verapdf" scripts/verify-pdf-standards.sh --require-verapdf
+

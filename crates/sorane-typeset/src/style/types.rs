@@ -338,6 +338,16 @@ impl Display {
     }
 }
 
+/// Placement side for table `<caption>` elements (`caption-side`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum CaptionSide {
+    /// Place caption above the table (`top` / `block-start`).
+    #[default]
+    Top,
+    /// Place caption below the table (`bottom` / `block-end`).
+    Bottom,
+}
+
 /// Fragmentation break control for `break-before` and `break-after`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum BreakValue {
@@ -923,6 +933,19 @@ impl Default for ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Return the resolved `caption-side` placement (inherited via internal `--sorane-caption-side`).
+    pub fn caption_side(&self) -> CaptionSide {
+        match self
+            .custom_properties
+            .get("--sorane-caption-side")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("bottom" | "block-end") => CaptionSide::Bottom,
+            _ => CaptionSide::Top,
+        }
+    }
+
     /// Merge `font-variant-*` and `font-feature-settings` into a canonical OpenType feature list
     /// where explicit `font-feature-settings` takes precedence per CSS Fonts Level 3/4.
     pub fn resolved_font_features(&self) -> Vec<OpenTypeFeature> {

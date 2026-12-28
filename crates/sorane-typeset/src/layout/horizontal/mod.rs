@@ -1028,7 +1028,6 @@ impl Paginator<'_> {
         let frame_start_y = self.current.cursor_y;
         self.push_container_frame(
             ContainerChromeSpec {
-                tag: SemanticTag::Code,
                 fill: Some(fill),
                 background_image: b.style.background_image.clone(),
                 stroke: Some((stroke_color, stroke_w)),
@@ -1071,7 +1070,6 @@ impl Paginator<'_> {
     pub(super) fn layout_chrome_container(
         &mut self,
         b: &LayoutBox,
-        tag: SemanticTag,
         indent_pt: f32,
         is_quote: bool,
     ) {
@@ -1182,7 +1180,6 @@ impl Paginator<'_> {
         self.right_inset_pt = saved_right.max(box_right_offset + pad_right);
         self.push_container_frame(
             ContainerChromeSpec {
-                tag,
                 fill: Some(bg_fill),
                 background_image: b.style.background_image.clone(),
                 stroke: outer_stroke,
@@ -1309,7 +1306,6 @@ impl Paginator<'_> {
         self.right_inset_pt = saved_right.max(box_right_offset + pad_right);
         self.push_container_frame(
             ContainerChromeSpec {
-                tag: SemanticTag::Artifact,
                 fill,
                 background_image: b.style.background_image.clone(),
                 stroke,
