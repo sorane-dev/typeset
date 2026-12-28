@@ -24,12 +24,12 @@ use crate::{
     font::FontBundle,
     inline::{
         HorizontalTextPolicy, InlineLayoutOptions, InlineSpan, PaintColor, layout_inline_spans,
-        layout_inline_spans_with_policy, parse_css_paint_color,
+        parse_css_paint_color,
     },
     style::{
         BorderStyle, BreakInside, BreakValue, ClearValue, ColumnFill, ColumnSpan, FloatValue,
-        MarginBoxDecorations, PageMasterSet, PositionValue, ResolvedPageMaster, TextAlign,
-        VerticalAlign, WritingMode,
+        FootnoteDisplay, MarginBoxDecorations, PageMasterSet, PositionValue, ResolvedPageMaster,
+        TextAlign, VerticalAlign, WritingMode,
     },
 };
 
@@ -123,6 +123,8 @@ struct ActivePage {
     inline_floats: Vec<ActiveInlineFloat>,
     sidenote_next_y_left: f32,
     sidenote_next_y_right: f32,
+    sidenote_top_next_right_x: f32,
+    sidenote_top_next_left_x: f32,
     has_content: bool,
 }
 
@@ -196,11 +198,6 @@ impl ActivePage {
                 },
             });
         }
-    }
-
-    fn footnote_area_chrome_h(&self) -> f32 {
-        let area = self.master.resolved_footnote_area();
-        area.margin_top_pt + area.border_top_width_pt + area.padding_top_pt
     }
 
     fn remaining_h(&self) -> f32 {
@@ -307,19 +304,77 @@ impl ActivePage {
         let unit = self.page_content_w() / f32::from(n);
         ((natural / unit - 0.0001).ceil().max(1.)) * unit
     }
-    fn push_footnote(&mut self, note: PreparedFootnote) {
-        if self.footnotes.is_empty() {
-            self.footnote_area_h += self.footnote_area_chrome_h();
-        } else if !self
-            .footnotes
-            .iter()
-            .any(|existing| existing.stream == note.stream)
-        {
-            let area = self.master.resolved_footnote_area();
-            self.footnote_area_h += 4.0 + area.border_top_width_pt + area.padding_top_pt;
+    fn footnote_can_inline(note: &PreparedFootnote, content_w: f32) -> bool {
+        if note.lines.len() != 1 {
+            return false;
         }
-        self.footnote_area_h += note.height_pt;
+        match note.display {
+            FootnoteDisplay::Inline => true,
+            FootnoteDisplay::Compact => note.inline_width_pt <= content_w * 0.5,
+            FootnoteDisplay::Block => false,
+        }
+    }
+
+    fn compute_footnote_area_height_with(&self, extras: &[&PreparedFootnote]) -> f32 {
+        let total_notes = self.footnotes.len() + extras.len();
+        if total_notes == 0 {
+            return 0.0;
+        }
+        let area = self.master.resolved_footnote_area();
+        let content_w = self.page_content_w();
+        let mut grouped: BTreeMap<Option<String>, Vec<&PreparedFootnote>> = BTreeMap::new();
+        for note in &self.footnotes {
+            grouped.entry(note.stream.clone()).or_default().push(note);
+        }
+        for note in extras {
+            grouped.entry(note.stream.clone()).or_default().push(note);
+        }
+        let mut total_h = area.margin_top_pt;
+        const INLINE_GAP: f32 = 12.0;
+        for (group_idx, (_stream, group_notes)) in grouped.into_iter().enumerate() {
+            if group_idx > 0 {
+                total_h += 4.0;
+            }
+            total_h += area.border_top_width_pt + area.padding_top_pt;
+            let mut row_x = 0.0_f32;
+            let mut row_h = 0.0_f32;
+            let mut in_inline_row = false;
+            for note in group_notes {
+                let can_inline = Self::footnote_can_inline(note, content_w);
+                if can_inline {
+                    let nw = note.inline_width_pt.min(content_w);
+                    let line_h = note.lines.first().map_or(0.0, |l| l.line_height_pt);
+                    if in_inline_row && row_x + INLINE_GAP + nw <= content_w {
+                        row_x += INLINE_GAP + nw;
+                        row_h = row_h.max(line_h);
+                    } else {
+                        if in_inline_row {
+                            total_h += row_h + 2.0;
+                        }
+                        row_x = nw;
+                        row_h = line_h;
+                        in_inline_row = true;
+                    }
+                } else {
+                    if in_inline_row {
+                        total_h += row_h + 2.0;
+                        row_x = 0.0;
+                        row_h = 0.0;
+                        in_inline_row = false;
+                    }
+                    total_h += note.height_pt;
+                }
+            }
+            if in_inline_row {
+                total_h += row_h + 2.0;
+            }
+        }
+        total_h
+    }
+
+    fn push_footnote(&mut self, note: PreparedFootnote) {
         self.footnotes.push(note);
+        self.footnote_area_h = self.compute_footnote_area_height_with(&[]);
         self.has_content = true;
     }
 
@@ -354,6 +409,7 @@ impl ActivePage {
                 grouped.entry(note.stream.clone()).or_default().push(note);
             }
             let mut y = area_top_y;
+            const INLINE_GAP: f32 = 12.0;
             for (group_idx, (_stream, group_notes)) in grouped.into_iter().enumerate() {
                 if group_idx > 0 {
                     y += 4.0;
@@ -377,21 +433,63 @@ impl ActivePage {
                     });
                 }
                 y += area.border_top_width_pt + area.padding_top_pt;
+                let mut row_x = 0.0_f32;
+                let mut row_h = 0.0_f32;
+                let mut in_inline_row = false;
                 for note in group_notes {
-                    for line in &note.lines {
+                    let can_inline = Self::footnote_can_inline(note, content_w);
+                    if can_inline {
+                        let nw = note.inline_width_pt.min(content_w);
+                        let line = &note.lines[0];
+                        let x_origin = if in_inline_row && row_x + INLINE_GAP + nw <= content_w {
+                            let xo = content_x + row_x + INLINE_GAP;
+                            row_x += INLINE_GAP + nw;
+                            row_h = row_h.max(line.line_height_pt);
+                            xo
+                        } else {
+                            if in_inline_row {
+                                y += row_h + 2.0;
+                            }
+                            row_x = nw;
+                            row_h = line.line_height_pt;
+                            in_inline_row = true;
+                            content_x
+                        };
                         let baseline_y = y + line.ascent_pt;
                         for run in &line.runs {
                             push_decorated_run(
                                 &mut self.items,
                                 run,
-                                content_x,
+                                x_origin,
                                 baseline_y,
                                 &SemanticTag::Footnote,
                             );
                         }
-                        y += line.line_height_pt;
+                    } else {
+                        if in_inline_row {
+                            y += row_h + 2.0;
+                            row_x = 0.0;
+                            row_h = 0.0;
+                            in_inline_row = false;
+                        }
+                        for line in &note.lines {
+                            let baseline_y = y + line.ascent_pt;
+                            for run in &line.runs {
+                                push_decorated_run(
+                                    &mut self.items,
+                                    run,
+                                    content_x,
+                                    baseline_y,
+                                    &SemanticTag::Footnote,
+                                );
+                            }
+                            y += line.line_height_pt;
+                        }
+                        y += 2.0;
                     }
-                    y += 2.0;
+                }
+                if in_inline_row {
+                    y += row_h + 2.0;
                 }
             }
         }
@@ -469,6 +567,8 @@ struct Paginator<'a> {
     in_avoid_retry: bool,
     layout_depth: usize,
     pub(in crate::layout) inline_collect_depth: usize,
+    pub(in crate::layout) quote_depth: usize,
+    pub(in crate::layout) shaping: std::cell::RefCell<crate::font::ShapingSession<'a>>,
 }
 
 #[derive(Clone)]
@@ -510,10 +610,12 @@ impl<'a> Paginator<'a> {
         let vertical_lr = doc.reading_progression == WritingMode::VerticalLr;
         let master = doc.page_masters.resolve(None, 1, false, rtl_progression);
         let cursor_y = master.margin_pt.top;
+        let sidenote_top_next_right_x = master.size.width_pt - master.margin_pt.right;
+        let sidenote_top_next_left_x = master.margin_pt.left;
         let cursor_x = if vertical_lr {
-            master.margin_pt.left
+            sidenote_top_next_left_x
         } else {
-            master.size.width_pt - master.margin_pt.right
+            sidenote_top_next_right_x
         };
         let counter_styles = CounterStyleRegistry::from_rules(&doc.stylesheet.counter_styles);
         #[cfg(feature = "svg")]
@@ -560,6 +662,8 @@ impl<'a> Paginator<'a> {
                 inline_floats: Vec::new(),
                 sidenote_next_y_left: cursor_y,
                 sidenote_next_y_right: cursor_y,
+                sidenote_top_next_right_x,
+                sidenote_top_next_left_x,
                 has_content: false,
             },
             running_strings: BTreeMap::new(),
@@ -593,6 +697,8 @@ impl<'a> Paginator<'a> {
             in_avoid_retry: false,
             layout_depth: 0,
             inline_collect_depth: 0,
+            quote_depth: 0,
+            shaping: std::cell::RefCell::new(fonts.shaping_session()),
         }
     }
 
@@ -1019,6 +1125,8 @@ impl<'a> Paginator<'a> {
                 )
             })
             .collect();
+        let sidenote_top_next_right_x = next_master.size.width_pt - next_master.margin_pt.right;
+        let sidenote_top_next_left_x = next_master.margin_pt.left;
         let prev = std::mem::replace(
             &mut self.current,
             ActivePage {
@@ -1052,6 +1160,8 @@ impl<'a> Paginator<'a> {
                 inline_floats: Vec::new(),
                 sidenote_next_y_left: next_y,
                 sidenote_next_y_right: next_y,
+                sidenote_top_next_right_x,
+                sidenote_top_next_left_x,
                 has_content: false,
             },
         );
@@ -1102,14 +1212,8 @@ impl<'a> Paginator<'a> {
             let max_fn_h = self.current.content_h() * 0.6;
             let pending = std::mem::take(&mut self.deferred_footnotes);
             for note in pending {
-                let extra = if self.current.footnotes.is_empty() {
-                    self.current.footnote_area_chrome_h() + note.height_pt
-                } else {
-                    note.height_pt
-                };
-                if !self.current.footnotes.is_empty()
-                    && self.current.footnote_area_h + extra > max_fn_h
-                {
+                let next_h = self.current.compute_footnote_area_height_with(&[&note]);
+                if !self.current.footnotes.is_empty() && next_h > max_fn_h {
                     self.deferred_footnotes.push(note);
                 } else {
                     self.current.push_footnote(note);
@@ -1170,6 +1274,8 @@ impl<'a> Paginator<'a> {
             self.current.col_max_y = master.margin_pt.top;
             self.current.sidenote_next_y_left = master.margin_pt.top;
             self.current.sidenote_next_y_right = master.margin_pt.top;
+            self.current.sidenote_top_next_right_x = master.size.width_pt - master.margin_pt.right;
+            self.current.sidenote_top_next_left_x = master.margin_pt.left;
             self.current.island_x = None;
             self.current.master = master;
             self.current.cursor_x = self.current.vertical_start_x();
@@ -1213,6 +1319,8 @@ impl<'a> Paginator<'a> {
             self.current.col_max_y = master.margin_pt.top;
             self.current.sidenote_next_y_left = master.margin_pt.top;
             self.current.sidenote_next_y_right = master.margin_pt.top;
+            self.current.sidenote_top_next_right_x = master.size.width_pt - master.margin_pt.right;
+            self.current.sidenote_top_next_left_x = master.margin_pt.left;
             self.current.island_x = None;
             self.current.master = master;
             self.current.cursor_x = self.current.vertical_start_x();
@@ -1433,7 +1541,7 @@ impl<'a> Paginator<'a> {
         for ((_sort_key, term), group) in grouped {
             let max_w = (self.effective_content_w() - indent_pt).max(48.0);
             let spans = build_entry_spans(&term, &group.direct_refs, false);
-            let lines = layout_inline_spans_with_policy(
+            let lines = crate::inline::layout_inline_spans_with_policy_session(
                 &spans,
                 max_w,
                 InlineLayoutOptions {
@@ -1443,7 +1551,7 @@ impl<'a> Paginator<'a> {
                     first_line_indent_pt: 0.0,
                 },
                 policy,
-                self.fonts,
+                &mut self.shaping.borrow_mut(),
             );
             self.emit_lines_paginated(
                 &lines,
@@ -1458,7 +1566,7 @@ impl<'a> Paginator<'a> {
                 let sub_indent = indent_pt + 14.0;
                 let sub_max_w = (self.effective_content_w() - sub_indent).max(48.0);
                 let sub_spans = build_entry_spans(subterm, sub_refs, false);
-                let sub_lines = layout_inline_spans_with_policy(
+                let sub_lines = crate::inline::layout_inline_spans_with_policy_session(
                     &sub_spans,
                     sub_max_w,
                     InlineLayoutOptions {
@@ -1468,7 +1576,7 @@ impl<'a> Paginator<'a> {
                         first_line_indent_pt: 0.0,
                     },
                     policy,
-                    self.fonts,
+                    &mut self.shaping.borrow_mut(),
                 );
                 self.emit_lines_paginated(
                     &sub_lines,
@@ -1622,6 +1730,81 @@ impl<'a> Paginator<'a> {
         self.counter_state.leave_depth(self_depth);
     }
 
+    pub(in crate::layout) fn resolve_generated_quote_text(
+        &mut self,
+        b: &LayoutBox,
+        quote_depth: &mut usize,
+    ) -> Option<String> {
+        let raw = b
+            .style
+            .custom_properties
+            .get("--sorane-content-raw")?
+            .clone();
+        let pairs = b.style.quotes();
+        let mut out = String::new();
+        let mut parser = cssparser::Parser::new(&raw);
+        while !parser.is_exhausted() {
+            let Ok(tok) = parser.next().cloned() else {
+                break;
+            };
+            match tok {
+                cssparser::Token::QuotedString(s) => out.push_str(&s),
+                cssparser::Token::Ident(id) => match id.to_ascii_lowercase().as_str() {
+                    "open-quote" => {
+                        if !pairs.is_empty() {
+                            let idx = (*quote_depth).min(pairs.len() - 1);
+                            out.push_str(&pairs[idx].0);
+                        }
+                        *quote_depth += 1;
+                    }
+                    "close-quote" => {
+                        *quote_depth = quote_depth.saturating_sub(1);
+                        if !pairs.is_empty() {
+                            let idx = (*quote_depth).min(pairs.len() - 1);
+                            out.push_str(&pairs[idx].1);
+                        }
+                    }
+                    "no-open-quote" => {
+                        *quote_depth += 1;
+                    }
+                    "no-close-quote" => {
+                        *quote_depth = quote_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                },
+                cssparser::Token::Function(name) => {
+                    let mut buf = String::new();
+                    buf.push_str(&name);
+                    buf.push('(');
+                    let _ = parser.parse_nested_block(|nested| {
+                        while let Ok(nt) = nested.next() {
+                            match nt {
+                                cssparser::Token::QuotedString(s) => {
+                                    buf.push('"');
+                                    buf.push_str(s);
+                                    buf.push('"');
+                                }
+                                cssparser::Token::Ident(s) => buf.push_str(s),
+                                cssparser::Token::Comma => buf.push(','),
+                                cssparser::Token::WhiteSpace(_) => buf.push(' '),
+                                _ => {}
+                            }
+                        }
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                    buf.push(')');
+                    if let crate::css::values::ContentValue::Items(items) =
+                        crate::css::values::parse_content_value(&buf)
+                    {
+                        out.push_str(&self.eval_content_items_text(b, &items, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
     pub(in crate::layout) fn eval_content_items_text(
         &mut self,
         b: &LayoutBox,
@@ -1754,9 +1937,10 @@ impl<'a> Paginator<'a> {
             return;
         }
         self.layout_depth += 1;
-        let b = self.tree.get(box_id).clone();
-        let counter_depth = self.enter_box_counters(&b);
-        self.layout_box_scoped(&b, indent_pt);
+        let tree = self.tree;
+        let b = tree.get(box_id);
+        let counter_depth = self.enter_box_counters(b);
+        self.layout_box_scoped(b, indent_pt);
         self.leave_box_counters(counter_depth);
         self.layout_depth -= 1;
     }
@@ -2242,7 +2426,8 @@ impl<'a> Paginator<'a> {
                                 || b.style.border_width.block_start > 0.0
                                 || b.style.border_width.block_end > 0.0
                                 || b.style.border_width.inline_start > 0.0
-                                || b.style.border_width.inline_end > 0.0;
+                                || b.style.border_width.inline_end > 0.0
+                                || b.style.aspect_ratio().is_some();
                             let has_width_constraint = b.style.inline_size
                                 != LengthPercentage::Auto
                                 || b.style.max_inline_size.is_some();

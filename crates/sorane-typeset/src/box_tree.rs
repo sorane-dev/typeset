@@ -341,11 +341,16 @@ impl BoxBuilder<'_> {
         pseudo_set: &crate::style::PseudoStyles,
         raw_children: &mut Vec<BoxId>,
     ) {
-        let ContentValue::Items(ref items) = gen_style.content else {
-            return;
-        };
-        if items.is_empty() {
-            return;
+        let has_raw_content = gen_style
+            .custom_properties
+            .contains_key("--sorane-content-raw");
+        if !has_raw_content {
+            let ContentValue::Items(ref items) = gen_style.content else {
+                return;
+            };
+            if items.is_empty() {
+                return;
+            }
         }
         let gen_id = self.alloc(LayoutBox {
             id: BoxId(0),

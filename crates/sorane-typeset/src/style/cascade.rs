@@ -704,6 +704,151 @@ fn apply_property(
                 .custom_properties
                 .insert("--sorane-caption-side".to_owned(), side.to_owned());
         }
+        "table-layout" => {
+            let val = match trimmed.to_ascii_lowercase().as_str() {
+                "fixed" => "fixed",
+                _ => "auto",
+            };
+            style
+                .custom_properties
+                .insert("--sorane-table-layout".to_owned(), val.to_owned());
+        }
+        "border-collapse" => {
+            let val = match trimmed.to_ascii_lowercase().as_str() {
+                "collapse" => "collapse",
+                _ => "separate",
+            };
+            style
+                .custom_properties
+                .insert("--sorane-border-collapse".to_owned(), val.to_owned());
+        }
+        "border-spacing" => {
+            let mut vals = Vec::with_capacity(2);
+            for tok in trimmed.split_ascii_whitespace().take(2) {
+                if let Some(pt) =
+                    parse_length_or_math(tok, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None))
+                    && pt.is_finite()
+                {
+                    vals.push(pt.clamp(0.0, 72.0));
+                }
+            }
+            if let Some(&h) = vals.first() {
+                let v = vals.get(1).copied().unwrap_or(h);
+                style.custom_properties.insert(
+                    "--sorane-border-spacing".to_owned(),
+                    format!("{h:.3} {v:.3}"),
+                );
+            }
+        }
+        "vertical-align" => {
+            let val = match trimmed.to_ascii_lowercase().as_str() {
+                "top" | "text-top" => Some("top"),
+                "middle" => Some("middle"),
+                "bottom" | "text-bottom" => Some("bottom"),
+                "baseline" => Some("baseline"),
+                _ => None,
+            };
+            if let Some(v) = val {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-vertical-align".to_owned(), v.to_owned());
+            }
+        }
+        "text-transform" => {
+            let val = match trimmed.to_ascii_lowercase().as_str() {
+                "uppercase" => Some("uppercase"),
+                "lowercase" => Some("lowercase"),
+                "capitalize" => Some("capitalize"),
+                "full-width" => Some("full-width"),
+                "none" => Some("none"),
+                _ => None,
+            };
+            if let Some(v) = val {
+                style
+                    .custom_properties
+                    .insert("--sorane-text-transform".to_owned(), v.to_owned());
+            }
+        }
+        "visibility" => {
+            let val = match trimmed.to_ascii_lowercase().as_str() {
+                "hidden" => Some("hidden"),
+                "collapse" => Some("collapse"),
+                "visible" => Some("visible"),
+                _ => None,
+            };
+            if let Some(v) = val {
+                style
+                    .custom_properties
+                    .insert("--sorane-visibility".to_owned(), v.to_owned());
+            }
+        }
+        "aspect-ratio" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "auto" {
+                style.custom_properties.remove("--sorane-aspect-ratio");
+            } else {
+                let cleaned = lower
+                    .split_ascii_whitespace()
+                    .filter(|t| *t != "auto")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let parsed = if let Some((w_s, h_s)) = cleaned.split_once('/') {
+                    match (w_s.trim().parse::<f32>(), h_s.trim().parse::<f32>()) {
+                        (Ok(w), Ok(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+                            Some(w / h)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    cleaned
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                };
+                if let Some(r) = parsed {
+                    let clamped = r.clamp(0.01, 100.0);
+                    style
+                        .custom_properties
+                        .insert("--sorane-aspect-ratio".to_owned(), format!("{clamped:.6}"));
+                }
+            }
+        }
+        "quotes" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "none" {
+                style
+                    .custom_properties
+                    .insert("--sorane-quotes".to_owned(), "none".to_owned());
+            } else if lower == "auto" {
+                style
+                    .custom_properties
+                    .insert("--sorane-quotes".to_owned(), "auto".to_owned());
+            } else {
+                let mut parser = cssparser::Parser::new(trimmed);
+                let mut strings = Vec::new();
+                while !parser.is_exhausted() && strings.len() < 32 {
+                    match parser.next() {
+                        Ok(cssparser::Token::QuotedString(s)) => strings.push(s.to_string()),
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                if strings.len() >= 2 && strings.len().is_multiple_of(2) {
+                    let pairs: Vec<(String, String)> = strings
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| (c[0].clone(), c[1].clone()))
+                        .collect();
+                    if let Ok(json) = serde_json::to_string(&pairs) {
+                        style
+                            .custom_properties
+                            .insert("--sorane-quotes".to_owned(), json);
+                    }
+                }
+            }
+        }
         "text-orientation" => {
             style.text_orientation = match trimmed.to_ascii_lowercase().as_str() {
                 "upright" => TextOrientation::Upright,
@@ -1292,40 +1437,6 @@ fn apply_property(
                 set_physical_edge(wm, &mut style.border_width, side, pt);
             }
         }
-        "border-collapse" => {
-            let lower = trimmed.to_ascii_lowercase();
-            if matches!(lower.as_str(), "collapse" | "separate") {
-                style
-                    .custom_properties
-                    .insert("--sorane-border-collapse".to_owned(), lower);
-            }
-        }
-        "border-spacing" => {
-            if let Some(pt) =
-                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None))
-                && pt.is_finite()
-                && pt >= 0.0
-            {
-                style
-                    .custom_properties
-                    .insert("--sorane-border-spacing".to_owned(), format!("{pt}"));
-            }
-        }
-        "vertical-align" => {
-            let lower = trimmed.to_ascii_lowercase();
-            let norm = match lower.as_str() {
-                "middle" => Some("middle"),
-                "bottom" | "text-bottom" => Some("bottom"),
-                "baseline" => Some("baseline"),
-                "top" | "text-top" => Some("top"),
-                _ => None,
-            };
-            if let Some(v) = norm {
-                style
-                    .custom_properties
-                    .insert("--sorane-local-vertical-align".to_owned(), v.to_owned());
-            }
-        }
         "overflow-wrap" | "word-wrap" => {
             let lower = trimmed.to_ascii_lowercase();
             let norm = match lower.as_str() {
@@ -1739,7 +1850,29 @@ fn apply_property(
             style.list_style_none = found_none;
             style.list_style_type = found_type;
         }
-        "content" => style.content = parse_content_value(trimmed),
+        "content" => {
+            style.content = parse_content_value(trimmed);
+            let mut parser = cssparser::Parser::new(trimmed);
+            let mut has_quote_kw = false;
+            while let Ok(tok) = parser.next() {
+                if let cssparser::Token::Ident(id) = tok
+                    && matches!(
+                        id.to_ascii_lowercase().as_str(),
+                        "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
+                    )
+                {
+                    has_quote_kw = true;
+                    break;
+                }
+            }
+            if has_quote_kw {
+                style
+                    .custom_properties
+                    .insert("--sorane-content-raw".to_owned(), trimmed.to_owned());
+            } else {
+                style.custom_properties.remove("--sorane-content-raw");
+            }
+        }
         "column-count" => {
             let lower = trimmed.to_ascii_lowercase();
             style.column_count = if lower == "auto" {

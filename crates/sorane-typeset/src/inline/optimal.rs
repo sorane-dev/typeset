@@ -5,7 +5,7 @@
 use icu_segmenter::LineSegmenterBorrowed;
 
 use crate::{
-    font::{FontBundle, FontId},
+    font::FontId,
     ja::{JlreqCharClass, classify_jlreq, vertical_yakumono_kerning_em},
     linebreak::{BreakItem, BreakParams, GlueTier, pt_to_sp, solve_balanced, solve_knuth_plass},
     style::{LineBreak, TextAlign, TextSpacingTrim, TextWrap},
@@ -61,8 +61,9 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
     opts: InlineLayoutOptions,
     policy: HorizontalTextPolicy,
     segmenter: &LineSegmenterBorrowed<'_>,
-    fonts: &FontBundle,
+    session: &mut crate::font::ShapingSession<'_>,
 ) -> Option<Vec<ShapedLine>> {
+    let fonts = session.bundle();
     if spans.iter().any(|s| s.preserve_whitespace) {
         return None;
     }
@@ -307,7 +308,7 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                             sp.mono,
                             fonts,
                         ) {
-                            box_w += measure_run_width(fid, part, sp, fonts);
+                            box_w += measure_run_width(fid, part, sp, session);
                             runs.push((fid, part.to_owned(), sp));
                         }
                     }
@@ -343,7 +344,7 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                             sp.mono,
                         )
                         .unwrap_or(FontId(0));
-                    let hyphen_w = measure_run_width(fid, "-", sp, fonts);
+                    let hyphen_w = measure_run_width(fid, "-", sp, session);
                     push_pair(
                         &mut break_items,
                         &mut item_units,
@@ -369,7 +370,7 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                         sp.mono,
                     )
                     .unwrap_or(FontId(0));
-                let space_w = measure_run_width(fid, " ", sp, fonts).max(sp.font_size_pt * 0.22);
+                let space_w = measure_run_width(fid, " ", sp, session).max(sp.font_size_pt * 0.22);
                 push_pair(
                     &mut break_items,
                     &mut item_units,
@@ -434,13 +435,27 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                 OptUnit::TextRuns { runs } => {
                     for (fid, text, span) in runs {
                         if !text.is_empty() {
-                            pending.push_run(&text, fid, span, fonts, opts.line_height_override);
+                            pending.push_run(
+                                &text,
+                                fid,
+                                span,
+                                session,
+                                opts.line_height_override,
+                                None,
+                            );
                         }
                     }
                 }
                 OptUnit::Space { font_id, span } => {
                     if !pending.is_empty() {
-                        pending.push_run(" ", font_id, span, fonts, opts.line_height_override);
+                        pending.push_run(
+                            " ",
+                            font_id,
+                            span,
+                            session,
+                            opts.line_height_override,
+                            None,
+                        );
                     }
                 }
                 OptUnit::SoftHyphen { .. } => {
@@ -464,9 +479,16 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
         if sl.ended_on_flagged_penalty
             && let Some(Some(OptUnit::SoftHyphen { font_id, span })) = item_units.get_mut(sl.end)
         {
-            pending.push_run("-", *font_id, span, fonts, opts.line_height_override);
+            pending.push_run(
+                "-",
+                *font_id,
+                span,
+                session,
+                opts.line_height_override,
+                None,
+            );
         }
-        lines.push(pending.finish(true, fonts));
+        lines.push(pending.finish(true, session));
     }
 
     super::finalize_horizontal_lines(

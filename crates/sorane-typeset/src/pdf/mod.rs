@@ -7,7 +7,7 @@
 //! `PDF/A-2b` / `PDF/UA-1` conformance validation.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU32},
 };
 
@@ -367,6 +367,8 @@ fn make_tag_group(tag: &SemanticTag, item: &DrawItem, is_ua1: bool) -> TagGroup 
         SemanticTag::TableHeaderCell => TagGroup::new(Tag::TH(TableHeaderScope::Column)),
         SemanticTag::TableDataCell => TagGroup::new(Tag::TD),
         SemanticTag::StructuredTableCell(cell) => table_cell_group(cell),
+        SemanticTag::TableCaption { .. } => TagGroup::new(Tag::Caption),
+        SemanticTag::TableFooterBackground { .. } => TagGroup::new(Tag::Section),
         SemanticTag::Figure { alt } => {
             let alt_opt = if !alt.trim().is_empty() {
                 Some(alt.clone())
@@ -404,37 +406,101 @@ fn table_cell_group(cell: &TableCellTag) -> TagGroup {
     }
 }
 
+struct TaggedTableRow {
+    cells: BTreeMap<usize, TagGroup>,
+    all_col_header: bool,
+}
+
 struct TaggedTable {
     id: usize,
-    rows: BTreeMap<usize, BTreeMap<usize, TagGroup>>,
+    caption: Option<TagGroup>,
+    rows: BTreeMap<usize, TaggedTableRow>,
 }
 
 impl TaggedTable {
     fn new(id: usize) -> Self {
         Self {
             id,
+            caption: None,
             rows: BTreeMap::new(),
         }
     }
 
+    fn push_caption(&mut self, content: Identifier, lang: Option<&str>) {
+        let cap = self
+            .caption
+            .get_or_insert_with(|| TagGroup::new(Tag::Caption));
+        wrap_ident_with_lang(content, lang, cap);
+    }
+
     fn push(&mut self, cell: &TableCellTag, content: Identifier, lang: Option<&str>) {
-        let cell_group = self
-            .rows
-            .entry(cell.row)
-            .or_default()
+        let row = self.rows.entry(cell.row).or_insert_with(|| TaggedTableRow {
+            cells: BTreeMap::new(),
+            all_col_header: true,
+        });
+        row.all_col_header &= cell.header && cell.header_scope == HeaderScope::Column;
+        let cell_group = row
+            .cells
             .entry(cell.column)
             .or_insert_with(|| table_cell_group(cell));
         wrap_ident_with_lang(content, lang, cell_group);
     }
 
-    fn finish(self) -> TagGroup {
+    fn finish(self, footer_rows: &BTreeSet<(usize, usize)>) -> TagGroup {
         let mut table = TagGroup::new(Tag::Table);
-        for cells in self.rows.into_values() {
-            let mut row = TagGroup::new(Tag::TR);
-            for cell in cells.into_values() {
-                row.push(cell);
+        // ISO 32000-1 Table 337 & PDF/UA-1 Clause 7.5 require Caption first inside Table.
+        if let Some(cap) = self.caption {
+            table.push(cap);
+        }
+        let mut thead_rows = Vec::new();
+        let mut tbody_rows = Vec::new();
+        let mut tfoot_rows = Vec::new();
+        let mut in_leading_header = true;
+        for (row_idx, row_data) in self.rows {
+            let mut tr = TagGroup::new(Tag::TR);
+            for cell in row_data.cells.into_values() {
+                tr.push(cell);
             }
-            table.push(row);
+            if footer_rows.contains(&(self.id, row_idx)) {
+                in_leading_header = false;
+                tfoot_rows.push(tr);
+            } else if in_leading_header && row_data.all_col_header {
+                thead_rows.push(tr);
+            } else {
+                in_leading_header = false;
+                tbody_rows.push(tr);
+            }
+        }
+        if tbody_rows.is_empty() && tfoot_rows.is_empty() {
+            for tr in thead_rows {
+                table.push(tr);
+            }
+        } else if !thead_rows.is_empty() || !tfoot_rows.is_empty() {
+            if !thead_rows.is_empty() {
+                let mut thead = TagGroup::new(Tag::THead);
+                for tr in thead_rows {
+                    thead.push(tr);
+                }
+                table.push(thead);
+            }
+            if !tbody_rows.is_empty() {
+                let mut tbody = TagGroup::new(Tag::TBody);
+                for tr in tbody_rows {
+                    tbody.push(tr);
+                }
+                table.push(tbody);
+            }
+            if !tfoot_rows.is_empty() {
+                let mut tfoot = TagGroup::new(Tag::TFoot);
+                for tr in tfoot_rows {
+                    tfoot.push(tr);
+                }
+                table.push(tfoot);
+            }
+        } else {
+            for tr in tbody_rows {
+                table.push(tr);
+            }
         }
         table
     }
@@ -874,6 +940,7 @@ pub fn render_pdf_with_metadata(
     let mut tag_tree = TagTree::new();
     let mut doc_group = TagGroup::new(Tag::Part);
     let mut table_tags: Option<TaggedTable> = None;
+    let mut table_footer_rows: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut list_tags: Option<TaggedList> = None;
     let mut max_heading_level: u8 = 0;
     let mut active_heading: Option<(u8, u8)> = None;
@@ -916,9 +983,17 @@ pub fn render_pdf_with_metadata(
         }
 
         for tagged in &page_frag.items {
+            if let SemanticTag::TableFooterBackground { table, row } = tagged.tag {
+                table_footer_rows.insert((table, row));
+                if matches!(tagged.item, DrawItem::Rect { rect, .. } if rect.w <= 0.0 || rect.h <= 0.0)
+                {
+                    continue;
+                }
+            }
             let is_artifact = matches!(
                 tagged.tag,
                 SemanticTag::Artifact
+                    | SemanticTag::TableFooterBackground { .. }
                     | SemanticTag::StructuredTableCell(TableCellTag { repeated: true, .. })
             );
 
@@ -1194,8 +1269,9 @@ pub fn render_pdf_with_metadata(
                 surface.end_tagged();
                 if !is_artifact && let Some(ident) = ident {
                     let lang_override = run_lang_override(&tagged.item, effective_lang.as_deref());
-                    let cell = match &tagged.tag {
-                        SemanticTag::StructuredTableCell(cell) => Some(cell),
+                    let table_item_id = match &tagged.tag {
+                        SemanticTag::StructuredTableCell(cell) => Some(cell.table),
+                        SemanticTag::TableCaption { table } => Some(*table),
                         _ => None,
                     };
                     let is_list_tag = matches!(
@@ -1203,18 +1279,22 @@ pub fn render_pdf_with_metadata(
                         SemanticTag::ListLabel | SemanticTag::ListBody | SemanticTag::ListItem
                     );
                     if let Some(table) = &table_tags
-                        && cell.is_none_or(|cell| cell.table != table.id)
+                        && table_item_id.is_none_or(|tid| tid != table.id)
                         && let Some(table) = table_tags.take()
                     {
-                        doc_group.push(table.finish());
+                        doc_group.push(table.finish(&table_footer_rows));
                     }
                     if !is_list_tag && let Some(list) = list_tags.take() {
                         doc_group.push(list.finish());
                     }
-                    if let Some(cell) = cell {
+                    if let SemanticTag::StructuredTableCell(cell) = &tagged.tag {
                         table_tags
                             .get_or_insert_with(|| TaggedTable::new(cell.table))
                             .push(cell, ident, lang_override);
+                    } else if let SemanticTag::TableCaption { table } = &tagged.tag {
+                        table_tags
+                            .get_or_insert_with(|| TaggedTable::new(*table))
+                            .push_caption(ident, lang_override);
                     } else if is_list_tag {
                         let list = list_tags.get_or_insert_with(TaggedList::new);
                         match tagged.tag {
@@ -1304,7 +1384,7 @@ pub fn render_pdf_with_metadata(
 
     if effective_tagged {
         if let Some(table) = table_tags {
-            doc_group.push(table.finish());
+            doc_group.push(table.finish(&table_footer_rows));
         }
         if let Some(list) = list_tags {
             doc_group.push(list.finish());

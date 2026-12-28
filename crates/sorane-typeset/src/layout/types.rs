@@ -13,7 +13,7 @@ use crate::{
     font::{FontId, FontVariation, ShapedGlyph},
     inline::{ColorRgba, InlineSpan, PaintColor, ShapedLine, parse_css_paint_color},
     math::{MathBox, MathPathCmd, MathPrimitive},
-    style::{ComputedStyle, FootnotePolicy, PageMarks, PhysicalEdges},
+    style::{ComputedStyle, FootnoteDisplay, FootnotePolicy, PageMarks, PhysicalEdges},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -144,6 +144,19 @@ pub enum SemanticTag {
     TableDataCell,
     /// A cell belonging to a structured table and row.
     StructuredTableCell(TableCellTag),
+    /// Table caption (`<caption>`) associated with a logical table (`Caption` in PDF/UA-1).
+    TableCaption {
+        /// Identity of the logical layout table.
+        table: usize,
+    },
+    /// Decorative background artifact of a non-repeated `<tfoot>` row cell, used by the PDF backend
+    /// to group footer rows into `TFoot` without altering [`TableCellTag`].
+    TableFooterBackground {
+        /// Identity of the logical layout table.
+        table: usize,
+        /// Logical row index in the table.
+        row: usize,
+    },
     /// Figure / diagram / image with optional alternate text.
     Figure {
         /// Alternative text description.
@@ -395,8 +408,10 @@ pub(super) struct PreparedFootnote {
     pub(super) seq: usize,
     pub(super) box_id: BoxId,
     pub(super) stream: Option<String>,
+    pub(super) display: FootnoteDisplay,
     pub(super) policy: FootnotePolicy,
     pub(super) lines: Vec<ShapedLine>,
+    pub(super) inline_width_pt: f32,
     pub(super) height_pt: f32,
 }
 
@@ -1864,6 +1879,10 @@ pub(super) fn push_decorated_run(
                 run.inline_border.clone().map(|c| (c, 0.5)),
             ),
         });
+    }
+
+    if paint.alpha() == 0 {
+        return;
     }
 
     items.push(TaggedDrawItem {

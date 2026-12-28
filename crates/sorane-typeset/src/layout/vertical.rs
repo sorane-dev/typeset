@@ -27,7 +27,7 @@ use super::{
         DecodedImageData, DrawItem, OutlineEntry, PreparedFootnote, RectPt, SemanticTag,
         TaggedDrawItem, collect_plain_text, contains_replaced, decode_image_data_uri,
         detect_raster_dimensions, emit_math_box, make_rect_item, measure_svg_intrinsic_size,
-        resolve_line_height_mult,
+        push_decorated_run, resolve_line_height_mult,
     },
 };
 
@@ -56,6 +56,43 @@ impl VerticalStyleCtx {
         out: &mut Vec<VerticalInlineItem>,
         item_langs: &mut Vec<Option<String>>,
     ) {
+        let is_hidden = b.style.visibility() != crate::style::Visibility::Visible;
+        let color = if is_hidden {
+            ColorRgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            }
+        } else {
+            color
+        };
+        let underline = !is_hidden && self.underline;
+        let line_through = !is_hidden && self.line_through;
+        let inline_bg = (!is_hidden).then_some(self.inline_bg).flatten();
+        let transformed = crate::style::apply_text_transform(text, b.style.text_transform());
+        let text = transformed.as_str();
+        let is_pre_line = b.style.white_space == "pre-line";
+        if is_pre_line && text.contains('\n') {
+            let mut segs = text.split('\n').peekable();
+            while let Some(seg) = segs.next() {
+                if !seg.is_empty() {
+                    let collapsed = seg.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut single = b.clone();
+                    single.style.white_space = "normal".to_owned();
+                    single
+                        .style
+                        .custom_properties
+                        .remove("--sorane-text-transform");
+                    self.push_text(&collapsed, &single, fs, color, out, item_langs);
+                }
+                if segs.peek().is_some() {
+                    out.push(VerticalInlineItem::LineBreak);
+                    item_langs.push(self.lang.clone());
+                }
+            }
+            return;
+        }
         let own_features = b.style.resolved_font_features();
         let eff_features = if own_features.is_empty() {
             &self.font_features
@@ -76,9 +113,9 @@ impl VerticalStyleCtx {
                     color,
                     emphasis: self.emphasis,
                     href: self.href.clone(),
-                    underline: self.underline,
-                    line_through: self.line_through,
-                    inline_bg: self.inline_bg,
+                    underline,
+                    line_through,
+                    inline_bg,
                 }
             } else if !eff_features.is_empty() {
                 VerticalInlineItem::StyledText {
@@ -93,9 +130,9 @@ impl VerticalStyleCtx {
                     emphasis: self.emphasis,
                     href: self.href.clone(),
                     footnote_call: None,
-                    underline: self.underline,
-                    line_through: self.line_through,
-                    inline_bg: self.inline_bg,
+                    underline,
+                    line_through,
+                    inline_bg,
                     letter_spacing_pt: self.letter_spacing_pt,
                 }
             } else {
@@ -110,9 +147,9 @@ impl VerticalStyleCtx {
                     emphasis: self.emphasis,
                     href: self.href.clone(),
                     footnote_call: None,
-                    underline: self.underline,
-                    line_through: self.line_through,
-                    inline_bg: self.inline_bg,
+                    underline,
+                    line_through,
+                    inline_bg,
                     letter_spacing_pt: self.letter_spacing_pt,
                 }
             });
@@ -377,6 +414,7 @@ impl Paginator<'_> {
             lang: b.style.lang.clone(),
             ..Default::default()
         };
+        self.quote_depth = 0;
         let mut items = Vec::new();
         let mut item_langs = Vec::new();
         for &cid in &b.children {
@@ -484,6 +522,7 @@ impl Paginator<'_> {
             lang: b.style.lang.clone(),
             ..Default::default()
         };
+        self.quote_depth = 0;
         self.collect_vertical_items(b.id, &mut items, &mut item_langs, &ctx);
         if items.is_empty() {
             return;
@@ -597,7 +636,8 @@ impl Paginator<'_> {
         item_langs: &mut Vec<Option<String>>,
         ctx: &VerticalStyleCtx,
     ) {
-        let b = self.tree.get(box_id).clone();
+        let tree = self.tree;
+        let b = tree.get(box_id);
         let tag = b.tag.as_deref().unwrap_or("");
         let cur_emph = b
             .style
@@ -683,7 +723,7 @@ impl Paginator<'_> {
             let stream = b.style.footnote_stream.as_deref();
             let seq = self.next_footnote_seq(stream);
             let call_text = self
-                .find_footnote_pseudo_text(&b, PseudoElement::FootnoteCall, seq)
+                .find_footnote_pseudo_text(b, PseudoElement::FootnoteCall, seq)
                 .unwrap_or_else(|| self.default_footnote_call_label(stream, seq));
             out.push(VerticalInlineItem::Text {
                 text: call_text,
@@ -714,18 +754,33 @@ impl Paginator<'_> {
             ref content,
         } = b.kind
         {
-            if matches!(pseudo, PseudoElement::Before | PseudoElement::After)
-                && let ContentValue::Items(ref items) = *content
-            {
-                let text = self.eval_content_items_text(&b, items, None);
-                next_ctx.push_text(
-                    &text,
-                    &b,
-                    b.style.font_size_pt.clamp(6.0, 36.0),
-                    color,
-                    out,
-                    item_langs,
-                );
+            if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
+                let text = if b
+                    .style
+                    .custom_properties
+                    .contains_key("--sorane-content-raw")
+                {
+                    let mut depth = self.quote_depth;
+                    let res = self.resolve_generated_quote_text(b, &mut depth);
+                    self.quote_depth = depth;
+                    res
+                } else if let ContentValue::Items(ref items) = *content {
+                    Some(self.eval_content_items_text(b, items, None))
+                } else {
+                    None
+                };
+                if let Some(t) = text
+                    && !t.is_empty()
+                {
+                    next_ctx.push_text(
+                        &t,
+                        b,
+                        b.style.font_size_pt.clamp(6.0, 36.0),
+                        color,
+                        out,
+                        item_langs,
+                    );
+                }
             }
             return;
         }
@@ -750,7 +805,7 @@ impl Paginator<'_> {
             let text = collect_plain_text(self.tree, box_id);
             next_ctx.push_text(
                 text.trim(),
-                &b,
+                b,
                 b.style.font_size_pt.clamp(6.0, 36.0),
                 color,
                 out,
@@ -854,7 +909,7 @@ impl Paginator<'_> {
         if let BoxKind::Text(ref t) = b.kind {
             next_ctx.push_text(
                 t,
-                &b,
+                b,
                 b.style.font_size_pt.clamp(6.0, 36.0),
                 color,
                 out,
@@ -865,6 +920,88 @@ impl Paginator<'_> {
         for &cid in &b.children {
             self.collect_vertical_items(cid, out, item_langs, &next_ctx);
         }
+    }
+
+    /// Place a vertical-mode `float: sidenote` in the top margin (頭注) with X-axis collision
+    /// avoidance, or return `Some(PreparedFootnote)` to fall back to the bottom footnote area.
+    fn place_vertical_sidenote(
+        &mut self,
+        seq: usize,
+        box_id: BoxId,
+        col_center_x: f32,
+    ) -> Option<PreparedFootnote> {
+        const TOP_EDGE_INSET: f32 = 8.0;
+        const GUTTER: f32 = 6.0;
+        const MIN_TOP_NOTE_H: f32 = 24.0;
+        const NOTE_GAP_X: f32 = 8.0;
+
+        let content_w = self.current.page_content_w();
+        let avail_top_h = (self.current.master.margin_pt.top - TOP_EDGE_INSET - GUTTER).max(0.0);
+        if avail_top_h < MIN_TOP_NOTE_H {
+            return Some(self.prepare_footnote(seq, box_id, content_w));
+        }
+
+        let content_left = self.current.page_content_x();
+        let content_right = content_left + content_w;
+        let note_w = (content_w * 0.28).clamp(56.0, 140.0);
+        let note = self.prepare_footnote(seq, box_id, note_w);
+        if note.height_pt > avail_top_h + 1.0 {
+            return Some(self.prepare_footnote(seq, box_id, content_w));
+        }
+
+        let actual_w = note.inline_width_pt.clamp(24.0, note_w);
+        let note_x = if !self.current.vertical_lr {
+            let right_limit = (col_center_x + actual_w * 0.5)
+                .min(self.current.sidenote_top_next_right_x)
+                .min(content_right);
+            let x = right_limit - actual_w;
+            if x < content_left - 1.0 {
+                return Some(self.prepare_footnote(seq, box_id, content_w));
+            }
+            self.current.sidenote_top_next_right_x = x - NOTE_GAP_X;
+            x
+        } else {
+            let x = (col_center_x - actual_w * 0.5)
+                .max(self.current.sidenote_top_next_left_x)
+                .max(content_left);
+            if x + actual_w > content_right + 1.0 {
+                return Some(self.prepare_footnote(seq, box_id, content_w));
+            }
+            self.current.sidenote_top_next_left_x = x + actual_w + NOTE_GAP_X;
+            x
+        };
+
+        let start_y =
+            (self.current.master.margin_pt.top - GUTTER - note.height_pt).max(TOP_EDGE_INSET);
+        let rule_w = (actual_w * 0.45).min(28.0);
+        let rule_y = start_y + note.height_pt + 1.5;
+        self.current.items.push(TaggedDrawItem {
+            tag: SemanticTag::Artifact,
+            item: DrawItem::Line {
+                x1: note_x,
+                y1: rule_y,
+                x2: note_x + rule_w,
+                y2: rule_y,
+                color: PaintColor::rgb(175, 175, 185),
+                width_pt: 0.5,
+            },
+        });
+        let mut cur_y = start_y;
+        for sline in &note.lines {
+            let baseline_y = cur_y + sline.ascent_pt;
+            for run in &sline.runs {
+                push_decorated_run(
+                    &mut self.current.items,
+                    run,
+                    note_x,
+                    baseline_y,
+                    &SemanticTag::Footnote,
+                );
+            }
+            cur_y += sline.line_height_pt;
+        }
+        self.current.has_content = true;
+        None
     }
 
     pub(super) fn emit_vertical_lines_paginated(
@@ -893,29 +1030,36 @@ impl Paginator<'_> {
             {
                 self.advance_vertical_column();
             }
+            let col_center_x = self.current.vertical_col_center_x(pitch);
             if !line.footnote_calls.is_empty() {
                 let fn_w = self.current.page_content_w();
-                let notes: Vec<PreparedFootnote> = line
-                    .footnote_calls
-                    .iter()
-                    .map(|&(seq, fid)| self.prepare_footnote(seq, fid, fn_w))
-                    .collect();
-                for note in notes {
-                    let chrome = if self.current.footnotes.is_empty() {
-                        self.current.footnote_area_chrome_h()
+                let mut sidenote_calls = Vec::new();
+                let mut regular_calls = Vec::new();
+                for &(seq, fid) in &line.footnote_calls {
+                    if matches!(self.tree.get(fid).kind, BoxKind::Sidenote) {
+                        sidenote_calls.push((seq, fid));
                     } else {
-                        0.0
-                    };
-                    if self.current.footnote_area_h + chrome + note.height_pt
-                        <= self.current.content_h() * 0.45
-                    {
+                        regular_calls.push((seq, fid));
+                    }
+                }
+                let mut notes: Vec<PreparedFootnote> = Vec::new();
+                for (seq, sid) in sidenote_calls {
+                    if let Some(fallback) = self.place_vertical_sidenote(seq, sid, col_center_x) {
+                        notes.push(fallback);
+                    }
+                }
+                for (seq, fid) in regular_calls {
+                    notes.push(self.prepare_footnote(seq, fid, fn_w));
+                }
+                for note in notes {
+                    let next_h = self.current.compute_footnote_area_height_with(&[&note]);
+                    if next_h <= self.current.content_h() * 0.45 {
                         self.current.push_footnote(note);
                     } else {
                         self.deferred_footnotes.push(note);
                     }
                 }
             }
-            let col_center_x = self.current.vertical_col_center_x(pitch);
             let top_y = self.current.vertical_top() + top_indent_pt;
             for (run_idx, run) in line.runs.iter().enumerate() {
                 let run_lang = line_langs
@@ -931,6 +1075,9 @@ impl Paginator<'_> {
                 } else {
                     ry
                 };
+                if run.color.a == 0 {
+                    continue;
+                }
                 if let Some(bg) = run.inline_bg
                     && run.advance_pt > 0.0
                 {
@@ -1036,26 +1183,30 @@ impl Paginator<'_> {
 
         let tag = b.tag.as_deref().unwrap_or("");
         if matches!(b.kind, BoxKind::Table) {
+            let params = super::table::TableStyleParams::from_style(&b.style);
             let mut parts = self.collect_table_parts(b, band_w);
             let (raw_hdr, hdr_cols) = self.place_table_section_grid(&parts.header_rows, true);
             let (raw_body, body_cols) = self.place_table_section_grid(&parts.body_rows, false);
             let (raw_ftr, ftr_cols) = self.place_table_section_grid(&parts.footer_rows, false);
             let total_cols = hdr_cols.max(body_cols).max(ftr_cols).max(1);
+            let cols_avail_w =
+                (band_w - params.h_gap * (total_cols + 1) as f32).max(24.0 * total_cols as f32);
             self.merge_cell_width_hints(
                 &mut parts.col_width_hints,
                 &[&raw_hdr, &raw_body, &raw_ftr],
                 total_cols,
-                band_w,
+                cols_avail_w,
             );
             let pad = 4.0_f32;
             let table_explicit_fs = b.style.has_explicit_font_size();
             let col_widths = self.compute_table_column_widths(
                 total_cols,
-                band_w,
+                cols_avail_w,
                 pad,
                 &[&raw_hdr, &raw_body, &raw_ftr],
                 &parts.col_width_hints,
                 table_explicit_fs,
+                params.layout,
             );
             let hdr_sec = self.measure_table_section(
                 &parts.header_rows,
@@ -1078,7 +1229,9 @@ impl Paginator<'_> {
                 pad,
                 table_explicit_fs,
             );
-            let caption_w = col_widths.iter().sum::<f32>().max(band_w.min(48.0));
+            let caption_w = (col_widths.iter().sum::<f32>()
+                + params.h_gap * (total_cols + 1) as f32)
+                .max(band_w.min(48.0));
             let top_cap_lines: Vec<Vec<crate::inline::ShapedLine>> = parts
                 .top_captions
                 .iter()
@@ -1102,6 +1255,7 @@ impl Paginator<'_> {
                 table: b.id,
                 first_row: 0,
                 repeated: false,
+                is_footer: false,
                 draw_top_rule: true,
                 draw_bottom_rule: !has_body && !has_ftr,
             };
@@ -1113,11 +1267,15 @@ impl Paginator<'_> {
             };
             let footer_band = super::table::TableBand {
                 first_row: hdr_sec.row_ids.len() + body_sec.row_ids.len(),
+                is_footer: true,
                 draw_top_rule: !has_hdr && !has_body,
                 draw_bottom_rule: true,
                 ..header_band
             };
+            let v_gap = params.v_gap;
+            let row_count = hdr_sec.row_ids.len() + body_sec.row_ids.len() + ftr_sec.row_ids.len();
             let est_h: f32 = cap_h(&top_cap_lines)
+                + v_gap * (row_count as f32 + 1.0)
                 + hdr_sec.row_heights.iter().sum::<f32>()
                 + body_sec.row_heights.iter().sum::<f32>()
                 + ftr_sec.row_heights.iter().sum::<f32>()
@@ -1133,7 +1291,10 @@ impl Paginator<'_> {
             let saved_y = self.current.cursor_y;
             self.current.cursor_y = cur_y;
             for lines in &top_cap_lines {
-                self.emit_table_caption_lines(lines, target_x, true);
+                self.emit_table_caption_lines(lines, target_x, true, b.id.0);
+            }
+            if v_gap > 0.0 {
+                self.current.cursor_y += v_gap;
             }
             if !hdr_sec.cells.is_empty() {
                 self.emit_table_band(
@@ -1143,6 +1304,7 @@ impl Paginator<'_> {
                     target_x,
                     &col_widths,
                     pad,
+                    &params,
                 );
             }
             if !body_sec.cells.is_empty() {
@@ -1153,6 +1315,7 @@ impl Paginator<'_> {
                     target_x,
                     &col_widths,
                     pad,
+                    &params,
                 );
             }
             if !ftr_sec.cells.is_empty() {
@@ -1163,10 +1326,11 @@ impl Paginator<'_> {
                     target_x,
                     &col_widths,
                     pad,
+                    &params,
                 );
             }
             for lines in &bottom_cap_lines {
-                self.emit_table_caption_lines(lines, target_x, false);
+                self.emit_table_caption_lines(lines, target_x, false, b.id.0);
             }
             self.current.island_y = self.current.cursor_y + 10.0;
             self.current.cursor_y = saved_y;

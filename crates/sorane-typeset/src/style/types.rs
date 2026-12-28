@@ -348,6 +348,54 @@ pub enum CaptionSide {
     Bottom,
 }
 
+/// Table column sizing algorithm (`table-layout`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TableLayout {
+    /// Content-driven automatic column sizing (`auto`).
+    #[default]
+    Auto,
+    /// Fixed column sizing honoring `<col>`/`<th>`/`<td>` hints and equal shares (`fixed`).
+    Fixed,
+}
+
+/// Table border model (`border-collapse`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum BorderCollapse {
+    /// Separate cell borders spaced by `border-spacing` (`separate`).
+    #[default]
+    Separate,
+    /// Collapsed adjacent cell borders with zero gap (`collapse`).
+    Collapse,
+}
+
+/// Text case/width transformation (`text-transform`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextTransform {
+    /// Leave text unchanged (`none`).
+    #[default]
+    None,
+    /// Uppercase mapping (`uppercase`).
+    Uppercase,
+    /// Lowercase mapping (`lowercase`).
+    Lowercase,
+    /// Capitalize word-initial letters (`capitalize`).
+    Capitalize,
+    /// Map ASCII printable characters and spaces to fullwidth forms (`full-width`).
+    FullWidth,
+}
+
+/// Box painting visibility (`visibility`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum Visibility {
+    /// Painted normally (`visible`).
+    #[default]
+    Visible,
+    /// Invisible while reserving layout space (`hidden`).
+    Hidden,
+    /// Collapsed table row/column or hidden (`collapse`).
+    Collapse,
+}
+
 /// Fragmentation break control for `break-before` and `break-after`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum BreakValue {
@@ -1032,6 +1080,123 @@ impl ComputedStyle {
         }
     }
 
+    /// Return the resolved `table-layout` mode (`auto` or `fixed`).
+    pub fn table_layout(&self) -> TableLayout {
+        match self
+            .custom_properties
+            .get("--sorane-table-layout")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("fixed") => TableLayout::Fixed,
+            _ => TableLayout::Auto,
+        }
+    }
+
+    /// Return the resolved `border-collapse` model (`separate` or `collapse`).
+    pub fn border_collapse(&self) -> BorderCollapse {
+        match self
+            .custom_properties
+            .get("--sorane-border-collapse")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("collapse") => BorderCollapse::Collapse,
+            _ => BorderCollapse::Separate,
+        }
+    }
+
+    /// Return the resolved `border-spacing` `(horizontal_pt, vertical_pt)`.
+    pub fn border_spacing_pt(&self) -> (f32, f32) {
+        let Some(raw) = self.custom_properties.get("--sorane-border-spacing") else {
+            return (0.0, 0.0);
+        };
+        let mut parts = raw.split_ascii_whitespace();
+        let h = parts
+            .next()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 72.0);
+        let v = parts
+            .next()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(h)
+            .clamp(0.0, 72.0);
+        (h, v)
+    }
+
+    /// Return the resolved `text-transform` mode.
+    pub fn text_transform(&self) -> TextTransform {
+        match self
+            .custom_properties
+            .get("--sorane-text-transform")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("uppercase") => TextTransform::Uppercase,
+            Some("lowercase") => TextTransform::Lowercase,
+            Some("capitalize") => TextTransform::Capitalize,
+            Some("full-width") => TextTransform::FullWidth,
+            _ => TextTransform::None,
+        }
+    }
+
+    /// Return the resolved `visibility` mode.
+    pub fn visibility(&self) -> Visibility {
+        match self
+            .custom_properties
+            .get("--sorane-visibility")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("hidden") => Visibility::Hidden,
+            Some("collapse") => Visibility::Collapse,
+            _ => Visibility::Visible,
+        }
+    }
+
+    /// Return the resolved `aspect-ratio` (`width / height`), if explicitly set.
+    pub fn aspect_ratio(&self) -> Option<f32> {
+        self.custom_properties
+            .get("--sorane-aspect-ratio")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.01, 100.0))
+    }
+
+    /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
+    pub fn quotes(&self) -> Vec<(String, String)> {
+        if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
+            let t = raw.trim();
+            if t.eq_ignore_ascii_case("none") {
+                return Vec::new();
+            }
+            if !t.eq_ignore_ascii_case("auto")
+                && let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(t)
+                && !pairs.is_empty()
+            {
+                return pairs;
+            }
+        }
+        let is_ja = self
+            .lang
+            .as_deref()
+            .is_some_and(|l| l.len() >= 2 && l[..2].eq_ignore_ascii_case("ja"));
+        if is_ja {
+            vec![
+                ("「".to_owned(), "」".to_owned()),
+                ("『".to_owned(), "』".to_owned()),
+            ]
+        } else {
+            vec![
+                ("\u{201C}".to_owned(), "\u{201D}".to_owned()),
+                ("\u{2018}".to_owned(), "\u{2019}".to_owned()),
+            ]
+        }
+    }
+
     /// Merge `font-variant-*` and `font-feature-settings` into a canonical OpenType feature list
     /// where explicit `font-feature-settings` takes precedence per CSS Fonts Level 3/4.
     pub fn resolved_font_features(&self) -> Vec<OpenTypeFeature> {
@@ -1049,7 +1214,16 @@ impl ComputedStyle {
         let inherited_custom = parent
             .custom_properties
             .iter()
-            .filter(|(k, _)| !k.starts_with("--sorane-local-"))
+            .filter(|(k, _)| {
+                !k.starts_with("--sorane-local-")
+                    && !matches!(
+                        k.as_str(),
+                        "--sorane-table-layout"
+                            | "--sorane-vertical-align"
+                            | "--sorane-aspect-ratio"
+                            | "--sorane-content-raw"
+                    )
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         Self {
@@ -1123,6 +1297,48 @@ pub enum OverflowWrap {
     BreakWord,
     /// Allow breaking at any grapheme boundary to prevent overflow.
     Anywhere,
+}
+
+/// Apply CSS `text-transform` to a text slice.
+pub(crate) fn apply_text_transform(text: &str, tf: TextTransform) -> String {
+    match tf {
+        TextTransform::None => text.to_owned(),
+        TextTransform::Uppercase => text.to_uppercase(),
+        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut at_word_start = true;
+            for ch in text.chars() {
+                if ch.is_alphanumeric() {
+                    if at_word_start && ch.is_alphabetic() {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                    at_word_start = false;
+                } else {
+                    out.push(ch);
+                    at_word_start = true;
+                }
+            }
+            out
+        }
+        TextTransform::FullWidth => {
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                if ch == ' ' {
+                    out.push('\u{3000}');
+                } else if ('!'..='~').contains(&ch) {
+                    out.push(char::from_u32(ch as u32 + 0xFEE0).unwrap_or(ch));
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Resolved pseudo-element styles attached to a DOM element.

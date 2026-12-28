@@ -10,7 +10,7 @@ use crate::{
     css::{selector::PseudoElement, values::ContentValue},
     inline::{
         ColorRgba, HorizontalTextPolicy, InlineLayoutOptions, InlineSpan, PaintColor, ShapedLine,
-        layout_inline_spans, layout_inline_spans_with_policy, parse_css_paint_color,
+        layout_inline_spans, parse_css_paint_color,
     },
     math::{is_block_math_dom, is_block_math_xml},
     style::{BoxDecorationBreak, BreakInside, FootnotePolicy, TextAlign},
@@ -72,6 +72,7 @@ impl Paginator<'_> {
         let heading_bold = heading_ctx.bold;
         let heading_italic = heading_ctx.italic;
         let heading_mono = heading_ctx.mono;
+        self.quote_depth = 0;
         let mut spans = Vec::new();
         for &cid in &b.children {
             self.collect_inline_spans_styled(cid, &mut spans, &heading_ctx);
@@ -130,7 +131,7 @@ impl Paginator<'_> {
             .max(0.0);
         let max_w = (box_w - pad_left - pad_right).max(24.0);
         let lh_mult = resolve_line_height_mult(b.style.line_height.as_deref(), font_size, 1.3);
-        let lines = layout_inline_spans_with_policy(
+        let lines = crate::inline::layout_inline_spans_with_policy_session(
             &spans,
             max_w,
             InlineLayoutOptions {
@@ -140,7 +141,7 @@ impl Paginator<'_> {
                 first_line_indent_pt: 0.0,
             },
             HorizontalTextPolicy::from(&b.style),
-            self.fonts,
+            &mut self.shaping.borrow_mut(),
         );
         let text_h: f32 = lines.iter().map(|l| l.line_height_pt).sum();
         let border_bottom_w = b.style.border_width.block_end.max(0.0);
@@ -183,12 +184,13 @@ impl Paginator<'_> {
             html_id: b.html_id.clone(),
         });
 
+        let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
         let bg_fill = b
             .style
             .background_color
             .as_deref()
             .and_then(parse_css_paint_color);
-        if bg_fill.is_some() || b.style.background_image.is_some() {
+        if is_visible && (bg_fill.is_some() || b.style.background_image.is_some()) {
             let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
                 b.style.border_radii_pt
             } else {
@@ -213,7 +215,8 @@ impl Paginator<'_> {
                 });
             }
         }
-        if b.style.border_width.inline_start > 0.0
+        if is_visible
+            && b.style.border_width.inline_start > 0.0
             && let Some(bar_color) = b
                 .style
                 .border_inline_start_color
@@ -243,7 +246,7 @@ impl Paginator<'_> {
         }
         self.current.cursor_y += pad_bottom;
 
-        if border_bottom_w > 0.0 {
+        if is_visible && border_bottom_w > 0.0 {
             let rule_color = b
                 .style
                 .border_color
@@ -415,7 +418,7 @@ impl Paginator<'_> {
             {
                 let narrow_w = (max_w - fl_left - fl_right).max(48.0);
                 let policy = HorizontalTextPolicy::from(&b.style);
-                let narrow_lines = layout_inline_spans_with_policy(
+                let narrow_lines = crate::inline::layout_inline_spans_with_policy_session(
                     &spans,
                     narrow_w,
                     InlineLayoutOptions {
@@ -425,7 +428,7 @@ impl Paginator<'_> {
                         first_line_indent_pt,
                     },
                     policy,
-                    self.fonts,
+                    &mut self.shaping.borrow_mut(),
                 );
                 if narrow_lines.is_empty() {
                     return;
@@ -481,7 +484,7 @@ impl Paginator<'_> {
                             rem_spans.push(sp);
                         }
                     }
-                    let full_lines = layout_inline_spans_with_policy(
+                    let full_lines = crate::inline::layout_inline_spans_with_policy_session(
                         &rem_spans,
                         max_w,
                         InlineLayoutOptions {
@@ -491,7 +494,7 @@ impl Paginator<'_> {
                             first_line_indent_pt: 0.0,
                         },
                         policy,
-                        self.fonts,
+                        &mut self.shaping.borrow_mut(),
                     );
                     let full_x = self.current.content_x() + eff_indent;
                     for line in &full_lines {
@@ -515,7 +518,7 @@ impl Paginator<'_> {
             }
         }
 
-        let lines = layout_inline_spans_with_policy(
+        let lines = crate::inline::layout_inline_spans_with_policy_session(
             &spans,
             max_w,
             InlineLayoutOptions {
@@ -525,7 +528,7 @@ impl Paginator<'_> {
                 first_line_indent_pt,
             },
             HorizontalTextPolicy::from(&b.style),
-            self.fonts,
+            &mut self.shaping.borrow_mut(),
         );
         if lines.is_empty() {
             return;
@@ -691,12 +694,10 @@ impl Paginator<'_> {
                 .iter()
                 .map(|&(seq, fid)| self.prepare_footnote(seq, fid, self.current.page_content_w()))
                 .collect();
-            let chrome = if self.current.footnotes.is_empty() {
-                self.current.footnote_area_chrome_h()
-            } else {
-                0.0
-            };
-            let delta_fn_h = chrome + notes.iter().map(|n| n.height_pt).sum::<f32>();
+            let note_refs: Vec<&PreparedFootnote> = notes.iter().collect();
+            let delta_fn_h = (self.current.compute_footnote_area_height_with(&note_refs)
+                - self.current.footnote_area_h)
+                .max(0.0);
             let any_line_policy = notes
                 .iter()
                 .any(|n| matches!(n.policy, FootnotePolicy::Line | FootnotePolicy::Block));
@@ -965,7 +966,7 @@ impl Paginator<'_> {
         {
             pre_policy.line_break = crate::style::LineBreak::Anywhere;
         }
-        let lines = layout_inline_spans_with_policy(
+        let lines = crate::inline::layout_inline_spans_with_policy_session(
             &spans,
             max_w,
             InlineLayoutOptions {
@@ -975,7 +976,7 @@ impl Paginator<'_> {
                 first_line_indent_pt: 0.0,
             },
             pre_policy,
-            self.fonts,
+            &mut self.shaping.borrow_mut(),
         );
         let box_h: f32 = lines.iter().map(|l| l.line_height_pt).sum::<f32>() + pt + pb;
 
@@ -1161,32 +1162,37 @@ impl Paginator<'_> {
         let draw_start_y = self.current.cursor_y;
         let saved_right = self.right_inset_pt;
         self.right_inset_pt = saved_right.max(box_right_offset + pad_right);
-        self.push_container_frame(
-            ContainerChromeSpec {
-                fill: Some(bg_fill),
-                background_image: b.style.background_image.clone(),
-                stroke: outer_stroke,
-                border_style: b.style.border_style,
-                accent_bar: Some((bar_color, bar_w)),
-                radius_pt: b.style.border_radius_pt,
-                radii_pt: b.style.border_radii_pt,
-                pad_block_start: eff_pad_top,
-                clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
-            },
-            ActiveContainerAxis::Horizontal {
-                left_offset_pt: box_left_offset,
-                box_width_pt: Some(box_w),
-                right_offset_pt: box_right_offset,
-                start_y: draw_start_y,
-            },
-        );
+        let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
+        if is_visible {
+            self.push_container_frame(
+                ContainerChromeSpec {
+                    fill: Some(bg_fill),
+                    background_image: b.style.background_image.clone(),
+                    stroke: outer_stroke,
+                    border_style: b.style.border_style,
+                    accent_bar: Some((bar_color, bar_w)),
+                    radius_pt: b.style.border_radius_pt,
+                    radii_pt: b.style.border_radii_pt,
+                    pad_block_start: eff_pad_top,
+                    clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
+                },
+                ActiveContainerAxis::Horizontal {
+                    left_offset_pt: box_left_offset,
+                    box_width_pt: Some(box_w),
+                    right_offset_pt: box_right_offset,
+                    start_y: draw_start_y,
+                },
+            );
+        }
 
         self.current.cursor_y += eff_pad_top;
         for &cid in &b.children {
             self.layout_box(cid, inner_indent);
         }
         self.current.cursor_y += eff_pad_bot;
-        self.pop_container_frame();
+        if is_visible {
+            self.pop_container_frame();
+        }
         self.right_inset_pt = saved_right;
 
         self.current.cursor_y += if mb > 0.0 { mb } else { 5.0 };
@@ -1287,32 +1293,47 @@ impl Paginator<'_> {
         let draw_start_y = self.current.cursor_y;
         let saved_right = self.right_inset_pt;
         self.right_inset_pt = saved_right.max(box_right_offset + pad_right);
-        self.push_container_frame(
-            ContainerChromeSpec {
-                fill,
-                background_image: b.style.background_image.clone(),
-                stroke,
-                border_style: b.style.border_style,
-                accent_bar,
-                radius_pt: b.style.border_radius_pt,
-                radii_pt: b.style.border_radii_pt,
-                pad_block_start: pad_top,
-                clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
-            },
-            ActiveContainerAxis::Horizontal {
-                left_offset_pt: box_left_offset,
-                box_width_pt: Some(box_w),
-                right_offset_pt: box_right_offset,
-                start_y: draw_start_y,
-            },
-        );
+        let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
+        if is_visible {
+            self.push_container_frame(
+                ContainerChromeSpec {
+                    fill,
+                    background_image: b.style.background_image.clone(),
+                    stroke,
+                    border_style: b.style.border_style,
+                    accent_bar,
+                    radius_pt: b.style.border_radius_pt,
+                    radii_pt: b.style.border_radii_pt,
+                    pad_block_start: pad_top,
+                    clone_decorations: b.style.box_decoration_break == BoxDecorationBreak::Clone,
+                },
+                ActiveContainerAxis::Horizontal {
+                    left_offset_pt: box_left_offset,
+                    box_width_pt: Some(box_w),
+                    right_offset_pt: box_right_offset,
+                    start_y: draw_start_y,
+                },
+            );
+        }
 
         self.current.cursor_y += pad_top;
         for &cid in &b.children {
             self.layout_box(cid, inner_indent);
         }
         self.current.cursor_y += pad_bot;
-        self.pop_container_frame();
+        if let Some(ar) = b.style.aspect_ratio()
+            && b.style.block_size == crate::css::values::LengthPercentage::Auto
+        {
+            let min_h = (box_w / ar).clamp(1.0, self.current.content_h());
+            let target_y = draw_start_y + min_h;
+            if self.current.cursor_y < target_y {
+                self.current.cursor_y = target_y;
+                self.current.has_content = true;
+            }
+        }
+        if is_visible {
+            self.pop_container_frame();
+        }
         self.right_inset_pt = saved_right;
 
         self.current.cursor_y += if mb > 0.0 { mb } else { 4.0 };
@@ -1438,22 +1459,24 @@ impl Paginator<'_> {
             .block_start
             .max(b.style.border_width.block_end);
         let width_pt = if hr_w > 0.0 { hr_w } else { 0.75 };
-        let mut line_items = Vec::new();
-        push_styled_line(
-            &mut line_items,
-            x,
-            y,
-            x + (self.effective_content_w() - indent_pt).max(32.0),
-            y,
-            &hr_color,
-            width_pt,
-            b.style.border_style,
-        );
-        for item in line_items {
-            self.current.items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item,
-            });
+        if b.style.visibility() == crate::style::Visibility::Visible {
+            let mut line_items = Vec::new();
+            push_styled_line(
+                &mut line_items,
+                x,
+                y,
+                x + (self.effective_content_w() - indent_pt).max(32.0),
+                y,
+                &hr_color,
+                width_pt,
+                b.style.border_style,
+            );
+            for item in line_items {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item,
+                });
+            }
         }
         self.current.cursor_y += 10.0;
         self.current.mark_col_progress();

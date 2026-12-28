@@ -13,14 +13,16 @@ pub use page::{
     MarginBoxBorder, MarginBoxDecorations, PageMarks, PageMasterSet, ResolvedFootnoteArea,
     ResolvedMarginBox, ResolvedPageMaster,
 };
+pub(crate) use types::apply_text_transform;
 pub use types::{
-    AlignItemsStyle, BorderStyle, BoxDecorationBreak, BreakInside, BreakValue, CaptionSide,
-    ClearValue, ColumnFill, ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle,
-    FlexWrapStyle, FloatValue, FontOpticalSizing, FootnoteDisplay, FootnotePolicy,
-    HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
-    ObjectFit, OverflowWrap, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition,
-    StyledTree, TextAlign, TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation,
-    TextSpacingTrim, TextWrap, UnicodeBidi, VerticalAlign, WritingMode,
+    AlignItemsStyle, BorderCollapse, BorderStyle, BoxDecorationBreak, BreakInside, BreakValue,
+    CaptionSide, ClearValue, ColumnFill, ColumnSpan, ComputedStyle, Direction, Display,
+    FlexDirectionStyle, FlexWrapStyle, FloatValue, FontOpticalSizing, FootnoteDisplay,
+    FootnotePolicy, HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges,
+    MarginTrim, ObjectFit, OverflowWrap, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign,
+    RubyPosition, StyledTree, TableLayout, TextAlign, TextAlignLast, TextAutospace,
+    TextCombineUpright, TextOrientation, TextSpacingTrim, TextTransform, TextWrap, UnicodeBidi,
+    VerticalAlign, Visibility, WritingMode,
 };
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.
@@ -64,6 +66,8 @@ ins { background-color: #e6f6e6; }
 del { color: #9a2c2c; }
 sup, sub { font-size: 0.72em; }
 small { font-size: 0.833em; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
 ",
         )
     })
