@@ -68,39 +68,10 @@ impl Paginator<'_> {
         // `color`, `margin`, `padding`, `border-bottom`, `background-color`) and preserve inline
         // styled children (`<em>`, `<code>`, `<ruby>`, `<span style="color:...">`) inside headings.
         let font_size = b.style.font_size_pt.clamp(6.0, 96.0);
-        let heading_bold = b.style.font_weight >= 600;
-        let heading_italic = matches!(b.style.font_style.as_str(), "italic" | "oblique");
-        let heading_mono = b
-            .style
-            .font_family
-            .as_deref()
-            .is_some_and(|f| f.to_ascii_lowercase().contains("mono"));
-        let heading_ctx = InlineStyleCtx {
-            bold: heading_bold,
-            font_weight: b.style.font_weight,
-            italic: heading_italic,
-            mono: heading_mono,
-            font_family: b.style.font_family.clone(),
-            font_features: b.style.resolved_font_features(),
-            font_variations: b.style.font_variation_settings.clone(),
-            optical_sizing: b.style.font_optical_sizing,
-            direction: b.style.direction,
-            unicode_bidi: b.style.unicode_bidi,
-            lang: b.style.lang.clone(),
-            href: None,
-            superscript: false,
-            subscript: false,
-            underline: b.style.text_decoration_underline,
-            line_through: b.style.text_decoration_line_through,
-            inline_bg: None,
-            inline_border: None,
-            letter_spacing_pt: b.style.letter_spacing_pt,
-            underline_offset_pt: b.style.text_underline_offset_pt,
-            decoration_thickness_pt: b.style.text_decoration_thickness_pt,
-            in_pre: false,
-            no_wrap: false,
-            footnote_seq: None,
-        };
+        let heading_ctx = InlineStyleCtx::from_style(&b.style);
+        let heading_bold = heading_ctx.bold;
+        let heading_italic = heading_ctx.italic;
+        let heading_mono = heading_ctx.mono;
         let mut spans = Vec::new();
         for &cid in &b.children {
             self.collect_inline_spans_styled(cid, &mut spans, &heading_ctx);
@@ -907,14 +878,9 @@ impl Paginator<'_> {
 
     pub(super) fn collect_pre_spans(&mut self, b: &LayoutBox) -> Vec<InlineSpan> {
         let mut spans = Vec::new();
-        let ctx = InlineStyleCtx {
-            bold: b.style.font_weight >= 600,
-            italic: matches!(b.style.font_style.as_str(), "italic" | "oblique"),
-            mono: true,
-            font_family: b.style.font_family.clone(),
-            in_pre: true,
-            ..Default::default()
-        };
+        let mut ctx = InlineStyleCtx::from_style(&b.style);
+        ctx.mono = true;
+        ctx.in_pre = true;
         for &cid in &b.children {
             self.collect_inline_spans_styled(cid, &mut spans, &ctx);
         }
