@@ -6,8 +6,8 @@ All fonts must be supplied explicitly as raw TTF/OTF/TTC/WOFF/WOFF2 bytes (`Uint
 
 ## Variants
 
-- **`full`** (default): includes embedded SVG vector rendering via `usvg` + `krilla-svg`.
-- **`compact`**: built with `--no-default-features --features wasm` (omits `usvg` / `resvg` / `krilla-svg` for smaller bundles while preserving text, tables, footnotes, `vertical-rl`, raster PNG/JPEG/WebP, CMYK/spot colors, PDF/A-2b, and PDF/UA-1).
+- **`full`** (default): includes embedded SVG vector rendering via `usvg` + `krilla-svg` and Pure Rust Liang English hyphenation (`hyphenation`).
+- **`compact`**: built with `--no-default-features --features wasm` (omits `usvg` / `resvg` / `krilla-svg` and the built-in English hyphenation table for smaller bundles while preserving text, tables, footnotes, `vertical-rl`, raster PNG/JPEG/WebP, CMYK/spot colors, PDF/A-2b, PDF/A-4, PDF/X-4, and PDF/UA-1).
 
 Both variants default to the non-LSTM UAX #14 segmenter (`icu_segmenter/compiled_data`) for compact bundle size; complex Southeast Asian line breaking (Thai/Lao/Khmer/Myanmar) can be enabled in Rust builds via `--features sea-line-break`.
 

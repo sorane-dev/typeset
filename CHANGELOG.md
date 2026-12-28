@@ -2,6 +2,28 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **PDF Standards Verification & Prepress CLI (Step 1)**:
+  - Added `--cmyk-profile PATH` (regular-file check and 16 MiB read cap) and `--output-intent-name NAME` flags to `sorane-typeset` CLI for `PDF/X-4` output.
+  - Added `scripts/verify-pdf-standards.sh` running `veraPDF` (`2b`/`4`/`ua1`/`2b+ua1`) and an ISO 15930-7 `PDF/X-4` structural audit across horizontal, vertical Japanese, and CMYK fixtures, wired into the CI `pdf-standards-audit` job (`--require-verapdf`).
+  - Added `crates/sorane-typeset/tests/v11_standards_and_quality_audit.rs` (offline PDF standards matrix and 7-archetype corpus visual/geometric audit) and `crates/sorane-typeset/examples/bench_corpus.rs` (`--json` release benchmark baseline).
+- **Table Completeness, Vertical `lang`/Sidenotes & JLREQ Refinements (Step 2)**:
+  - Added `CaptionSide` (`ComputedStyle::caption_side`) and `<caption>` / `caption-side: top | bottom | block-start | block-end` support across horizontal tables and vertical-mode horizontal-island tables.
+  - Added repeating `<tfoot>` pagination with non-final copies tagged as PDF/UA-1 `Artifact`, `<colgroup>`/`<col>` and single-column cell width hints, and shared horizontal-island table layout in vertical writing mode.
+  - Propagated per-run `lang` through vertical shaping (including vertical comparison tables) to PDF/UA-1 `/Lang` tags, and extracted `float: sidenote` from vertical inline flow.
+  - Refined JLREQ character tables for double-prime quotes (`U+301D`–`U+301F`), ideographic iteration mark (`U+303B`), and vertical kana repeat marks (`U+3033`/`U+3034` + `U+3035`).
+  - Added `crates/sorane-typeset/tests/v11_step2_tables_vertical_jlreq.rs`.
+
+### Fixed
+- Disabled `ImageInterpolation` (`!is_validated`) on embedded PNG/JPEG/WebP images under validated PDF standards (`PDF/A-2b`, `PDF/A-4`, `PDF/UA-1`), fixing `veraPDF` `ValidationError::ImageInterpolation`.
+- Always emitted `/TrimBox` on `PDF/X-4` pages even without `bleed`/`marks`, emitted uncompressed XMP metadata (`pdfxid:GTS_PDFXVersion`, deterministic IDs, `/ModDate`), and stripped duplicate PDF dictionary entries when appending `/OutputIntents`.
+- Enforced monotonic `PDF/UA-1` heading levels (Clause 7.4.2) and tagged decorative container `accent_bar` rules as `SemanticTag::Artifact`.
+
+### Documentation
+- Synchronized `docs/css-typesetting-spec.md`, `examples/legislation/README.md`, `crates/sorane-typeset/README.md`, and `crates/sorane-typeset/wasm/README.md` with the v1.0.0 and unreleased v1.1 implementation.
+
 ## [1.0.0] - 2026-12-28
 
 ### Security

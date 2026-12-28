@@ -1,15 +1,15 @@
 ---
-title: Pure Rust CSS Paged Media 組版サブセット仕様（Phase 0）
-description: ブラウザ非依存の Pure Rust CSS 組版エンジン向け対応 CSS サブセット、非目標、soraneDocs Markdown タグ互換マトリクス、Phase 0 Conformance 検証契約、および crates/sorane-typeset 実装ステータス（MathML 2D / 縦書き JLREQ / WASM / CLI）。
+title: Pure Rust CSS Paged Media 組版サブセット仕様
+description: ブラウザ非依存の Pure Rust CSS 組版エンジン向け対応 CSS サブセット、非目標、soraneDocs Markdown タグ互換マトリクス、Conformance 検証契約、および crates/sorane-typeset v1.0 / v1.1 実装ステータス（PDF 規格検証・表組・MathML 2D・縦書き JLREQ・BiDi・Variable Fonts・WASM・CLI）。
 lang: ja
 section: Reference
 ---
 
-# Pure Rust CSS Paged Media 組版サブセット仕様（Phase 0）
+# Pure Rust CSS Paged Media 組版サブセット仕様
 
 [README](../README.md) · [Syntax Quick Reference (`sorane-dev/mark`)](https://github.com/sorane-dev/mark/blob/main/docs/syntax-reference.md) · [Editions, Publication Markup, and References (`sorane-dev/mark`)](https://github.com/sorane-dev/mark/blob/main/docs/editions-and-publication.md)
 
-本ドキュメントは、ブラウザ（Chromium 等）に依存せず Pure Rust で Vivliostyle 相当の書籍・技術書・公文書組版を実現するための **Phase 0 仕様書（Normative Contract）** である。対象を汎用 Web CSS ではなく「組版用 CSS Paged Media サブセット」に限定し、Markdown タグレベルでは `soraneDocs`（`sorane-dev/docs`）との互換性を目標に定める。
+本ドキュメントは、ブラウザ（Chromium 等）に依存せず Pure Rust で Vivliostyle 相当の書籍・技術書・公文書組版を実現するための **組版用 CSS Paged Media サブセット仕様（Normative Contract）** である。Phase 0 で策定した契約を基に、`crates/sorane-typeset` v1.0.0 および v1.1 品質強化（PDF 規格自動検証・表組拡充・縦書き `lang`/傍注・JLREQ 深化）まで実装済みである。対象を汎用 Web CSS ではなく組版用サブセットに限定し、Markdown タグレベルでは `soraneDocs`（`sorane-dev/docs`）との互換性を目標に定める。
 
 共通の改正原稿からの五点セット生成、縦書き段組、字詰め、禁則、新旧対照表の指定方法と制限は[組版見本](../examples/legislation/README.md)を参照。
 
@@ -32,16 +32,15 @@ section: Reference
 
 ```text
 sorane-mark (Markdown -> HTML / CSS / Metadata IR)
-  -> [1] Parse & Cascade (html5ever + cssparser / selectors + Paged Media パーサ)
+  -> [1] Parse & Cascade (html5ever + cssparser + 自前 CSS セレクタ / SelectorIndex / Paged Media パーサ)
   -> [2] Logical Box Tree (全プロパティを inline / block 論理軸へ正規化)
-  -> [3] Text & Inline Engine (read-fonts + skrifa + harfrust + icu_segmenter + unicode-bidi)
-         - 横書き: parley_engine を活用
-         - 縦書き・ルビ・縦中横・JLREQ: UAX #50 分割 + 自前インラインフォーマッタ
-  -> [4] Fragmentation & Multi-pass Page Engine (自前実装)
-  -> [5] Vector / PDF Backend (krilla + krilla-svg -> PDF / PDF/A / PDF/UA-1)
+  -> [3] Text & Inline Engine (skrifa + rustybuzz + icu_segmenter + wuff + 自前 UAX #9 BiDi / Liang ハイフネーション / Knuth-Plass)
+         - 横書き・縦書きともに自前インラインフォーマッタ（横書き: 2段ルビ・BiDi・光学マージン・Knuth-Plass、縦書き: UAX #50 分割・vert/ruby GSUB・Format 14 IVS・JLREQ）
+  -> [4] Fragmentation & Multi-pass Page Engine (自前実装 + taffy Flex/Grid サブレイアウト)
+  -> [5] Vector / PDF Backend (krilla + krilla-svg -> PDF / PDF/A-2b / PDF/A-4 / PDF/X-4 / PDF/UA-1)
 ```
 
-※ Flexbox / Grid は「ページ分割されない独立ブロック内（カード・シート・図表等）」に限定して `taffy` へサブレイアウト委譲する構成を想定する。
+※ Flexbox / Grid は `taffy` へサブレイアウト委譲し、長大なコンテナはページ・段をまたぐ行バンド改ページに対応する（`break-inside: avoid` 指定時は一体保持）。
 
 ## CSS 組版サブセット仕様（Normative Contract）
 
@@ -54,25 +53,25 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 | `@page` | 無名 `@page`, `:first`, `:left`, `:right`, `:blank`, 名前付き（`landscape`, `portrait`, `wide`, `cover`, `colophon`, 任意名） | Phase 1–2 |
 | マージンボックス | `@top-left-corner`, `@top-left`, `@top-center`, `@top-right`, `@top-right-corner`, `@right-top`, `@right-middle`, `@right-bottom`, `@bottom-right-corner`, `@bottom-right`, `@bottom-center`, `@bottom-left`, `@bottom-left-corner`, `@left-bottom`, `@left-middle`, `@left-top` | Phase 2 |
 | `@footnote` | 脚注領域の境界線・余白・配置制御 | Phase 3 |
-| `@font-face` | 埋め込み／ローカルフォント（TTF / OTF / TTC / WOFF2）と `font-family` / `font-weight` / `font-style` / `unicode-range` | Phase 2 |
+| `@font-face` | 埋め込み／ローカルフォント（TTF / OTF / TTC / WOFF / WOFF2）と `font-family` / `font-weight` / `font-style` / `unicode-range` | Phase 2 |
 | `@counter-style` | CSS Counter Styles Level 3（`cyclic`/`fixed`/`symbolic`/`alphabetic`/`numeric`/`additive`/`extends`, `range`/`pad`/`negative`/`prefix`/`suffix`/`fallback`, `hiragana`/`katakana`/`hiragana-iroha`/`katakana-iroha` 等の日本語組込み表記） | Phase 4–5（実装済） |
 
 ### 対応セレクタとカスケード
 
 - **基本・結合子**: 型、クラス、ID、`*`、子孫（空白）、子（`>`）、隣接（`+`）、一般兄弟（`~`）。
 - **属性セレクタ**: `[attr]`, `[attr="val"]`, `[attr^="prefix"]`, `[attr$="suffix"]`, `[attr*="substr"]`（例: `a[href^="http"]`, `nav[role="doc-toc"]`）。
-- **関数・構造擬似クラス**: `:not(...)`, `:first-child`, `:last-child`, `:nth-child(...)`, `:root`, `:first-of-type`。
+- **関数・構造擬似クラス**: `:not(...)`, `:is(...)`, `:where(...)`, `:first-child`, `:last-child`, `:nth-child(...)`, `:root`, `:first-of-type`。
 - **擬似要素**: `::before`, `::after`, `::marker`, `::footnote-call`, `::footnote-marker`。
-- **値機構**: CSS Custom Properties（`--*` と `var()`）、`calc()`、`attr()`、`!important`、`@layer` 優先順位。
+- **値機構**: CSS Custom Properties（`--*` と `var()`）、`calc()`、`min()`、`max()`、`attr()`、`!important`、`@layer` 優先順位。
 
 ### 対応プロパティ一覧
 
-#### ボックス・サイズ・テーブル・局所レイアウト（Phase 1–3）
+#### ボックス・サイズ・テーブル・局所レイアウト（Phase 1–3 / v1.1）
 
-- `display`（`block`, `inline`, `inline-block`, `list-item`, `table`, `table-header-group`, `table-row-group`, `table-footer-group`, `table-row`, `table-cell`, `flex`, `grid`, `none`）
+- `display`（`block`, `inline`, `inline-block`, `list-item`, `table`, `table-caption`, `table-column-group`, `table-column`, `table-header-group`, `table-row-group`, `table-footer-group`, `table-row`, `table-cell`, `flex`, `grid`, `none`）
 - 論理・物理ボックス寸法: `margin*`, `padding*`, `border*`, `inline-size`, `block-size`, `width`, `height`, `min-inline-size`, `max-inline-size`, `min-block-size`, `max-block-size`, `min-width`, `max-width`, `min-height`, `max-height`, `box-sizing`, `border-radius`
-- テーブル: `border-collapse`, `border-spacing`, `table-layout`, `vertical-align`
-- 非分割サブコンテナ向け Flex / Grid: `flex`, `flex-direction`, `flex-wrap`, `grid-template-columns`, `grid-template-rows`, `grid-column`, `grid-row`, `gap`, `column-gap`, `row-gap`, `align-items`, `align-self`, `justify-content`, `justify-items`, `place-items`
+- テーブル: `border-collapse`, `border-spacing`, `table-layout`, `vertical-align`, `caption-side`（`top`, `bottom`, `block-start`, `block-end`）、`<colgroup>`/`<col>` および単一列セル幅ヒント、複数ページでの `<tfoot>` 繰り返し（非最終ページの複製を PDF/UA-1 `Artifact` 化）、縦書き内水平アイランド表への共通適用
+- 非分割・行バンド分割サブコンテナ向け Flex / Grid: `flex`, `flex-direction`, `flex-wrap`, `grid-template-columns`, `grid-template-rows`, `grid-column`, `grid-row`, `gap`, `column-gap`, `row-gap`, `align-items`, `align-self`, `justify-content`, `justify-items`, `place-items`
 - 位置決め（局所要素向け）: `position`（`static`, `relative`, `absolute`, `running()`）, `inset*`, `top`, `right`, `bottom`, `left`, `z-index`, `overflow`（`visible`, `hidden`, `clip`）
 
 #### Fragmentation・Paged Media・GCPM（Phase 2–5）
@@ -80,19 +79,19 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 - ページ制御: `page`, `size`（`A4`, `A5`, `B5`, `JIS-B5`, `JIS-B4`, `letter`, `landscape`, `portrait`, 任意長さ）, `bleed`, `marks`（Phase 5）
 - 分割制御: `break-before`, `break-after`, `break-inside`（および `page-break-before`, `page-break-after`, `page-break-inside` 互換エイリアス）, `orphans`, `widows`, `box-decoration-break`
 - 生成コンテンツ・カウンタ: `content`（文字列, `attr()`, `string()`, `counter()`, `counters()`, `target-counter()`, `target-text()` [`content`/`before`/`after`/`first-letter`・マルチパス収束], `leader()`, `element()`）, `string-set`, `counter-reset`, `counter-set`, `counter-increment`, `@counter-style`（`list-style-type` / `@page` マージンボックス連動）, `quotes`
-- 脚注・傍注・索引（Phase 3 / v0.6 / v0.8）: `float: footnote` / `float: footnote(<stream>)`（複数独立脚注ストリーム、`data-footnote-stream` / `--sorane-footnote-stream`、独立採番とページ下部グループ表示）/ `float: sidenote`（外余白配置・衝突回避・狭余白時脚注フォールバック）, `footnote-display`（`block`, `inline`, `compact`）, `footnote-policy`（`auto`, `line`）, 巻末索引生成（`data-index` / `data-index-sub` / `data-index-sort`, `role="doc-index"` / `data-index-target` / `.sorane-index`, 重複排除・ページ範囲圧縮・クリック可能リンク・マルチパス収束）
+- 脚注・傍注・索引（Phase 3 / v0.6 / v0.8 / v1.1）: `float: footnote` / `float: footnote(<stream>)`（複数独立脚注ストリーム、`data-footnote-stream` / `--sorane-footnote-stream`、独立採番とページ下部グループ表示）/ `float: sidenote`（外余白配置・衝突回避・狭余白時脚注フォールバック・縦書きインラインフローからの抽出対応）, `footnote-display`（`block`, `inline`, `compact`）, `footnote-policy`（`auto`, `line`）, 巻末索引生成（`data-index` / `data-index-sub` / `data-index-sort`, `role="doc-index"` / `data-index-target` / `.sorane-index`, 重複排除・ページ範囲圧縮・クリック可能リンク・マルチパス収束）
 - ページフロート（Phase 5）: `float`（`top`, `bottom`, `block-start`, `block-end`, `inline-start`, `inline-end`, `snap-block`, `left`, `right`, `none`）, `clear`
 
-#### タイポグラフィ・日本語組版・縦書き・BiDi（Phase 2, 4, v0.5–v0.8）
+#### タイポグラフィ・日本語組版・縦書き・BiDi（Phase 2, 4, v0.5–v1.1）
 
 - 基本文字組・Variable Fonts・BiDi: `font`, `font-family`, `font-size`, `font-weight`（連続可変軸対応）, `font-style`, `font-variant*`, `font-feature-settings`, `font-variation-settings`, `font-optical-sizing`（`auto`, `none`・`opsz`/`wght` 自動マップ）, `direction`（`ltr`, `rtl`）, `unicode-bidi`（`normal`, `embed`, `isolate`, `bidi-override`, `isolate-override`, `plaintext`・Pure Rust UAX #9 実装・括弧鏡像反転・L2 視覚並べ替え）, `line-height`, `letter-spacing`, `word-spacing`, `text-align`, `text-align-last`, `text-indent`, `text-decoration*`, `text-transform`, `text-wrap`（`wrap`, `pretty`, `balance`, `nowrap`）, `text-spacing-trim`, `text-autospace`, `vertical-align`, `white-space`, `word-break`, `overflow-wrap`, `hyphens`（`none`, `manual`, `auto`・Pure Rust Liang `hyphenation` feature 分離）
-- 縦書き・横書き日本語組版（Phase 4 / v0.6）: `writing-mode`（`horizontal-tb`, `vertical-rl`, `vertical-lr` 実レイアウト対応）, `text-orientation`（`mixed`, `upright`, `sideways`）, `text-combine-upright`（`all`, `none`, `digits` 既定2桁・上限指定2〜4桁）, `text-emphasis`（`-webkit-text-emphasis` 互換エイリアス含む）, `line-break`（`strict`, `normal`, `loose`）, `hanging-punctuation`（横組光学マージン補正・縦組ぶら下げ・複合指定 `first allow-end` 等）, 横書き2段ルビ・縦書きルビ・両側ルビ `<rtc>`・グループ/熟語ルビ行跨ぎ分割（`ruby-position: over | under`, `ruby-align: start | center | space-around | space-between`, `<rp>` 非表示, モノルビ対応）
+- 縦書き・横書き日本語組版（Phase 4 / v0.6 / v1.1）: `writing-mode`（`horizontal-tb`, `vertical-rl`, `vertical-lr` 実レイアウト対応）, `text-orientation`（`mixed`, `upright`, `sideways`）, `text-combine-upright`（`all`, `none`, `digits` 既定2桁・上限指定2〜4桁）, `text-emphasis`（`-webkit-text-emphasis` 互換エイリアス含む）, `line-break`（`strict`, `normal`, `loose`）, `hanging-punctuation`（横組光学マージン補正・縦組ぶら下げ・複合指定 `first allow-end` 等）, 縦書き run 単位の `lang` 伝播（PDF/UA-1 `/Lang`）, JLREQ 文字分類拡張（ノノカギ `U+301D`–`U+301F`、二の字点 `U+303B`、くの字点 `U+3033`/`U+3034`+`U+3035`）, 横書き2段ルビ・縦書きルビ・両側ルビ `<rtc>`・グループ/熟語ルビ行跨ぎ分割（`ruby-position: over | under`, `ruby-align: start | center | space-around | space-between`, `<rp>` 非表示, モノルビ対応）
 
-#### 段組み・色・印刷表現・PDF 規格（Phase 2, 5, v0.7–v0.8）
+#### 段組み・色・印刷表現・PDF 規格（Phase 2, 5, v0.7–v1.1）
 
 - 多段組み（Phase 5 / v0.7）: `column-count`, `column-width`, `column-gap`, `column-rule`, `column-span`, `column-fill`（`balance`, `auto`）
 - 色・背景・リスト: `color`, `background`, `background-color`, `background-image`（`linear-gradient()` / `url(data:...)`）, `background-size`, `background-position`, `background-repeat`, `border-style`（`solid`/`dashed`/`dotted`/`double`）, 四隅独立 `border-radius`, `opacity`, `list-style`, `list-style-type`, `list-style-position`, `visibility`, `object-fit`, `aspect-ratio`, `print-color-adjust`
-- CMYK / 特色 / PDF 規格（Phase 5 / v0.8）: `device-cmyk()` 等の印刷用色空間指定、`PDF/A-2b`、`PDF/A-4`（PDF 2.0）、`PDF/X-4`（CMYK `GTS_PDFX` `/OutputIntents` + `/DestOutputProfile` + `/GTS_PDFXVersion`）、`PDF/UA-1` 厳密構造化タグ（`/L`/`/LI`/`/Lbl`/`/LBody`・`/Formula`・要素単位 `/Lang`）
+- CMYK / 特色 / PDF 規格（Phase 5 / v0.8 / v1.1）: `device-cmyk()` 等の印刷用色空間指定、`PDF/A-2b`、`PDF/A-4`（PDF 2.0）、`PDF/X-4`（CMYK `GTS_PDFX` `/OutputIntents` + `/DestOutputProfile` + `/GTS_PDFXVersion` + XMP `pdfxid:GTS_PDFXVersion` + 無条件 `/TrimBox`、CLI `--cmyk-profile` / `--output-intent-name`）、`PDF/UA-1` 厳密構造化タグ（`/L`/`/LI`/`/Lbl`/`/LBody`・`/Formula`・単調見出しレベル補正・装飾 `accent_bar` の `Artifact` 化・要素単位 `/Lang`）、検証済み規格での `ImageInterpolation` 無効化、および `veraPDF` + ISO 15930-7 自動監査（`scripts/verify-pdf-standards.sh`）
 
 ### 画面専用プロパティの扱い
 
@@ -146,7 +145,7 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 | `{漢字\|かんじ}`, `漢字《かんじ》`, `｜親文字《よみ》` | `<ruby>親文字<rt>よみ</rt></ruby>` | ルビ組版（肩付き/中付き/はみ出し制御） | `Supported` |
 | `《《傍点》》`, `[傍点]{.em}`, `[傍点]{.emphasis}` | `<span class="sorane-emphasis">` | `text-emphasis: filled dot` | `Supported` |
 | `[25]{.tcy}` | `<span class="sorane-tcy">` | `text-combine-upright: all` | `Supported` |
-| IVS 異体字シーケンス（`U+E0100`〜`U+E01EF`） | UTF-8 非破壊保持（ルビ親文字内も含む） | `harfrust` / OpenType cmap Format 14 そのまま描画 | `Supported` |
+| IVS 異体字シーケンス（`U+E0100`〜`U+E01EF`） | UTF-8 非破壊保持（ルビ親文字内も含む） | `rustybuzz` / `skrifa` OpenType cmap Format 14 そのまま描画 | `Supported` |
 
 ### 見出し・目次・脚注・参照・引用
 
@@ -214,7 +213,7 @@ Phase 0 の検証資産は `tests/fixtures/typesetting/` と `tests/typesetting_
 | **Phase 1** | Parse / Cascade / 論理 Box Tree + ギャップ解消 | `@page`/GCPM パーサ、論理軸正規化、`04-soranedocs-gaps.md` の主要ギャップ解消（Tier 1・2・3 完了） |
 | **Phase 2** | 横書き Fragmentation MVP | Block/Inline/List/画像/SVG のページ分割、柱・ノンブル、`krilla` PDF/UA-1 出力（`01` 通過） |
 | **Phase 3** | 表分割・脚注・多パス収束 | `thead` 繰り返し、`float: footnote` 動的版面縮小、`target-counter()`/`leader()` 収束、局所 `taffy` 委譲 |
-| **Phase 4** | 縦書き・日本語組版コア | `vertical-rl`、UAX #50、`harfrust` 縦書きシェーピング、ルビ・縦中横・圏点・JLREQ 禁則・IVS（`02` 通過） |
+| **Phase 4** | 縦書き・日本語組版コア | `vertical-rl`、UAX #50、`rustybuzz` / `skrifa` 縦書きシェーピング、ルビ・縦中横・圏点・JLREQ 禁則・IVS（`02` 通過） |
 | **Phase 5** | 商業出版・WebPub 仕上げ | Page Floats、Multi-column ページ跨ぎ、`bleed`/`marks`、CMYK/特色、PDF/A・PDF/X、`05-webpub-multi` 連結出力 |
 
 ## 実装ステータス（`crates/sorane-typeset`）
@@ -234,6 +233,11 @@ Phase 0 の検証資産は `tests/fixtures/typesetting/` と `tests/typesetting_
 - **モジュール分割・JLREQ §3.1.5/§3.3・GCPM `running()`・一般 CSS Counters（PR #71）**: `style.rs`（`style/{mod,types,cascade,page}.rs`）および `layout/horizontal.rs`（`layout/horizontal/{mod,inline_collect,replaced}.rs`）のモジュール分割、行頭始め括弧半角起こし（JLREQ §3.1.5 / 縦・横）、熟語ルビはみ出し制御（JLREQ §3.3）、`position: running(<ident>)` + `content: element(<ident> [, policy])`、`string()` ポリシー（`first` / `start` / `last` / `first-except`）、スコープ付き CSS Counters（`counter-reset` / `counter-set` / `counter-increment` / `counter()` / `counters()` / カウンタスタイル、`phase14_jlreq_gcpm_counters.rs`）を実装
 - **フロントマター組版キー・表紙・ぶら下げインデント対応**: `font` / `font_family` / `east_asian_font` / `font_size` / `page_grid` / `page_line_pitch` / `indent_paragraphs` / `hanging_indent` / `cover`（`@page cover`） / `design_system`（`gov` / `academic` / `book` / `common` プリセット）を `StandaloneOptions`（`apply_metadata` / `from_metadata`）と `sorane-typeset` CLI に配線し、`sorane-typeset` で横・縦両方の負の `text-indent`（ぶら下げインデント）に対応
 - **段落最適化・OpenType フィーチャ・CSS Text 4・シェーピングキャッシュ（Phase 16 / v0.5.0）**: `FontBundle` 決定論的 charmap/IVS/raw フォント単位シェーピングキャッシュおよび `ShapingSession`、`font-feature-settings` / `font-variant-{ligatures,numeric,east-asian,caps}`、`@font-face` `unicode-range`、ルビ用 OpenType `ruby` GSUB、`text-spacing-trim`（`normal` / `space-all` / `space-first` / `trim-start`）＋ `text-autospace`（`normal` / `no-autospace` / `ideograph-alpha` / `ideograph-numeric`）、`palt`/`vpal` 二重詰め防止の残余アキ正規化、および固定小数点 `1/64 pt` 決定論的 Knuth-Plass / バランス改行エンジン（`src/linebreak/`、`text-wrap: pretty | balance | nowrap`、手動 `&shy;`、横・縦両対応、`phase16_knuth_plass_and_opentype.rs`）を実装
-- **自動ハイフネーション・両側/グループルビ・`vertical-lr`・傍注・光学マージン（Phase 17 / v0.6.0）**: Pure Rust Liang 自動ハイフネーション（`hyphens: auto`、`hyphenation` feature 分離）、両側 `<rtc>` ルビ＆グループ/熟語ルビの行跨ぎ分割、`vertical-lr` の実左→右ブロック進行、外余白傍注（`float: sidenote`・衝突回避＆狭余白フォールバック）、横組光学マージン補正（`hanging-punctuation` 複合キーワード）、CSS 忠実見出し（`phase17_hyphenation_ruby_sidenote_vertical_lr.rs`）を実装
+- **自動ハイフネーション・両側/グループルビ・`vertical-lr`・傍注・光学マージン（Phase 17 / v0.6.0）**: Pure Rust Liang 自動ハイフネーション（`hyphens: auto`、`hyphenation` feature 分離）、両側 `<rtc>` ルビ＆グループ/熟語ルビの行跨ぎ分割、`vertical-lr` の実左→右ブロック進行、外余白傍注（`float: sidenote`・衝突回避＆狭余白フォールバック）、横組光学マージン補正（`hanging-punctuation` 複合キーワード）、CSS 忠実見出し（`phase17_v06_jlreq_and_hyphens.rs`）を実装
 - **表現力拡張・フロート/位置決め/段バランス・数式深化・縦書き対照表拡張（Phase 18 / v0.7.0）**: `border-style`（`dashed`/`dotted`/`double`）、4 隅個別 `border-radius`、`background-image`（`linear-gradient(...)` / `url(data:...)`）、インライン `float: left | right` 回り込み＋ `clear`、`position: relative | absolute`、`column-fill: balance`、OpenType `MathKern` 4 隅階段カーニング、`<mlabeledtr>` 右/左揃え数式番号、長大ディスプレイ数式の演算子位置での自動複数行折返し、および `sorane-vertical-comparison` 縦書き対照表セル内の画像/SVG・入れ子表・脚注のネイティブ配置（`phase18_v07_expressiveness_math_and_comparison.rs`）を実装
-- **書籍組版対応（Phase 21）＆ `sorane-mark 1.0.0-rc.2` 直接組版（Phase 22）**: 再帰的 CSS `@import` 展開、`calc()` / `min()` / `max()` 長さ計算、`object-fit: contain | scale-down`、`columns` ショートハンドおよび `<ul>` / `<ol>` バランス多段組み、`@page` 内での `:root` カスタムプロパティ（`var(--...)`）解決、明示高さ / `min-height` 指定の表紙 Flexbox・入れ子 Flex/Grid（行バンド改ページを保持）、SVG `<foreignObject>` フォールバック（`svg_compat.rs`）、階層化 PDF アウトライン、`::before`/`::after` `float: footnote` とカウンタ重複抑止、`nowrap` 表列の最小幅保持、WebP `data:` URI、末尾空白ページ抑止、WebPub `.md`↔`.html` リンク正規化＆ローカル画像インライン化、`sorane-mark.toml` `[publication]` 直接組版、および `--allow-safe-html`（`<div class="cover">` / `<span id="idx-...">` / 見出し `{.no-number}` / 単独画像 `{.figure}`）を実装（`phase21_book_readiness.rs`, `phase22_soranemark_direct.rs`）
+- **Variable Fonts・商業印刷規格・索引・複数脚注ストリーム・BiDi（Phase 19 / v0.8.0）**: OpenType `fvar` Variable Fonts（`font-variation-settings` / `font-optical-sizing: auto | none` / 連続 `wght` 軸）、`PDF/A-4` / `PDF/X-4`（CMYK ICC `/DestOutputProfile` + `/S /GTS_PDFX` `/OutputIntents` + `/GTS_PDFXVersion`）・厳密 `PDF/UA-1`（`/L`/`/LI`/`/Lbl`/`/LBody`・`/Formula`・要素単位 `/Lang`）、巻末索引生成（`data-index` / `data-index-sub` / `data-index-sort`、`role="doc-index"`、重複排除・ページ範囲圧縮・クリック可能リンク）、複数独立脚注ストリーム（`float: footnote(<name>)` / `data-footnote-stream`）、および Pure Rust UAX #9 BiDi（`direction: rtl` / `dir="rtl"` / `unicode-bidi` / 括弧鏡像反転 / L2 視覚並べ替え、`phase19_v08_varfonts_standards_index_bidi.rs`）を実装
+- **大規模スケーラビリティ・視覚回帰・堅牢化・API 安定化（Phase 20 / v1.0.0）**: `SelectorIndex` によるセレクタ索引化、`OnceLock` キャッシュ済み UA スタイル、`O(1)` 投機的スナップショット戻しによる 300〜1,000+ 頁対応、`IR_SCHEMA_VERSION = 1` / `ENGINE_VERSION` 契約、`hayro` 自動ラスタ監査＆ファジング（`phase20_v10_scale_visual_fuzz_and_api.rs`）、ライブラリ／CLI 双方での `#![forbid(unsafe_code)]`、公開列挙型の `#[non_exhaustive]` 化、CSS/フォント/WebPub/PDF/WASM の境界堅牢化（`v1_security_hardening.rs`）を実装
+- **書籍組版対応（Phase 21）＆ `sorane-mark 1.0` 直接組版（Phase 22）**: 再帰的 CSS `@import` 展開、`calc()` / `min()` / `max()` 長さ計算、`object-fit: contain | scale-down`、`columns` ショートハンドおよび `<ul>` / `<ol>` バランス多段組み、`@page` 内での `:root` カスタムプロパティ（`var(--...)`）解決、明示高さ / `min-height` 指定の表紙 Flexbox・入れ子 Flex/Grid（行バンド改ページを保持）、SVG `<foreignObject>` フォールバック（`svg_compat.rs`）、階層化 PDF アウトライン、`::before`/`::after` `float: footnote` とカウンタ重複抑止、`nowrap` 表列の最小幅保持、WebP `data:` URI、末尾空白ページ抑止、WebPub `.md`↔`.html` リンク正規化＆ローカル画像インライン化、`sorane-mark.toml` `[publication]` 直接組版、および `--allow-safe-html`（`<div class="cover">` / `<span id="idx-...">` / 見出し `{.no-number}` / 単独画像 `{.figure}`）を実装（`phase21_book_readiness.rs`, `phase22_soranemark_direct.rs`）
+- **v1.1 基盤品質強化（Step 1–2）**:
+  - **Step 1（PDF 規格外部検証・基準測定）**: `scripts/verify-pdf-standards.sh`（`veraPDF` `2b`/`4`/`ua1`/`2b+ua1` + ISO 15930-7 `PDF/X-4` 構造監査）、CI `pdf-standards-audit` ジョブ（`--require-verapdf`）、CLI `--cmyk-profile` / `--output-intent-name`、検証済み規格での `ImageInterpolation` 無効化、`PDF/X-4` 無条件 `/TrimBox`・非圧縮 XMP（`pdfxid:GTS_PDFXVersion`・決定論的 ID・`/ModDate`）、`PDF/UA-1` 単調見出しレベル補正＆装飾 `accent_bar` の `Artifact` 化、7 原型コーパス幾何監査（`v11_standards_and_quality_audit.rs`）、およびベンチマーク（`examples/bench_corpus.rs`）を追加
+  - **Step 2（テーブル拡充・縦書き `lang`/傍注・JLREQ 深化）**: `<caption>` / `caption-side`（`top` / `bottom` / `block-start` / `block-end`）、複数ページ `<tfoot>` 繰り返し（非最終ページの複製を `Artifact` 化）、`<colgroup>`/`<col>` および単一列セル幅ヒント、縦書き内水平アイランド表への共通適用、縦書き run 単位 `lang` の PDF/UA-1 `/Lang` 伝播（対照表含む）、縦書き `float: sidenote` のインラインフローからの抽出、および JLREQ 文字分類拡張（ノノカギ `U+301D`–`U+301F`、二の字点 `U+303B`、くの字点 `U+3033`/`U+3034`+`U+3035`）を実装（`v11_step2_tables_vertical_jlreq.rs`）
