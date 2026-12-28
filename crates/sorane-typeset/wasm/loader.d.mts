@@ -70,6 +70,7 @@ export interface FontBundleHandle {
   len(): number;
   isEmpty(): boolean;
   free(): void;
+  [Symbol.dispose]?(): void;
 }
 
 export type FontsArg = FontBundleHandle | FontInput[];
@@ -78,6 +79,7 @@ export interface WebPubLink {
   url: string;
   name?: string;
   rel?: string | string[];
+  pageBreakBefore?: string;
 }
 
 export interface WebPubManifest {

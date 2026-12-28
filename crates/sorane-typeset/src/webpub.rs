@@ -96,6 +96,7 @@ fn escape_html_attr(raw: &str) -> String {
         match ch {
             '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             _ => out.push(ch),
@@ -172,7 +173,11 @@ fn rewrite_chapter_hrefs(body: &str, url_to_anchor: &BTreeMap<String, String>) -
         };
         let raw_href = &after_quote[..end_quote];
         let rewritten = rewrite_single_href(raw_href, url_to_anchor);
-        out.push_str(&rewritten);
+        if rewritten == raw_href {
+            out.push_str(raw_href);
+        } else {
+            out.push_str(&escape_html_attr(&rewritten));
+        }
         out.push(quote);
         rest = &after_quote[end_quote + 1..];
     }
@@ -350,14 +355,8 @@ pub fn render_webpub_chapters_to_pdf(
     let (combined_html, merged_css) = combine_webpub_chapters(manifest, chapters, resource_css);
     let css_refs: Vec<&str> = merged_css.iter().map(String::as_str).collect();
     let doc = prepare_document(&combined_html, &css_refs);
-    let augmented;
-    let effective_fonts = if doc.stylesheet.font_faces.is_empty() {
-        fonts
-    } else {
-        augmented = fonts.with_stylesheet_font_faces(&doc.stylesheet);
-        &augmented
-    };
-    let tree = paginate_document(&doc, effective_fonts)?;
+    let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
+    let tree = paginate_document(&doc, &effective_fonts)?;
 
     let mut effective_opts = pdf_options.clone();
     if effective_opts.title.is_none() {
@@ -366,7 +365,7 @@ pub fn render_webpub_chapters_to_pdf(
     if effective_opts.lang.is_none() {
         effective_opts.lang = manifest.in_language.clone().or_else(|| doc.lang.clone());
     }
-    let pdf_bytes = render_pdf(&tree, effective_fonts, &effective_opts)?;
+    let pdf_bytes = render_pdf(&tree, &effective_fonts, &effective_opts)?;
     Ok((tree, pdf_bytes))
 }
 
@@ -437,48 +436,106 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Maximum total decoded bytes of local images inlined across a single HTML document (64 MiB).
+pub const MAX_TOTAL_LOCAL_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum size in bytes for a single WebPub text resource (manifest, CSS, or chapter: 32 MiB).
+const MAX_WEBPUB_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of chapters accepted in a single WebPub manifest.
+const MAX_WEBPUB_CHAPTERS: usize = 2048;
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Safely inline relative local `<img src="...">` assets as base64 `data:` URIs.
 ///
-/// Enforces `canonicalize`-based containment under `canon_root`, skips external/data URIs,
-/// ignores non-image extensions, and caps each asset at [`MAX_LOCAL_IMAGE_BYTES`].
+/// Enforces `canonicalize`-based containment under `canon_root`, skips external/data URIs and
+/// HTML comments, ignores non-image extensions, caches repeated canonical paths, and caps each
+/// asset at [`MAX_LOCAL_IMAGE_BYTES`] and total inlined payload at [`MAX_TOTAL_LOCAL_IMAGE_BYTES`].
 pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Path) -> String {
     let lower = html.to_ascii_lowercase();
     if !lower.contains("<img") {
         return html.to_owned();
     }
+    let Ok(eff_root) = std::fs::canonicalize(canon_root) else {
+        return html.to_owned();
+    };
 
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
+    let mut cache: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    let mut total_bytes = 0usize;
 
     while cursor < html.len() {
         let rest_lower = &lower[cursor..];
-        let Some(rel_img) = rest_lower.find("<img") else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let img_start = cursor + rel_img;
-        let after_name = img_start + 4;
-        let next_b = html.as_bytes().get(after_name).copied();
-        if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-            out.push_str(&html[cursor..after_name]);
-            cursor = after_name;
-            continue;
+        let next_comment = rest_lower.find("<!--");
+        let next_img = rest_lower.find("<img");
+        match (next_comment, next_img) {
+            (Some(c_rel), Some(i_rel)) if c_rel < i_rel => {
+                let c_start = cursor + c_rel;
+                let after_open = c_start + 4;
+                if let Some(end_rel) = html[after_open..].find("-->") {
+                    let c_end = after_open + end_rel + 3;
+                    out.push_str(&html[cursor..c_end]);
+                    cursor = c_end;
+                    continue;
+                } else {
+                    out.push_str(&html[cursor..]);
+                    break;
+                }
+            }
+            (_, Some(rel_img)) => {
+                let img_start = cursor + rel_img;
+                let after_name = img_start + 4;
+                let next_b = html.as_bytes().get(after_name).copied();
+                if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+                    out.push_str(&html[cursor..after_name]);
+                    cursor = after_name;
+                    continue;
+                }
+                let Some(tag_end_rel) = find_html_tag_end(&html[after_name..]) else {
+                    out.push_str(&html[cursor..]);
+                    break;
+                };
+                let tag_end = after_name + tag_end_rel + 1;
+                out.push_str(&html[cursor..img_start]);
+                let rewritten_tag = rewrite_img_src_tag(
+                    &html[img_start..tag_end],
+                    base_dir,
+                    &eff_root,
+                    &mut cache,
+                    &mut total_bytes,
+                );
+                out.push_str(&rewritten_tag);
+                cursor = tag_end;
+            }
+            _ => {
+                out.push_str(&html[cursor..]);
+                break;
+            }
         }
-        let Some(tag_end_rel) = find_html_tag_end(&html[after_name..]) else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let tag_end = after_name + tag_end_rel + 1;
-        out.push_str(&html[cursor..img_start]);
-        let rewritten_tag = rewrite_img_src_tag(&html[img_start..tag_end], base_dir, canon_root);
-        out.push_str(&rewritten_tag);
-        cursor = tag_end;
     }
 
     out
 }
 
-fn find_html_tag_end(s: &str) -> Option<usize> {
+pub(crate) fn find_html_tag_end(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
     for (i, b) in s.bytes().enumerate() {
         match quote {
@@ -492,7 +549,13 @@ fn find_html_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-fn rewrite_img_src_tag(tag: &str, base_dir: &Path, canon_root: &Path) -> String {
+fn rewrite_img_src_tag(
+    tag: &str,
+    base_dir: &Path,
+    canon_root: &Path,
+    cache: &mut BTreeMap<PathBuf, Option<String>>,
+    total_bytes: &mut usize,
+) -> String {
     let bytes = tag.as_bytes();
     let mut i = 4usize; // skip "<img"
     while i < bytes.len() {
@@ -541,7 +604,9 @@ fn rewrite_img_src_tag(tag: &str, base_dir: &Path, canon_root: &Path) -> String 
         };
         if attr_name.eq_ignore_ascii_case("src") {
             let raw_src = tag[val_start..val_end].trim();
-            if let Some(data_uri) = load_local_image_data_uri(raw_src, base_dir, canon_root) {
+            if let Some(data_uri) =
+                load_local_image_data_uri(raw_src, base_dir, canon_root, cache, total_bytes)
+            {
                 let mut out = String::with_capacity(tag.len() + data_uri.len());
                 out.push_str(&tag[..val_start]);
                 out.push_str(&data_uri);
@@ -555,7 +620,13 @@ fn rewrite_img_src_tag(tag: &str, base_dir: &Path, canon_root: &Path) -> String 
     tag.to_owned()
 }
 
-fn load_local_image_data_uri(raw_src: &str, base_dir: &Path, canon_root: &Path) -> Option<String> {
+fn load_local_image_data_uri(
+    raw_src: &str,
+    base_dir: &Path,
+    canon_root: &Path,
+    cache: &mut BTreeMap<PathBuf, Option<String>>,
+    total_bytes: &mut usize,
+) -> Option<String> {
     let lower = raw_src.to_ascii_lowercase();
     if raw_src.is_empty()
         || lower.starts_with("data:")
@@ -578,17 +649,38 @@ fn load_local_image_data_uri(raw_src: &str, base_dir: &Path, canon_root: &Path) 
     if !canon.starts_with(canon_root) || !canon.is_file() {
         return None;
     }
+    if let Some(cached) = cache.get(&canon) {
+        if let Some(uri) = cached {
+            if total_bytes.saturating_add(uri.len()) > MAX_TOTAL_LOCAL_IMAGE_BYTES {
+                return None;
+            }
+            *total_bytes = total_bytes.saturating_add(uri.len());
+            return Some(uri.clone());
+        }
+        return None;
+    }
     let mime = image_mime_for_path(&canon)?;
-    let meta = std::fs::metadata(&canon).ok()?;
-    if meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+    let remaining = MAX_TOTAL_LOCAL_IMAGE_BYTES.saturating_sub(*total_bytes);
+    let max_read = MAX_LOCAL_IMAGE_BYTES.min(remaining);
+    if max_read == 0 {
         return None;
     }
-    let bytes = std::fs::read(&canon).ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
-        return None;
-    }
+    let bytes = match read_bounded_bytes(&canon, max_read) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            cache.insert(canon, None);
+            return None;
+        }
+    };
     let b64 = BASE64_STANDARD.encode(&bytes);
-    Some(format!("data:{mime};base64,{b64}"))
+    let uri = format!("data:{mime};base64,{b64}");
+    if total_bytes.saturating_add(uri.len()) > MAX_TOTAL_LOCAL_IMAGE_BYTES {
+        cache.insert(canon, None);
+        return None;
+    }
+    *total_bytes = total_bytes.saturating_add(uri.len());
+    cache.insert(canon, Some(uri.clone()));
+    Some(uri)
 }
 
 /// Recursively resolve local CSS `@import` rules from `css_path`, confined to `canon_root`.
@@ -596,28 +688,34 @@ pub fn resolve_css_imports_from_file(
     css_path: &Path,
     canon_root: &Path,
 ) -> Result<String, TypesetError> {
+    let eff_root = std::fs::canonicalize(canon_root).map_err(|e| {
+        TypesetError::WebPub(format!(
+            "failed to resolve CSS root {}: {e}",
+            canon_root.display()
+        ))
+    })?;
     let canon = std::fs::canonicalize(css_path).map_err(|e| {
         TypesetError::WebPub(format!(
             "failed to resolve CSS file {}: {e}",
             css_path.display()
         ))
     })?;
-    if !canon.starts_with(canon_root) || !canon.is_file() {
+    if !canon.starts_with(&eff_root) || !canon.is_file() {
         return Err(TypesetError::WebPub(format!(
             "CSS file escapes allowed directory: {}",
             css_path.display()
         )));
     }
-    let text = std::fs::read_to_string(&canon).map_err(|e| {
+    let text = read_bounded_string(&canon, MAX_WEBPUB_TEXT_BYTES).map_err(|e| {
         TypesetError::WebPub(format!("failed to read CSS {}: {e}", canon.display()))
     })?;
     let mut visited = BTreeSet::new();
     visited.insert(canon.clone());
-    let base_dir = canon.parent().unwrap_or(canon_root);
+    let base_dir = canon.parent().unwrap_or(&eff_root);
     Ok(resolve_css_imports_inner(
         &text,
         base_dir,
-        canon_root,
+        &eff_root,
         0,
         &mut visited,
     ))
@@ -625,8 +723,11 @@ pub fn resolve_css_imports_from_file(
 
 /// Recursively resolve local CSS `@import` rules inside `css_text`, confined to `canon_root`.
 pub fn resolve_css_imports_in_text(css_text: &str, base_dir: &Path, canon_root: &Path) -> String {
+    let Ok(eff_root) = std::fs::canonicalize(canon_root) else {
+        return css_text.to_owned();
+    };
     let mut visited = BTreeSet::new();
-    resolve_css_imports_inner(css_text, base_dir, canon_root, 0, &mut visited)
+    resolve_css_imports_inner(css_text, base_dir, &eff_root, 0, &mut visited)
 }
 
 fn resolve_css_imports_inner(
@@ -662,12 +763,14 @@ fn resolve_css_imports_inner(
         if !canon.starts_with(canon_root) || !canon.is_file() || !visited.insert(canon.clone()) {
             continue;
         }
-        if let Ok(child_css) = std::fs::read_to_string(&canon) {
+        if let Ok(child_css) = read_bounded_string(&canon, MAX_WEBPUB_TEXT_BYTES) {
             let child_dir = canon.parent().unwrap_or(base_dir);
             let resolved =
                 resolve_css_imports_inner(&child_css, child_dir, canon_root, depth + 1, visited);
-            expanded.push_str(&resolved);
-            expanded.push('\n');
+            if expanded.len().saturating_add(resolved.len()) <= MAX_WEBPUB_TEXT_BYTES {
+                expanded.push_str(&resolved);
+                expanded.push('\n');
+            }
         }
     }
     expanded.push_str(css_text);
@@ -682,7 +785,13 @@ pub fn resolve_contained_file_under(
     rel_url: &str,
     label: &str,
 ) -> Result<PathBuf, TypesetError> {
-    resolve_contained_file(canon_root, base_dir, rel_url, label)
+    let eff_root = std::fs::canonicalize(canon_root).map_err(|e| {
+        TypesetError::WebPub(format!(
+            "failed to resolve root directory {}: {e}",
+            canon_root.display()
+        ))
+    })?;
+    resolve_contained_file(&eff_root, base_dir, rel_url, label)
 }
 
 /// Load a WebPub manifest file, `base_css`, shared CSS resources, and ordered chapters,
@@ -780,10 +889,15 @@ fn load_and_render_webpub_with_transform<F>(
 where
     F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
 {
-    let manifest_text = std::fs::read_to_string(manifest_path).map_err(|e| {
+    let manifest_text = read_bounded_string(manifest_path, MAX_WEBPUB_TEXT_BYTES).map_err(|e| {
         TypesetError::WebPub(format!("failed to read {}: {e}", manifest_path.display()))
     })?;
     let manifest = parse_webpub_manifest(&manifest_text)?;
+    if manifest.reading_order.len() > MAX_WEBPUB_CHAPTERS {
+        return Err(TypesetError::WebPub(format!(
+            "publication readingOrder exceeds {MAX_WEBPUB_CHAPTERS} chapters"
+        )));
+    }
 
     let mut owned_css: Vec<String> = Vec::new();
     for css in base_css {
@@ -804,7 +918,7 @@ where
     let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
     for item in &manifest.reading_order {
         let chapter_path = resolve_contained_file(canon_dir, dir, &item.url, "chapter")?;
-        let raw_text = std::fs::read_to_string(&chapter_path).map_err(|e| {
+        let raw_text = read_bounded_string(&chapter_path, MAX_WEBPUB_TEXT_BYTES).map_err(|e| {
             TypesetError::WebPub(format!(
                 "failed to read chapter {}: {e}",
                 chapter_path.display()

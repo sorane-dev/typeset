@@ -4,8 +4,6 @@
 
 mod comparison;
 
-use base64::Engine as _;
-
 use crate::{
     box_tree::{BoxId, BoxKind, LayoutBox, ReplacedKind, TableSectionKind},
     css::{selector::PseudoElement, values::ContentValue},
@@ -25,9 +23,10 @@ use crate::{
 use super::{
     Paginator,
     types::{
-        DrawItem, OutlineEntry, PreparedFootnote, RectPt, SemanticTag, TaggedDrawItem,
-        collect_plain_text, contains_replaced, emit_math_box, make_rect_item,
-        measure_svg_intrinsic_size, resolve_line_height_mult,
+        DecodedImageData, DrawItem, OutlineEntry, PreparedFootnote, RectPt, SemanticTag,
+        TaggedDrawItem, collect_plain_text, contains_replaced, decode_image_data_uri,
+        detect_raster_dimensions, emit_math_box, make_rect_item, measure_svg_intrinsic_size,
+        resolve_line_height_mult,
     },
 };
 
@@ -953,7 +952,8 @@ impl Paginator<'_> {
         if let Some(bx) = self.current.island_x {
             return (bx, self.current.island_w);
         }
-        let band_w = (self.current.content_w() * 0.62).clamp(160.0, self.current.content_w());
+        let cw = self.current.content_w().max(1.0);
+        let band_w = (cw * 0.62).clamp(160.0_f32.min(cw), cw);
         if band_w > self.current.remaining_block_w() && self.current.has_content {
             self.advance_vertical_column();
         }
@@ -1172,10 +1172,8 @@ impl Paginator<'_> {
                 self.current.island_y = cur_y + h + 10.0;
                 self.current.has_content = true;
             }
-            ReplacedKind::Image { src, alt } => {
-                if let Some(b64) = src.strip_prefix("data:image/svg+xml;base64,")
-                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                {
+            ReplacedKind::Image { src, alt } => match decode_image_data_uri(src) {
+                Some(DecodedImageData::Svg(bytes)) => {
                     let (iw, ih) =
                         measure_svg_intrinsic_size(&bytes, &self.usvg_fontdb, (180.0, 60.0));
                     let scale = (band_w / iw).min(1.0);
@@ -1196,7 +1194,32 @@ impl Paginator<'_> {
                     self.current.island_y = cur_y + h + 10.0;
                     self.current.has_content = true;
                 }
-            }
+                Some(DecodedImageData::Raster(data, format)) => {
+                    if let Some((px_w, px_h)) = detect_raster_dimensions(&data, format) {
+                        let iw = (px_w as f32 * 0.75).max(1.0);
+                        let ih = (px_h as f32 * 0.75).max(1.0);
+                        let scale = (band_w / iw).min(1.0);
+                        let w = (iw * scale).max(1.0);
+                        let h = (ih * scale).max(1.0);
+                        self.current.items.push(TaggedDrawItem {
+                            tag: SemanticTag::Figure { alt: alt.clone() },
+                            item: DrawItem::RasterImage {
+                                rect: RectPt {
+                                    x: band_x + (band_w - w) * 0.5,
+                                    y: cur_y,
+                                    w,
+                                    h,
+                                },
+                                data,
+                                format,
+                            },
+                        });
+                        self.current.island_y = cur_y + h + 10.0;
+                        self.current.has_content = true;
+                    }
+                }
+                None => {}
+            },
             ReplacedKind::MathMl { xml } => {
                 if let Some(math_node) = b
                     .dom_node

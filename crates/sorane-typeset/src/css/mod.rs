@@ -205,7 +205,7 @@ pub fn parse_stylesheet(css: &str) -> Stylesheet {
     let mut sheet = Stylesheet::default();
     let mut seq = 0usize;
     let mut parser = Parser::new(css);
-    parse_rule_list(&mut parser, None, &mut sheet, &mut seq);
+    parse_rule_list(&mut parser, None, &mut sheet, &mut seq, 0);
     sheet
 }
 
@@ -248,12 +248,19 @@ fn media_matches_print(prelude: &str) -> bool {
     })
 }
 
+const MAX_AT_RULE_NESTING: usize = 32;
+
 fn parse_rule_list(
     parser: &mut Parser<'_>,
     active_layer: Option<&str>,
     sheet: &mut Stylesheet,
     seq: &mut usize,
+    depth: usize,
 ) {
+    if depth >= MAX_AT_RULE_NESTING {
+        while parser.next().is_ok() {}
+        return;
+    }
     while !parser.is_exhausted() {
         let prelude_start = parser.position();
         let state = parser.state();
@@ -308,7 +315,7 @@ fn parse_rule_list(
                     match name.as_str() {
                         "media" => {
                             if media_matches_print(&prelude) {
-                                parse_rule_list(nested, active_layer, sheet, seq);
+                                parse_rule_list(nested, active_layer, sheet, seq, depth + 1);
                             } else {
                                 while nested.next().is_ok() {}
                             }
@@ -321,7 +328,7 @@ fn parse_rule_list(
                                 register_layer(sheet, layer_name);
                                 Some(layer_name.to_owned())
                             };
-                            parse_rule_list(nested, owned_layer.as_deref(), sheet, seq);
+                            parse_rule_list(nested, owned_layer.as_deref(), sheet, seq, depth + 1);
                         }
                         "page" => {
                             let (page_name, pseudos) = parse_page_prelude(&prelude);

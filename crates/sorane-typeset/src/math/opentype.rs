@@ -586,6 +586,10 @@ fn parse_constants(data: &[u8], base: usize, upem: f32) -> Option<MathConstantsT
     })
 }
 
+const MAX_MATH_COVERAGE_GLYPHS: usize = 4096;
+const MAX_MATH_KERN_HEIGHTS: usize = 256;
+const MAX_MATH_VARIANTS_PER_GLYPH: usize = 256;
+
 fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
     let Some(format) = read_u16(data, off) else {
         return Vec::new();
@@ -596,7 +600,10 @@ fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
             let Some(count) = read_u16(data, off + 2) else {
                 return out;
             };
-            for i in 0..usize::from(count) {
+            let avail = data.len().saturating_sub(off + 4) / 2;
+            let n = usize::from(count).min(avail).min(MAX_MATH_COVERAGE_GLYPHS);
+            out.reserve(n);
+            for i in 0..n {
                 if let Some(gid) = read_u16(data, off + 4 + i * 2) {
                     out.push(gid);
                 }
@@ -606,7 +613,11 @@ fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
             let Some(range_count) = read_u16(data, off + 2) else {
                 return out;
             };
-            for i in 0..usize::from(range_count) {
+            let avail_ranges = data.len().saturating_sub(off + 4) / 6;
+            let n_ranges = usize::from(range_count)
+                .min(avail_ranges)
+                .min(MAX_MATH_COVERAGE_GLYPHS);
+            for i in 0..n_ranges {
                 let rec = off + 4 + i * 6;
                 let (Some(start), Some(end), Some(start_cov)) = (
                     read_u16(data, rec),
@@ -618,8 +629,11 @@ fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
                 if end < start {
                     continue;
                 }
-                let span = usize::from(end - start) + 1;
                 let base_idx = usize::from(start_cov);
+                if base_idx >= MAX_MATH_COVERAGE_GLYPHS {
+                    continue;
+                }
+                let span = (usize::from(end - start) + 1).min(MAX_MATH_COVERAGE_GLYPHS - base_idx);
                 if out.len() < base_idx + span {
                     out.resize(base_idx + span, 0);
                 }
@@ -643,7 +657,9 @@ fn parse_math_value_map(data: &[u8], table_off: usize, upem: f32) -> HashMap<u16
         return map;
     }
     let glyphs = parse_coverage_glyphs(data, table_off + usize::from(cov_rel));
-    let lim = usize::from(count).min(glyphs.len());
+    let lim = usize::from(count)
+        .min(glyphs.len())
+        .min(MAX_MATH_COVERAGE_GLYPHS);
     for (i, &gid) in glyphs.iter().take(lim).enumerate() {
         if let Some(val_em) = read_math_val_em(data, table_off + 4 + i * 4, upem) {
             map.insert(gid, val_em);
@@ -654,6 +670,15 @@ fn parse_math_value_map(data: &[u8], table_off: usize, upem: f32) -> HashMap<u16
 
 fn parse_math_kern_table(data: &[u8], off: usize, upem: f32) -> Option<MathKernTable> {
     let height_count = read_u16(data, off)? as usize;
+    if height_count > MAX_MATH_KERN_HEIGHTS {
+        return None;
+    }
+    let required = 2usize
+        .checked_add(height_count.checked_mul(8)?)?
+        .checked_add(4)?;
+    if off.checked_add(required)? > data.len() {
+        return None;
+    }
     let mut correction_heights_em = Vec::with_capacity(height_count);
     for i in 0..height_count {
         correction_heights_em.push(read_math_val_em(data, off + 2 + i * 4, upem)?);
@@ -679,7 +704,9 @@ fn parse_math_kern_info(data: &[u8], table_off: usize, upem: f32) -> HashMap<u16
         return map;
     }
     let glyphs = parse_coverage_glyphs(data, table_off + usize::from(cov_rel));
-    let lim = usize::from(count).min(glyphs.len());
+    let lim = usize::from(count)
+        .min(glyphs.len())
+        .min(MAX_MATH_COVERAGE_GLYPHS);
     for (i, &gid) in glyphs.iter().take(lim).enumerate() {
         let rec_off = table_off + 4 + i * 8;
         let read_corner = |delta: usize| -> Option<MathKernTable> {
@@ -749,7 +776,7 @@ fn parse_variants(data: &[u8], base: usize, upem: f32) -> Option<(f32, VariantsM
             return map;
         }
         let glyphs = parse_coverage_glyphs(data, base + cov_rel);
-        let lim = count.min(glyphs.len());
+        let lim = count.min(glyphs.len()).min(MAX_MATH_COVERAGE_GLYPHS);
         for (i, &gid) in glyphs.iter().take(lim).enumerate() {
             let Some(constr_rel) = read_u16(data, offs_start + i * 2) else {
                 continue;
@@ -761,8 +788,12 @@ fn parse_variants(data: &[u8], base: usize, upem: f32) -> Option<(f32, VariantsM
             let Some(var_count) = read_u16(data, c_off + 2) else {
                 continue;
             };
-            let mut vars = Vec::with_capacity(usize::from(var_count));
-            for v in 0..usize::from(var_count) {
+            let avail_vars = data.len().saturating_sub(c_off + 4) / 4;
+            let n_vars = usize::from(var_count)
+                .min(avail_vars)
+                .min(MAX_MATH_VARIANTS_PER_GLYPH);
+            let mut vars = Vec::with_capacity(n_vars);
+            for v in 0..n_vars {
                 let rec = c_off + 4 + v * 4;
                 if let (Some(vgid), Some(adv)) = (read_u16(data, rec), read_u16(data, rec + 2)) {
                     vars.push(MathGlyphVariant {

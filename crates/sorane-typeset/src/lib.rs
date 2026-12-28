@@ -14,6 +14,8 @@
 //! 8. [`webpub`]: Multi-chapter W3C / Vivliostyle Web Publication Manifest (`publication.json`) concatenation.
 //! 9. [`wasm`]: `wasm-bindgen` bindings and option parsers for browser/edge execution.
 
+#![forbid(unsafe_code)]
+
 pub mod bidi;
 pub mod box_tree;
 pub mod counter_style;
@@ -54,6 +56,7 @@ pub const IR_SCHEMA_VERSION: u32 = 1;
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Errors returned by font loading, layout, PDF serialization, or WebPub loading.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypesetError {
     /// Failed to parse or register a font face.
@@ -142,18 +145,12 @@ pub fn render_html_to_pdf(
     pdf_options: &PdfOptions,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
     let doc = prepare_document(html, extra_css);
-    let augmented;
-    let effective_fonts = if doc.stylesheet.font_faces.is_empty() {
-        fonts
-    } else {
-        augmented = fonts.with_stylesheet_font_faces(&doc.stylesheet);
-        &augmented
-    };
-    let tree = paginate_document(&doc, effective_fonts)?;
+    let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
+    let tree = paginate_document(&doc, &effective_fonts)?;
     let mut effective_opts = pdf_options.clone();
     if effective_opts.lang.is_none() {
         effective_opts.lang = doc.lang.clone();
     }
-    let pdf_bytes = render_pdf(&tree, effective_fonts, &effective_opts)?;
+    let pdf_bytes = render_pdf(&tree, &effective_fonts, &effective_opts)?;
     Ok((tree, pdf_bytes))
 }

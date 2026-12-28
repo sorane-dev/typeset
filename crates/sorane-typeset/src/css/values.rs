@@ -82,10 +82,10 @@ fn parse_length_token(parser: &mut Parser<'_>) -> Option<LengthPercentage> {
     match parser.next().ok()? {
         Token::Ident(ident) if ident.eq_ignore_ascii_case("auto") => Some(LengthPercentage::Auto),
         Token::Number { value, .. } if *value == 0.0 => Some(LengthPercentage::Zero),
-        Token::Percentage { unit_value, .. } => {
+        Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
             Some(LengthPercentage::Percent(*unit_value * 100.0))
         }
-        Token::Dimension { value, unit, .. } => {
+        Token::Dimension { value, unit, .. } if value.is_finite() => {
             let v = *value;
             match unit.to_ascii_lowercase().as_str() {
                 "pt" => Some(LengthPercentage::Pt(v)),
@@ -140,12 +140,14 @@ pub fn parse_box_shorthand_2(raw: &str) -> Option<[LengthPercentage; 2]> {
     }
 }
 
+const MAX_MATH_EXPR_DEPTH: usize = 32;
+
 /// Evaluate a CSS `calc(...)` expression supporting `+`, `-`, `*`, `/`, parentheses,
 /// unary signs, lengths, and numeric scalars into typographic points (`pt`).
 pub fn eval_calc_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
     let trimmed = raw.trim();
     let inner = strip_css_fn(trimmed, "calc")?;
-    eval_calc_expr(inner, font_size_pt, root_font_size_pt)
+    eval_calc_expr(inner, font_size_pt, root_font_size_pt, 0)
 }
 
 /// Evaluate CSS math length functions `calc(...)`, `min(...)`, and `max(...)` into points (`pt`).
@@ -153,20 +155,32 @@ pub fn eval_calc_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Opt
 /// For `min(...)` / `max(...)`, unresolvable arguments (e.g. viewport units like `vw`) are
 /// skipped; `None` is returned only when no argument resolves.
 pub fn eval_math_length_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
+    eval_math_length_pt_depth(raw, font_size_pt, root_font_size_pt, 0)
+}
+
+fn eval_math_length_pt_depth(
+    raw: &str,
+    font_size_pt: f32,
+    root_font_size_pt: f32,
+    depth: usize,
+) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH {
+        return None;
+    }
     let trimmed = raw.trim();
     if let Some(inner) = strip_css_fn(trimmed, "calc") {
-        return eval_calc_expr(inner, font_size_pt, root_font_size_pt);
+        return eval_calc_expr(inner, font_size_pt, root_font_size_pt, depth + 1);
     }
     if let Some(inner) = strip_css_fn(trimmed, "min") {
         return split_top_level_commas(inner)
             .into_iter()
-            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt))
+            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt, depth + 1))
             .reduce(f32::min);
     }
     if let Some(inner) = strip_css_fn(trimmed, "max") {
         return split_top_level_commas(inner)
             .into_iter()
-            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt))
+            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt, depth + 1))
             .reduce(f32::max);
     }
     None
@@ -190,31 +204,50 @@ fn strip_css_fn<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-fn eval_math_arg_pt(arg: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
+fn eval_math_arg_pt(
+    arg: &str,
+    font_size_pt: f32,
+    root_font_size_pt: f32,
+    depth: usize,
+) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH {
+        return None;
+    }
     let t = arg.trim();
-    if let Some(v) = eval_math_length_pt(t, font_size_pt, root_font_size_pt) {
+    if let Some(v) = eval_math_length_pt_depth(t, font_size_pt, root_font_size_pt, depth + 1) {
         return Some(v);
     }
     if let Some(v) =
         parse_length_percentage(t).and_then(|l| l.to_pt(font_size_pt, root_font_size_pt, None))
     {
-        return Some(v);
+        return v.is_finite().then_some(v);
     }
     // Support bare arithmetic inside min()/max() arguments (e.g. `min(10pt * 2, 1in)`).
-    eval_calc_expr(t, font_size_pt, root_font_size_pt)
+    eval_calc_expr(t, font_size_pt, root_font_size_pt, depth + 1)
 }
 
-fn eval_calc_expr(inner: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
+fn eval_calc_expr(
+    inner: &str,
+    font_size_pt: f32,
+    root_font_size_pt: f32,
+    depth: usize,
+) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH {
+        return None;
+    }
     let mut parser = Parser::new(inner);
-    let val = parse_calc_add(&mut parser, font_size_pt, root_font_size_pt)?;
+    let val = parse_calc_add(&mut parser, font_size_pt, root_font_size_pt, depth + 1)?;
     if parser.next().is_ok() || !val.is_finite() {
         return None;
     }
     Some(val)
 }
 
-fn parse_calc_add(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32> {
-    let mut lhs = parse_calc_mul(parser, fs, root_fs)?;
+fn parse_calc_add(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH {
+        return None;
+    }
+    let mut lhs = parse_calc_mul(parser, fs, root_fs, depth)?;
     while !parser.is_exhausted() {
         let state = parser.state();
         let op = match parser.next() {
@@ -225,23 +258,26 @@ fn parse_calc_add(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32>
                 break;
             }
         };
-        let rhs = parse_calc_mul(parser, fs, root_fs)?;
+        let rhs = parse_calc_mul(parser, fs, root_fs, depth)?;
         lhs += op * rhs;
     }
     Some(lhs)
 }
 
-fn parse_calc_mul(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32> {
-    let mut lhs = parse_calc_primary(parser, fs, root_fs)?;
+fn parse_calc_mul(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH {
+        return None;
+    }
+    let mut lhs = parse_calc_primary(parser, fs, root_fs, depth)?;
     while !parser.is_exhausted() {
         let state = parser.state();
         match parser.next() {
             Ok(Token::Delim('*')) => {
-                let rhs = parse_calc_primary(parser, fs, root_fs)?;
+                let rhs = parse_calc_primary(parser, fs, root_fs, depth)?;
                 lhs *= rhs;
             }
             Ok(Token::Delim('/')) => {
-                let rhs = parse_calc_primary(parser, fs, root_fs)?;
+                let rhs = parse_calc_primary(parser, fs, root_fs, depth)?;
                 if rhs.abs() < 1e-6 {
                     return None;
                 }
@@ -256,15 +292,18 @@ fn parse_calc_mul(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32>
     Some(lhs)
 }
 
-fn parse_calc_primary(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<f32> {
+fn parse_calc_primary(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH {
+        return None;
+    }
     let state = parser.state();
     match parser.next().ok()? {
-        Token::Delim('+') => parse_calc_primary(parser, fs, root_fs),
-        Token::Delim('-') => parse_calc_primary(parser, fs, root_fs).map(|v| -v),
-        Token::Number { value, .. } => Some(*value),
+        Token::Delim('+') => parse_calc_primary(parser, fs, root_fs, depth + 1),
+        Token::Delim('-') => parse_calc_primary(parser, fs, root_fs, depth + 1).map(|v| -v),
+        Token::Number { value, .. } if value.is_finite() => Some(*value),
         Token::ParenthesisBlock => parser
             .parse_nested_block(|nested| {
-                parse_calc_add(nested, fs, root_fs)
+                parse_calc_add(nested, fs, root_fs, depth + 1)
                     .ok_or_else(|| nested.new_error_for_next_token::<()>())
             })
             .ok(),
@@ -276,14 +315,14 @@ fn parse_calc_primary(parser: &mut Parser<'_>, fs: f32, root_fs: f32) -> Option<
                 })
                 .ok()?;
             match fn_name.as_str() {
-                "calc" => eval_calc_expr(&raw_args, fs, root_fs),
+                "calc" => eval_calc_expr(&raw_args, fs, root_fs, depth + 1),
                 "min" => split_top_level_commas(&raw_args)
                     .into_iter()
-                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs))
+                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs, depth + 1))
                     .reduce(f32::min),
                 "max" => split_top_level_commas(&raw_args)
                     .into_iter()
-                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs))
+                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs, depth + 1))
                     .reduce(f32::max),
                 _ => None,
             }
@@ -776,35 +815,62 @@ pub fn parse_counter_ops(raw: &str, default_value: i32) -> Vec<CounterOp> {
     ops
 }
 
-/// Expand CSS `var(--name[, fallback])` references using `custom_props` (depth limit 16).
+const MAX_VAR_DEPTH: usize = 16;
+const MAX_RESOLVED_VAR_BYTES: usize = 16 * 1024;
+
+/// Expand CSS `var(--name[, fallback])` references using `custom_props`
+/// with cycle detection, depth cap (16), and expanded-output byte budget.
 pub fn resolve_vars(raw: &str, custom_props: &BTreeMap<String, String>) -> String {
-    if raw.windows_ignore_ascii_case_find("var(").is_none() {
+    if find_ascii_ci(raw, "var(").is_none() {
         return raw.to_owned();
     }
-    resolve_vars_depth(raw, custom_props, 0)
+    let mut active: Vec<&str> = Vec::new();
+    let mut budget = MAX_RESOLVED_VAR_BYTES.max(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_RESOLVED_VAR_BYTES));
+    resolve_vars_inner(raw, custom_props, 0, &mut active, &mut budget, &mut out);
+    out
 }
 
-fn resolve_vars_depth(raw: &str, custom_props: &BTreeMap<String, String>, depth: usize) -> String {
-    if depth >= 16 {
-        return raw.to_owned();
+fn push_bounded(out: &mut String, s: &str, budget: &mut usize) -> bool {
+    if s.len() > *budget {
+        *budget = 0;
+        return false;
     }
-    let mut out = String::with_capacity(raw.len());
+    out.push_str(s);
+    *budget -= s.len();
+    true
+}
+
+fn resolve_vars_inner<'a>(
+    raw: &str,
+    custom_props: &'a BTreeMap<String, String>,
+    depth: usize,
+    active: &mut Vec<&'a str>,
+    budget: &mut usize,
+    out: &mut String,
+) {
+    if *budget == 0 {
+        return;
+    }
+    if depth >= MAX_VAR_DEPTH {
+        let _ = push_bounded(out, raw, budget);
+        return;
+    }
     let mut cursor = 0usize;
     let bytes = raw.as_bytes();
 
-    while cursor < bytes.len() {
+    while cursor < bytes.len() && *budget > 0 {
         let remaining = &raw[cursor..];
-        let Some(pos) = remaining
-            .windows_ignore_ascii_case_find("var(")
-            .or_else(|| remaining.find("VAR("))
-        else {
-            out.push_str(remaining);
+        let Some(pos) = find_ascii_ci(remaining, "var(") else {
+            let _ = push_bounded(out, remaining, budget);
             break;
         };
-        out.push_str(&remaining[..pos]);
+        if !push_bounded(out, &remaining[..pos], budget) {
+            break;
+        }
         let args_start = cursor + pos + 4;
         let Some(close_rel) = find_matching_paren(&raw[args_start..]) else {
-            out.push_str(&remaining[pos..]);
+            let _ = push_bounded(out, &remaining[pos..], budget);
             break;
         };
         let args = &raw[args_start..args_start + close_rel];
@@ -815,27 +881,29 @@ fn resolve_vars_depth(raw: &str, custom_props: &BTreeMap<String, String>, depth:
         } else {
             String::new()
         };
-        if let Some(val) = custom_props.get(var_name) {
-            out.push_str(&resolve_vars_depth(val, custom_props, depth + 1));
+        if let Some((key, val)) = custom_props.get_key_value(var_name) {
+            let key_str = key.as_str();
+            if !active.contains(&key_str) {
+                active.push(key_str);
+                resolve_vars_inner(val, custom_props, depth + 1, active, budget, out);
+                active.pop();
+            }
         } else if !fallback.is_empty() {
-            out.push_str(&resolve_vars_depth(&fallback, custom_props, depth + 1));
+            resolve_vars_inner(&fallback, custom_props, depth + 1, active, budget, out);
         }
         cursor = args_start + close_rel + 1;
     }
-    out
 }
 
-trait FindAsciiCi {
-    fn windows_ignore_ascii_case_find(&self, needle: &str) -> Option<usize>;
-}
-
-impl FindAsciiCi for str {
-    fn windows_ignore_ascii_case_find(&self, needle: &str) -> Option<usize> {
-        let nb = needle.as_bytes();
-        self.as_bytes()
-            .windows(nb.len())
-            .position(|w| w.eq_ignore_ascii_case(nb))
+/// ASCII case-insensitive substring search returning the byte offset of the first match.
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return None;
     }
+    hb.windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
 }
 
 fn find_matching_paren(raw: &str) -> Option<usize> {

@@ -19,7 +19,7 @@ use crate::{
 use inline_collect::InlineStyleCtx;
 
 use super::{
-    Paginator,
+    MAX_PAGES, Paginator,
     types::{
         ActiveContainerAxis, ContainerChromeSpec, DrawItem, OutlineEntry, PreparedFootnote, RectPt,
         SemanticTag, TaggedDrawItem, collect_plain_text, make_box_chrome_items, make_rect_item,
@@ -622,10 +622,17 @@ impl Paginator<'_> {
             let orphans_n = orphans.max(1) as usize;
             let widows_n = widows.max(1) as usize;
             let mut idx = 0usize;
+            let mut orphan_deferred_idx: Option<usize> = None;
             while idx < lines.len() {
+                if self.completed.len() >= MAX_PAGES {
+                    break;
+                }
                 let line = &lines[idx];
                 if line.line_height_pt > self.current.remaining_h() && self.current.has_content {
                     self.advance_column_or_page();
+                    if self.completed.len() >= MAX_PAGES {
+                        break;
+                    }
                 }
                 let mut fit = 0usize;
                 let mut used = 0.0_f32;
@@ -640,7 +647,8 @@ impl Paginator<'_> {
                 }
                 let remaining_after = lines.len() - (idx + fit);
                 if remaining_after > 0 && self.current.has_content {
-                    if fit < orphans_n {
+                    if fit < orphans_n && orphan_deferred_idx != Some(idx) {
+                        orphan_deferred_idx = Some(idx);
                         self.advance_column_or_page();
                         continue;
                     }

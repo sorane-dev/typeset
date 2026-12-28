@@ -2,8 +2,6 @@
 
 //! Local `taffy` Flex/Grid delegation for unfragmented containers and subtree measurement helpers.
 
-use base64::Engine as _;
-
 use crate::{
     box_tree::{BoxId, BoxKind, LayoutBox, LogicalBoxTree, ReplacedKind},
     css::values::parse_length_percentage,
@@ -19,9 +17,9 @@ use crate::{
 use super::{
     Paginator,
     types::{
-        DomClassExt, DrawItem, ImageFormat, RectPt, SemanticTag, SvgFontDb, TaggedDrawItem,
-        collect_plain_text, contains_replaced, detect_raster_dimensions, emit_math_box,
-        measure_svg_intrinsic_size, resolve_line_height_mult,
+        DomClassExt, DrawItem, RectPt, SemanticTag, SvgFontDb, TaggedDrawItem, collect_plain_text,
+        contains_replaced, detect_raster_dimensions, emit_math_box, measure_svg_intrinsic_size,
+        resolve_line_height_mult,
     },
 };
 
@@ -996,7 +994,7 @@ fn measure_natural_inline_width(
         .iter()
         .map(|l| l.inline_size_pt)
         .fold(0.0_f32, f32::max)
-        .clamp(1.0, max_w)
+        .clamp(1.0, max_w.max(1.0))
 }
 
 pub(super) fn measure_box_in_width(
@@ -1292,7 +1290,7 @@ pub(super) fn parse_grid_template_columns(
             if matches!(count_s, "auto-fit" | "auto-fill") {
                 let min_pt = extract_min_length_pt(track_s, fs, root_fs, container_w)
                     .unwrap_or(15.0 * root_fs);
-                let cols = (container_w / min_pt.max(72.0)).floor().max(1.0) as u16;
+                let cols = ((container_w / min_pt.max(72.0)).floor().max(1.0) as u16).min(64);
                 return evenly_sized_tracks(cols);
             }
             if let Ok(n) = count_s.parse::<u16>()
@@ -1393,39 +1391,22 @@ pub(super) fn parse_non_repeated_track(
     minmax(auto(), auto())
 }
 
-pub(super) enum DecodedDataImage {
-    Svg(Vec<u8>),
-    Raster(Vec<u8>, ImageFormat),
-}
+pub(super) use super::types::DecodedImageData as DecodedDataImage;
 
 pub(super) fn decode_data_uri_image(
     src: &str,
     usvg_fontdb: &SvgFontDb,
 ) -> Option<(DecodedDataImage, f32, f32)> {
-    let trimmed = src.trim();
-    if let Some(b64) = trimmed.strip_prefix("data:image/svg+xml;base64,") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .ok()?;
-        let (iw, ih) = measure_svg_intrinsic_size(&bytes, usvg_fontdb, (180.0, 60.0));
-        return Some((DecodedDataImage::Svg(bytes), iw, ih));
+    match super::types::decode_image_data_uri(src)? {
+        DecodedDataImage::Svg(bytes) => {
+            let (iw, ih) = measure_svg_intrinsic_size(&bytes, usvg_fontdb, (180.0, 60.0));
+            Some((DecodedDataImage::Svg(bytes), iw, ih))
+        }
+        DecodedDataImage::Raster(data, format) => {
+            let (px_w, px_h) = detect_raster_dimensions(&data, format)?;
+            let iw = (px_w as f32 * 0.75).max(1.0);
+            let ih = (px_h as f32 * 0.75).max(1.0);
+            Some((DecodedDataImage::Raster(data, format), iw, ih))
+        }
     }
-    let (format, b64) = if let Some(rest) = trimmed.strip_prefix("data:image/png;base64,") {
-        (ImageFormat::Png, rest)
-    } else if let Some(rest) = trimmed
-        .strip_prefix("data:image/jpeg;base64,")
-        .or_else(|| trimmed.strip_prefix("data:image/jpg;base64,"))
-    {
-        (ImageFormat::Jpeg, rest)
-    } else {
-        let rest = trimmed.strip_prefix("data:image/webp;base64,")?;
-        (ImageFormat::Webp, rest)
-    };
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .ok()?;
-    let (px_w, px_h) = detect_raster_dimensions(&data, format)?;
-    let iw = (px_w as f32 * 0.75).max(1.0);
-    let ih = (px_h as f32 * 0.75).max(1.0);
-    Some((DecodedDataImage::Raster(data, format), iw, ih))
 }

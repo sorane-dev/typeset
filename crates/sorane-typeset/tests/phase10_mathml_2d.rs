@@ -114,6 +114,7 @@ fn path_bounds(commands: &[PathCommand]) -> (f32, f32, f32, f32) {
                 visit(x, y);
             }
             PathCommand::Close => {}
+            _ => {}
         }
     }
     (min_x, max_x, min_y, max_y)

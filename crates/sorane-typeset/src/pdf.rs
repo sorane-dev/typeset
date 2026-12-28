@@ -53,6 +53,7 @@ use crate::{
 const MARKS_PAD_PT: f32 = 18.0;
 
 /// PDF conformance standard enforced by `krilla` validators and prepress output intent export.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PdfStandard {
     /// Standard PDF 1.7 without strict archival/accessibility validation.
@@ -357,7 +358,7 @@ fn build_krilla_glyphs(
     font_size_pt: f32,
     skip_notdef: bool,
 ) -> Vec<KrillaGlyph> {
-    if glyphs.is_empty() || font_size_pt <= 0.0 {
+    if glyphs.is_empty() || !font_size_pt.is_finite() || font_size_pt <= 0.0 {
         return Vec::new();
     }
     let inv = 1.0 / font_size_pt;
@@ -684,7 +685,10 @@ pub fn render_pdf(
         let media_h = trim_h + 2.0 * offset;
 
         let Some(mut page_settings) = PageSettings::from_wh(media_w, media_h) else {
-            continue;
+            return Err(TypesetError::PdfEncode(format!(
+                "invalid PDF page dimensions ({media_w}x{media_h} pt) on page {}",
+                page_idx + 1
+            )));
         };
         if bleed > 0.0 || has_marks {
             page_settings = page_settings
@@ -767,13 +771,20 @@ pub fn render_pdf(
                     color,
                     width_pt,
                 } => {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(*x1, *y1);
-                    pb.line_to(*x2, *y2);
-                    if let Some(path) = pb.finish() {
-                        surface.set_fill(None);
-                        surface.set_stroke(Some(to_krilla_stroke(color, *width_pt)));
-                        surface.draw_path(&path);
+                    if x1.is_finite()
+                        && y1.is_finite()
+                        && x2.is_finite()
+                        && y2.is_finite()
+                        && width_pt.is_finite()
+                    {
+                        let mut pb = PathBuilder::new();
+                        pb.move_to(*x1, *y1);
+                        pb.line_to(*x2, *y2);
+                        if let Some(path) = pb.finish() {
+                            surface.set_fill(None);
+                            surface.set_stroke(Some(to_krilla_stroke(color, *width_pt)));
+                            surface.draw_path(&path);
+                        }
                     }
                 }
                 DrawItem::Path {
@@ -783,10 +794,15 @@ pub fn render_pdf(
                 } => {
                     if !commands.is_empty() {
                         let mut pb = PathBuilder::new();
+                        let mut all_finite = true;
                         for cmd in commands {
                             match cmd {
-                                PathCommand::MoveTo { x, y } => pb.move_to(*x, *y),
-                                PathCommand::LineTo { x, y } => pb.line_to(*x, *y),
+                                PathCommand::MoveTo { x, y } if x.is_finite() && y.is_finite() => {
+                                    pb.move_to(*x, *y);
+                                }
+                                PathCommand::LineTo { x, y } if x.is_finite() && y.is_finite() => {
+                                    pb.line_to(*x, *y);
+                                }
                                 PathCommand::CubicTo {
                                     cx1,
                                     cy1,
@@ -794,11 +810,23 @@ pub fn render_pdf(
                                     cy2,
                                     x,
                                     y,
-                                } => pb.cubic_to(*cx1, *cy1, *cx2, *cy2, *x, *y),
+                                } if cx1.is_finite()
+                                    && cy1.is_finite()
+                                    && cx2.is_finite()
+                                    && cy2.is_finite()
+                                    && x.is_finite()
+                                    && y.is_finite() =>
+                                {
+                                    pb.cubic_to(*cx1, *cy1, *cx2, *cy2, *x, *y);
+                                }
                                 PathCommand::Close => pb.close(),
+                                _ => {
+                                    all_finite = false;
+                                    break;
+                                }
                             }
                         }
-                        if let Some(path) = pb.finish() {
+                        if all_finite && let Some(path) = pb.finish() {
                             surface.set_fill(fill.as_ref().map(to_krilla_fill));
                             surface.set_stroke(stroke.as_ref().map(|(c, w)| {
                                 let mut s = to_krilla_stroke(c, *w);
@@ -825,13 +853,19 @@ pub fn render_pdf(
                     font_variations,
                     ..
                 } => {
-                    if let Some(font) = resolve_krilla_font(
-                        font_id.0,
-                        font_variations,
-                        fonts,
-                        &krilla_fonts,
-                        &mut var_font_cache,
-                    ) && !glyphs.is_empty()
+                    if x.is_finite()
+                        && baseline_y.is_finite()
+                        && font_size_pt.is_finite()
+                        && *font_size_pt > 0.0
+                        && rotation_deg.is_finite()
+                        && let Some(font) = resolve_krilla_font(
+                            font_id.0,
+                            font_variations,
+                            fonts,
+                            &krilla_fonts,
+                            &mut var_font_cache,
+                        )
+                        && !glyphs.is_empty()
                     {
                         let kg = build_krilla_glyphs(glyphs, text, *font_size_pt, is_validated);
                         if !kg.is_empty() {
@@ -868,7 +902,10 @@ pub fn render_pdf(
                     if options.enable_links
                         && let Some(url) = href.as_deref()
                     {
-                        let target = if let Some(frag) = url.strip_prefix('#') {
+                        let has_ctl = url.bytes().any(|b| b < 0x20 || b == 0x7f);
+                        let target = if has_ctl {
+                            None
+                        } else if let Some(frag) = url.strip_prefix('#') {
                             tree.anchors.get(frag).map(|anchor| {
                                 let tgt_off =
                                     page_offsets.get(anchor.page_index).copied().unwrap_or(0.0);
@@ -877,15 +914,18 @@ pub fn render_pdf(
                                     Point::from_xy(0.0, anchor.y_pt + tgt_off),
                                 )))
                             })
-                        } else if url.starts_with("http://")
-                            || url.starts_with("https://")
-                            || url.starts_with("mailto:")
-                        {
-                            Some(Target::Action(Action::Link(LinkAction::new(
-                                url.to_owned(),
-                            ))))
                         } else {
-                            None
+                            let lower = url.to_ascii_lowercase();
+                            if lower.starts_with("http://")
+                                || lower.starts_with("https://")
+                                || lower.starts_with("mailto:")
+                            {
+                                Some(Target::Action(Action::Link(LinkAction::new(
+                                    url.to_owned(),
+                                ))))
+                            } else {
+                                None
+                            }
                         };
                         if let Some(target) = target {
                             let link_rect = if rotation_deg.abs() > 0.01 {
@@ -1082,7 +1122,13 @@ fn escape_pdf_literal(s: &str) -> String {
             ')' => out.push_str("\\)"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            c if c.is_ascii_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\{:03o}", c as u8);
+            }
+            _ => out.push('?'),
         }
     }
     out
@@ -1159,9 +1205,50 @@ fn extract_balanced_dict(data: &[u8], start_search: usize) -> Option<&[u8]> {
     None
 }
 
-fn find_indirect_obj_dict(pdf: &[u8], obj_num: usize) -> Option<&[u8]> {
+/// Look up an indirect object's byte offset from a classic ASCII `xref` table at `xref_offset`.
+fn lookup_xref_obj_offset(pdf: &[u8], xref_offset: usize, target_obj: usize) -> Option<usize> {
+    let tail = pdf.get(xref_offset..)?;
+    let text = std::str::from_utf8(tail).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "xref" {
+        return None;
+    }
+    while let Some(header) = lines.next() {
+        let h = header.trim();
+        if h.is_empty() {
+            continue;
+        }
+        if h.starts_with("trailer") {
+            break;
+        }
+        let mut parts = h.split_ascii_whitespace();
+        let first_obj: usize = parts.next()?.parse().ok()?;
+        let count: usize = parts.next()?.parse().ok()?;
+        for i in 0..count {
+            let entry = lines.next()?;
+            if first_obj + i == target_obj {
+                let mut eparts = entry.split_ascii_whitespace();
+                let offset: usize = eparts.next()?.parse().ok()?;
+                let _gen = eparts.next()?;
+                let status = eparts.next()?;
+                if status == "n" {
+                    return Some(offset);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn find_indirect_obj_dict(pdf: &[u8], xref_offset: usize, obj_num: usize) -> Option<&[u8]> {
     let needle = format!("{obj_num} 0 obj");
     let nb = needle.as_bytes();
+    if let Some(off) = lookup_xref_obj_offset(pdf, xref_offset, obj_num)
+        && pdf.get(off..off + nb.len()) == Some(nb)
+    {
+        return extract_balanced_dict(pdf, off + nb.len());
+    }
     let mut search = 0usize;
     while search + nb.len() <= pdf.len() {
         let rel = pdf[search..].windows(nb.len()).position(|w| w == nb)?;
@@ -1214,11 +1301,11 @@ fn append_pdfx4_output_intent(
                 Some(rest[..=open + close].to_vec())
             });
 
-    let root_dict_body = find_indirect_obj_dict(&pdf, root_obj)
+    let root_dict_body = find_indirect_obj_dict(&pdf, prev_xref, root_obj)
         .ok_or_else(|| TypesetError::PdfEncode("missing /Root catalog object".to_owned()))?
         .to_vec();
     let existing_info_body = existing_info_obj
-        .and_then(|num| find_indirect_obj_dict(&pdf, num))
+        .and_then(|num| find_indirect_obj_dict(&pdf, prev_xref, num))
         .map(|s| s.to_vec());
 
     let icc_obj = orig_size;

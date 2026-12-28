@@ -29,6 +29,7 @@ pub struct RectPt {
 }
 
 /// Vector path command used by [`DrawItem::Path`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub enum PathCommand {
     /// Move the current point without drawing.
@@ -65,6 +66,7 @@ pub enum PathCommand {
 }
 
 /// Supported embedded raster image formats.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ImageFormat {
     /// PNG bitmap.
@@ -106,6 +108,7 @@ pub struct TableCellTag {
 }
 
 /// Semantic structure tag attached to a [`DrawItem`] for Tagged PDF export.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SemanticTag {
     /// Root document container.
@@ -155,6 +158,7 @@ pub enum SemanticTag {
 }
 
 /// Low-level drawing primitive emitted by the paginator onto a [`PageFragment`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum DrawItem {
     /// Filled and/or stroked axis-aligned rectangle.
@@ -1290,10 +1294,14 @@ fn emit_css_background_image(out: &mut Vec<DrawItem>, rect: RectPt, raw: &str) {
             .trim()
             .trim_matches('"')
             .trim_matches('\'');
-        if let Some(svg_bytes) = decode_data_uri_svg(uri) {
-            out.push(DrawItem::Svg { rect, svg_bytes });
-        } else if let Some((data, format)) = decode_data_uri_raster(uri) {
-            out.push(DrawItem::RasterImage { rect, data, format });
+        match decode_image_data_uri(uri) {
+            Some(DecodedImageData::Svg(svg_bytes)) => {
+                out.push(DrawItem::Svg { rect, svg_bytes });
+            }
+            Some(DecodedImageData::Raster(data, format)) => {
+                out.push(DrawItem::RasterImage { rect, data, format });
+            }
+            None => {}
         }
     }
 }
@@ -1414,51 +1422,76 @@ fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, inner: &str) {
     }
 }
 
-fn decode_data_uri_svg(uri: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let rest = uri.strip_prefix("data:image/svg+xml")?;
-    if let Some(b64) = rest
-        .strip_prefix(";base64,")
-        .or_else(|| rest.strip_prefix(";charset=utf-8;base64,"))
-    {
-        return base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .ok();
-    }
-    let (_, body) = rest.split_once(',')?;
-    let mut bytes = Vec::with_capacity(body.len());
-    let raw = body.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            bytes.push(val);
-            i += 3;
-            continue;
-        }
-        bytes.push(raw[i]);
-        i += 1;
-    }
-    Some(bytes)
+/// Maximum decoded byte size accepted for an inline `data:` URI image (16 MiB).
+pub(crate) const MAX_DATA_URI_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DATA_URI_BASE64_LEN: usize = (MAX_DATA_URI_IMAGE_BYTES / 3 + 2) * 4;
+
+/// Decoded payload from an inline `data:` image URI.
+pub(crate) enum DecodedImageData {
+    Svg(Vec<u8>),
+    Raster(Vec<u8>, ImageFormat),
 }
 
-fn decode_data_uri_raster(uri: &str) -> Option<(Vec<u8>, ImageFormat)> {
+fn decode_bounded_base64(raw: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
-    let (fmt, b64) = if let Some(b) = uri.strip_prefix("data:image/png;base64,") {
-        (ImageFormat::Png, b)
-    } else {
-        let b = uri
-            .strip_prefix("data:image/jpeg;base64,")
-            .or_else(|| uri.strip_prefix("data:image/jpg;base64,"))?;
-        (ImageFormat::Jpeg, b)
-    };
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_DATA_URI_BASE64_LEN {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
         .ok()?;
-    Some((data, fmt))
+    (bytes.len() <= MAX_DATA_URI_IMAGE_BYTES).then_some(bytes)
+}
+
+/// Decode a bounded `data:` image URI (SVG base64/percent-encoded, PNG, JPEG, or WebP).
+pub(crate) fn decode_image_data_uri(uri: &str) -> Option<DecodedImageData> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:image/svg+xml") {
+        if let Some(b64) = rest
+            .strip_prefix(";base64,")
+            .or_else(|| rest.strip_prefix(";charset=utf-8;base64,"))
+        {
+            return decode_bounded_base64(b64).map(DecodedImageData::Svg);
+        }
+        let (_, body) = rest.split_once(',')?;
+        if body.len() > MAX_DATA_URI_IMAGE_BYTES * 3 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(body.len().min(MAX_DATA_URI_IMAGE_BYTES));
+        let raw = body.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            if bytes.len() >= MAX_DATA_URI_IMAGE_BYTES {
+                return None;
+            }
+            if raw[i] == b'%'
+                && i + 2 < raw.len()
+                && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                bytes.push(val);
+                i += 3;
+                continue;
+            }
+            bytes.push(raw[i]);
+            i += 1;
+        }
+        return Some(DecodedImageData::Svg(bytes));
+    }
+    let (format, b64) = if let Some(rest) = trimmed.strip_prefix("data:image/png;base64,") {
+        (ImageFormat::Png, rest)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| trimmed.strip_prefix("data:image/jpg;base64,"))
+    {
+        (ImageFormat::Jpeg, rest)
+    } else {
+        let rest = trimmed.strip_prefix("data:image/webp;base64,")?;
+        (ImageFormat::Webp, rest)
+    };
+    let data = decode_bounded_base64(b64)?;
+    Some(DecodedImageData::Raster(data, format))
 }
 
 /// Resolve a CSS `line-height` string into a multiplier relative to `font_size_pt`.

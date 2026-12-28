@@ -106,8 +106,14 @@ fn convert_foreign_object(attrs: &str, inner_html: &str) -> Option<String> {
         .unwrap_or("#333333");
     let explicit_fs = extract_css_prop(inner_html, "font-size")
         .and_then(parse_px_number)
-        .filter(|&v| v.is_finite() && v > 0.0);
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| v.clamp(1.0, 512.0));
 
+    let lines = if lines.len() > 1024 {
+        &lines[..1024]
+    } else {
+        &lines[..]
+    };
     let line_count = lines.len() as f32;
     let font_size = explicit_fs.unwrap_or_else(|| {
         if height > 0.0 {
@@ -146,31 +152,15 @@ fn convert_foreign_object(attrs: &str, inner_html: &str) -> Option<String> {
 }
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    find_ascii_ci(haystack, needle_lower).is_some()
+    crate::css::values::find_ascii_ci(haystack, needle_lower).is_some()
 }
 
 fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let nb = needle_lower.as_bytes();
-    let hb = haystack.as_bytes();
-    if nb.is_empty() || hb.len() < nb.len() {
-        return None;
-    }
-    hb.windows(nb.len())
-        .position(|w| w.eq_ignore_ascii_case(nb))
+    crate::css::values::find_ascii_ci(haystack, needle_lower)
 }
 
 fn find_tag_close(s: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (i, b) in s.bytes().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i),
-            None => {}
-        }
-    }
-    None
+    crate::webpub::find_html_tag_end(s)
 }
 
 fn parse_attr_f32(attrs: &str, name: &str) -> Option<f32> {

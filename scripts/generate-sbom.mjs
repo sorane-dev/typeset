@@ -6,7 +6,7 @@
 //   node scripts/generate-sbom.mjs [options] [output-path]
 //
 // Options:
-//   --package <name>        Scope SBOM to a single workspace package (default: sorane-mark)
+//   --package <name>        Scope SBOM to a single workspace package (default: sorane-typeset)
 //   --workspace             Emit all packages resolved in the workspace (legacy wide mode)
 //   --features <list>       Comma-separated Cargo features to enable for --package
 //   --no-default-features   Disable default features for --package

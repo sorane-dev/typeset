@@ -1064,7 +1064,11 @@ fn layout_leader_spans(
         .shape_run(leader_font, unit, leader_span.font_size_pt)
         .advance_pt
         .max(1.0);
-    let repeat_count = (avail_leader / unit_w).floor() as usize;
+    let repeat_count = if avail_leader.is_finite() && avail_leader > 0.0 {
+        ((avail_leader / unit_w).floor() as usize).min(4096)
+    } else {
+        0
+    };
     if repeat_count > 0 {
         let leader_str = unit.repeat(repeat_count);
         let shaped = fonts.shape_run(leader_font, &leader_str, leader_span.font_size_pt);

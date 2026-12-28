@@ -467,8 +467,10 @@ fn apply_matched_decls(
         let resolved = resolve_vars(raw_fs, &style.custom_properties);
         if let Some(pt) =
             resolve_font_size_pt(&resolved, parent_style.font_size_pt, root_font_size_pt)
+            && pt.is_finite()
+            && pt > 0.0
         {
-            style.font_size_pt = pt;
+            style.font_size_pt = pt.clamp(0.5, 1000.0);
         }
     }
     if let Some(&raw_wm) = winners.get("writing-mode") {
@@ -970,8 +972,11 @@ fn apply_property(
                 style.text_underline_offset_pt = None;
             } else if let Some(pt) =
                 parse_length_percentage(trimmed).and_then(|l| l.to_pt(fs, root_fs, None))
+                && pt.is_finite()
             {
-                style.text_underline_offset_pt = Some(pt.clamp(-fs * 0.5, fs * 2.0));
+                let lo = -(fs.abs() * 0.5);
+                let hi = (fs.abs() * 2.0).max(lo);
+                style.text_underline_offset_pt = Some(pt.clamp(lo, hi));
             }
         }
         "text-decoration-thickness" => {
@@ -980,8 +985,10 @@ fn apply_property(
                 style.text_decoration_thickness_pt = None;
             } else if let Some(pt) =
                 parse_length_percentage(trimmed).and_then(|l| l.to_pt(fs, root_fs, None))
+                && pt.is_finite()
             {
-                style.text_decoration_thickness_pt = Some(pt.clamp(0.1, fs * 0.5));
+                let hi = (fs.abs() * 0.5).max(0.1);
+                style.text_decoration_thickness_pt = Some(pt.clamp(0.1, hi));
             }
         }
         "margin-trim" => {
@@ -998,8 +1005,11 @@ fn apply_property(
                 style.letter_spacing_pt = 0.0;
             } else if let Some(pt) =
                 parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None))
+                && pt.is_finite()
             {
-                style.letter_spacing_pt = pt.clamp(-fs * 0.25, fs * 2.0);
+                let lo = -(fs.abs() * 0.25);
+                let hi = (fs.abs() * 2.0).max(lo);
+                style.letter_spacing_pt = pt.clamp(lo, hi);
             }
         }
         "white-space" => style.white_space = trimmed.to_ascii_lowercase(),

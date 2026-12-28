@@ -103,12 +103,25 @@ pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> 
         Some(s) => parse_pdf_standard(s)?,
         None => PdfStandard::Default,
     };
+    const MAX_ICC_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_ICC_BASE64_LEN: usize = (MAX_ICC_PROFILE_BYTES / 3 + 2) * 4;
     let cmyk_profile = match parsed.cmyk_profile_base64.as_deref().map(str::trim) {
-        Some(b64) if !b64.is_empty() => Some(
-            base64::engine::general_purpose::STANDARD
+        Some(b64) if !b64.is_empty() => {
+            if b64.len() > MAX_ICC_BASE64_LEN {
+                return Err(format!(
+                    "cmyk_profile_base64 exceeds {MAX_ICC_PROFILE_BYTES} byte limit"
+                ));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|e| format!("invalid base64 in cmyk_profile_base64: {e}"))?,
-        ),
+                .map_err(|e| format!("invalid base64 in cmyk_profile_base64: {e}"))?;
+            if decoded.len() > MAX_ICC_PROFILE_BYTES {
+                return Err(format!(
+                    "decoded cmyk_profile exceeds {MAX_ICC_PROFILE_BYTES} byte limit"
+                ));
+            }
+            Some(decoded)
+        }
         _ => None,
     };
     Ok(PdfOptions {
@@ -249,15 +262,9 @@ mod bindings {
             .into_iter()
             .collect();
         let doc = prepare_document(html, &css_slices);
-        let augmented;
-        let effective_fonts = if doc.stylesheet.font_faces.is_empty() {
-            &fonts.inner
-        } else {
-            augmented = fonts.inner.with_stylesheet_font_faces(&doc.stylesheet);
-            &augmented
-        };
+        let effective_fonts = fonts.inner.effective_for_stylesheet(&doc.stylesheet);
         let tree =
-            paginate_document(&doc, effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+            paginate_document(&doc, &effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
         serde_json::to_string(&tree).map_err(|e| JsError::new(&e.to_string()))
     }
 

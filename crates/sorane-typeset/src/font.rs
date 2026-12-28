@@ -267,6 +267,7 @@ pub fn parse_unicode_range(raw: &str) -> Vec<(u32, u32)> {
 }
 
 /// Typographic role for font selection within a [`FontBundle`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FontRole {
     /// Default body sans/serif face.
@@ -527,7 +528,14 @@ fn role_default_style(role: FontRole) -> (u16, bool) {
     }
 }
 
-fn parse_css_font_weight(raw: &str) -> u16 {
+/// Maximum decoded byte size accepted for a single font container (32 MiB).
+pub(crate) const MAX_FONT_DATA_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FONT_FACE_RULES: usize = 64;
+const MAX_FONT_FACE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum base64 character length corresponding to `MAX_FONT_DATA_BYTES`.
+const MAX_FONT_BASE64_LEN: usize = (MAX_FONT_DATA_BYTES / 3 + 2) * 4;
+
+pub(crate) fn parse_css_font_weight(raw: &str) -> u16 {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
         "bold" | "bolder" => 700,
@@ -569,12 +577,17 @@ fn parse_font_face_src(src: &str) -> (Option<Vec<u8>>, Vec<String>) {
                         && let Some(b64_idx) = inner_lower.find(";base64,")
                     {
                         let b64_raw = &inner[b64_idx + ";base64,".len()..];
-                        let cleaned: String = b64_raw
-                            .chars()
-                            .filter(|c| !c.is_ascii_whitespace())
-                            .collect();
-                        if let Ok(decoded) = BASE64_STANDARD.decode(cleaned) {
-                            bytes_out = Some(decoded);
+                        if b64_raw.len() <= MAX_FONT_BASE64_LEN + MAX_FONT_BASE64_LEN / 16 {
+                            let cleaned: String = b64_raw
+                                .chars()
+                                .filter(|c| !c.is_ascii_whitespace())
+                                .collect();
+                            if cleaned.len() <= MAX_FONT_BASE64_LEN
+                                && let Ok(decoded) = BASE64_STANDARD.decode(cleaned)
+                                && decoded.len() <= MAX_FONT_DATA_BYTES
+                            {
+                                bytes_out = Some(decoded);
+                            }
                         }
                     }
                     pos = start + end_rel + 1;
@@ -622,12 +635,51 @@ fn styled_role_priority(bold: bool, italic: bool, mono: bool) -> &'static [FontR
 }
 
 fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, TypesetError> {
+    if bytes.len() > MAX_FONT_DATA_BYTES {
+        return Err(TypesetError::FontLoad(format!(
+            "font payload exceeds {MAX_FONT_DATA_BYTES} byte limit"
+        )));
+    }
     if bytes.starts_with(b"wOFF") {
-        wuff::decompress_woff1(&bytes)
-            .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF font: {e:?}")))
+        // WOFF1 header is 44 bytes; bytes[16..20] holds big-endian u32 totalSfntSize.
+        if bytes.len() < 44 {
+            return Err(TypesetError::FontLoad("truncated WOFF header".to_owned()));
+        }
+        let total_sfnt_size =
+            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        if total_sfnt_size == 0 || total_sfnt_size > MAX_FONT_DATA_BYTES {
+            return Err(TypesetError::FontLoad(format!(
+                "WOFF declared totalSfntSize ({total_sfnt_size}) exceeds limit"
+            )));
+        }
+        let decoded = wuff::decompress_woff1(&bytes)
+            .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF font: {e:?}")))?;
+        if decoded.len() > MAX_FONT_DATA_BYTES {
+            return Err(TypesetError::FontLoad(
+                "decompressed WOFF font exceeds limit".to_owned(),
+            ));
+        }
+        Ok(decoded)
     } else if bytes.starts_with(b"wOF2") {
-        wuff::decompress_woff2(&bytes)
-            .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF2 font: {e:?}")))
+        // WOFF2 header is 48 bytes; bytes[16..20] holds big-endian u32 totalSfntSize.
+        if bytes.len() < 48 {
+            return Err(TypesetError::FontLoad("truncated WOFF2 header".to_owned()));
+        }
+        let total_sfnt_size =
+            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        if total_sfnt_size == 0 || total_sfnt_size > MAX_FONT_DATA_BYTES {
+            return Err(TypesetError::FontLoad(format!(
+                "WOFF2 declared totalSfntSize ({total_sfnt_size}) exceeds limit"
+            )));
+        }
+        let decoded = wuff::decompress_woff2(&bytes)
+            .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF2 font: {e:?}")))?;
+        if decoded.len() > MAX_FONT_DATA_BYTES {
+            return Err(TypesetError::FontLoad(
+                "decompressed WOFF2 font exceeds limit".to_owned(),
+            ));
+        }
+        Ok(decoded)
     } else {
         Ok(bytes)
     }
@@ -729,6 +781,19 @@ impl FontBundle {
         }
     }
 
+    /// Return a `Cow` referencing `self` directly when `stylesheet` declares no `@font-face`
+    /// rules, or an augmented clone otherwise.
+    pub fn effective_for_stylesheet<'a>(
+        &'a self,
+        stylesheet: &Stylesheet,
+    ) -> std::borrow::Cow<'a, FontBundle> {
+        if stylesheet.font_faces.is_empty() {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(self.with_stylesheet_font_faces(stylesheet))
+        }
+    }
+
     /// Return a cloned [`FontBundle`] augmented with inline `@font-face` `data:` URI fonts and
     /// `local(...)` aliases declared in `stylesheet` (never touches host system fonts or network).
     pub fn with_stylesheet_font_faces(&self, stylesheet: &Stylesheet) -> Self {
@@ -736,7 +801,8 @@ impl FontBundle {
         if stylesheet.font_faces.is_empty() {
             return out;
         }
-        for rule in &stylesheet.font_faces {
+        let mut total_font_bytes = 0usize;
+        for rule in stylesheet.font_faces.iter().take(MAX_FONT_FACE_RULES) {
             let mut family_raw: Option<&str> = None;
             let mut weight = 400_u16;
             let mut italic = false;
@@ -766,8 +832,12 @@ impl FontBundle {
 
             let (data_bytes, locals) = parse_font_face_src(src);
             if let Some(bytes) = data_bytes
+                && total_font_bytes.saturating_add(bytes.len()) <= MAX_FONT_FACE_TOTAL_BYTES
                 && let Ok(fid) = out.add_named_font(norm_family.clone(), weight, italic, bytes, 0)
             {
+                if let Some(face) = out.faces.get(fid.0) {
+                    total_font_bytes = total_font_bytes.saturating_add(face.data.len());
+                }
                 if !unicode_ranges.is_empty() {
                     out.set_unicode_ranges(fid, unicode_ranges);
                 }
@@ -837,11 +907,20 @@ impl FontBundle {
         let axes: Vec<FontAxisInfo> = font_ref
             .axes()
             .iter()
-            .map(|a| FontAxisInfo {
-                tag: a.tag().to_be_bytes(),
-                min_value: a.min_value(),
-                default_value: a.default_value(),
-                max_value: a.max_value(),
+            .filter_map(|a| {
+                let min_v = a.min_value();
+                let def_v = a.default_value();
+                let max_v = a.max_value();
+                if min_v.is_finite() && def_v.is_finite() && max_v.is_finite() && min_v <= max_v {
+                    Some(FontAxisInfo {
+                        tag: a.tag().to_be_bytes(),
+                        min_value: min_v,
+                        default_value: def_v.clamp(min_v, max_v),
+                        max_value: max_v,
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
 
@@ -890,14 +969,20 @@ impl FontBundle {
         }
         let mut resolved: Vec<FontVariation> = Vec::with_capacity(explicit.len() + 2);
         // 1. Automatic `opsz` axis when `font-optical-sizing: auto` and font exposes `opsz`.
-        if optical_sizing_auto && let Some(ax) = axes.iter().find(|a| &a.tag == b"opsz") {
+        if optical_sizing_auto
+            && font_size_pt.is_finite()
+            && let Some(ax) = axes.iter().find(|a| &a.tag == b"opsz")
+            && ax.min_value <= ax.max_value
+        {
             resolved.push(FontVariation::new(
                 *b"opsz",
                 font_size_pt.clamp(ax.min_value, ax.max_value),
             ));
         }
         // 2. Map CSS `font-weight` onto `wght` axis if present and different from default.
-        if let Some(ax) = axes.iter().find(|a| &a.tag == b"wght") {
+        if let Some(ax) = axes.iter().find(|a| &a.tag == b"wght")
+            && ax.min_value <= ax.max_value
+        {
             let w = f32::from(font_weight).clamp(ax.min_value, ax.max_value);
             if (w - ax.default_value).abs() > 0.01 {
                 resolved.push(FontVariation::new(*b"wght", w));
@@ -905,7 +990,10 @@ impl FontBundle {
         }
         // 3. Explicit `font-variation-settings` override automatic axes (clamped to font bounds).
         for &v in explicit {
-            if let Some(ax) = axes.iter().find(|a| a.tag == v.tag) {
+            if v.value.is_finite()
+                && let Some(ax) = axes.iter().find(|a| a.tag == v.tag)
+                && ax.min_value <= ax.max_value
+            {
                 resolved.push(FontVariation::new(
                     v.tag,
                     v.value.clamp(ax.min_value, ax.max_value),
@@ -1267,7 +1355,15 @@ impl FontBundle {
 
     /// Compute scaled vertical metrics for `id` at `font_size_pt`.
     pub fn metrics(&self, id: FontId, font_size_pt: f32) -> FontMetrics {
-        let entry = &self.faces[id.0];
+        let Some(entry) = self.faces.get(id.0) else {
+            let ascent_pt = 0.8 * font_size_pt;
+            let descent_pt = 0.2 * font_size_pt;
+            return FontMetrics {
+                ascent_pt,
+                descent_pt,
+                line_height_pt: font_size_pt * 1.25,
+            };
+        };
         let ascent_pt = entry.ascent_em * font_size_pt;
         let descent_pt = entry.descent_em * font_size_pt;
         let line_height_pt = (ascent_pt + descent_pt).max(font_size_pt * 1.25);

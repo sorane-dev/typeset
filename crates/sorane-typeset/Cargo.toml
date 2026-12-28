@@ -1,10 +1,10 @@
 [package]
 name = "sorane-typeset"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
-description = "Pure Rust CSS Paged Media parsing, cascade, and logical box tree engine"
+description = "Pure Rust CSS Paged Media parsing, cascade, pagination, and PDF typesetting engine"
 homepage = "https://sorane.dev"
 repository = "https://github.com/sorane-dev/typeset"
 readme = "README.md"

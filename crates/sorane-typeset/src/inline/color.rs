@@ -205,11 +205,11 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
                     && !fb_slice.is_empty()
                 {
                     let fb_str = fb_slice.join(" ");
-                    if let Some(PaintColor::Rgba(c)) = parse_css_paint_color(&fb_str) {
+                    if let Some(c) = parse_css_rgba_color(&fb_str) {
                         fallback = c;
                     }
                 }
-            } else if let Some(PaintColor::Rgba(c)) = parse_css_paint_color(&parts.join(" ")) {
+            } else if let Some(c) = parse_css_rgba_color(&parts.join(" ")) {
                 fallback = c;
             }
         }
@@ -219,6 +219,71 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
         tint,
         fallback,
     })
+}
+
+/// Non-recursive RGBA color parser used both directly and for `spot()` fallbacks.
+fn parse_css_rgba_color(raw: &str) -> Option<ColorRgba> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix('#') {
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(ColorRgba::rgb(r, g, b))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(ColorRgba::rgb(r, g, b))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(ColorRgba { r, g, b, a })
+            }
+            _ => None,
+        };
+    }
+    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let mut parts = inner.split(',').map(|p| p.trim().parse::<u8>().ok());
+        let r = parts.next()??;
+        let g = parts.next()??;
+        let b = parts.next()??;
+        return Some(ColorRgba::rgb(r, g, b));
+    }
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut parts = inner.split(',').map(str::trim);
+        let r = parts.next()?.parse::<u8>().ok()?;
+        let g = parts.next()?.parse::<u8>().ok()?;
+        let b = parts.next()?.parse::<u8>().ok()?;
+        let a = parts.next().and_then(parse_unit_or_pct_u8).unwrap_or(255);
+        return Some(ColorRgba { r, g, b, a });
+    }
+    match lower.as_str() {
+        "black" => Some(ColorRgba::rgb(0, 0, 0)),
+        "white" => Some(ColorRgba::rgb(255, 255, 255)),
+        "red" => Some(ColorRgba::rgb(198, 40, 40)),
+        "gray" | "grey" => Some(ColorRgba::rgb(102, 102, 102)),
+        "blue" => Some(ColorRgba::rgb(25, 118, 210)),
+        "green" => Some(ColorRgba::rgb(46, 125, 50)),
+        "cyan" => Some(ColorRgba::rgb(0, 188, 212)),
+        "magenta" => Some(ColorRgba::rgb(233, 30, 99)),
+        "yellow" => Some(ColorRgba::rgb(255, 235, 59)),
+        "transparent" => Some(ColorRgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        }),
+        _ => None,
+    }
 }
 
 /// Parse CSS color literals including `device-cmyk(...)`, spot colors (`color(--spot ...)` / `spot(...)`),
@@ -249,66 +314,7 @@ pub fn parse_css_paint_color(raw: &str) -> Option<PaintColor> {
             return parse_spot_color(inner);
         }
     }
-    if let Some(hex) = lower.strip_prefix('#') {
-        return match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some(PaintColor::rgb(r, g, b))
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some(PaintColor::rgb(r, g, b))
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                Some(PaintColor::Rgba(ColorRgba { r, g, b, a }))
-            }
-            _ => None,
-        };
-    }
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
-        let mut parts = inner.split(',').map(|p| p.trim().parse::<u8>().ok());
-        let r = parts.next()??;
-        let g = parts.next()??;
-        let b = parts.next()??;
-        return Some(PaintColor::rgb(r, g, b));
-    }
-    if let Some(inner) = lower
-        .strip_prefix("rgba(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let mut parts = inner.split(',').map(str::trim);
-        let r = parts.next()?.parse::<u8>().ok()?;
-        let g = parts.next()?.parse::<u8>().ok()?;
-        let b = parts.next()?.parse::<u8>().ok()?;
-        let a = parts.next().and_then(parse_unit_or_pct_u8).unwrap_or(255);
-        return Some(PaintColor::Rgba(ColorRgba { r, g, b, a }));
-    }
-    match lower.as_str() {
-        "black" => Some(PaintColor::rgb(0, 0, 0)),
-        "white" => Some(PaintColor::rgb(255, 255, 255)),
-        "red" => Some(PaintColor::rgb(198, 40, 40)),
-        "gray" | "grey" => Some(PaintColor::rgb(102, 102, 102)),
-        "blue" => Some(PaintColor::rgb(25, 118, 210)),
-        "green" => Some(PaintColor::rgb(46, 125, 50)),
-        "cyan" => Some(PaintColor::rgb(0, 188, 212)),
-        "magenta" => Some(PaintColor::rgb(233, 30, 99)),
-        "yellow" => Some(PaintColor::rgb(255, 235, 59)),
-        "transparent" => Some(PaintColor::Rgba(ColorRgba {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 0,
-        })),
-        _ => None,
-    }
+    parse_css_rgba_color(trimmed).map(PaintColor::Rgba)
 }
 
 /// Parse common CSS color literals (`#rgb`, `#rrggbb`, `rgb(r, g, b)`, and basic named colors).

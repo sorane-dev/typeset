@@ -444,7 +444,7 @@ impl Paginator<'_> {
             .inline_start
             .to_pt(style.font_size_pt, 12., Some(length))
             .unwrap_or(0.)
-            .clamp(0., length - 24.);
+            .clamp(0., (length - 24.).max(0.));
         let indent = style
             .text_indent
             .and_then(|v| v.to_pt(style.font_size_pt, 12., Some(length)))

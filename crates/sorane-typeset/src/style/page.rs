@@ -303,12 +303,17 @@ impl PageMasterSet {
                                 PageSizeSpec::Explicit {
                                     width_pt,
                                     height_pt,
-                                } => {
+                                } if width_pt.is_finite()
+                                    && height_pt.is_finite()
+                                    && width_pt > 0.0
+                                    && height_pt > 0.0 =>
+                                {
                                     size = PageSize {
-                                        width_pt,
-                                        height_pt,
+                                        width_pt: width_pt.clamp(18.0, 14_400.0),
+                                        height_pt: height_pt.clamp(18.0, 14_400.0),
                                     };
                                 }
+                                PageSizeSpec::Explicit { .. } => {}
                             }
                         }
                     }

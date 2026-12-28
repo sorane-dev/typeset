@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const loaded = new Map();
+const MAX_LOADED_CACHE = 16;
 
 function resolveVariant(variant) {
   const name = variant ?? "full";
@@ -44,6 +45,10 @@ export async function initTypeset(options = {}) {
   })();
 
   if (!options.wasmBytes) {
+    if (loaded.size >= MAX_LOADED_CACHE && !loaded.has(customKey)) {
+      const oldestKey = loaded.keys().next().value;
+      if (oldestKey !== undefined) loaded.delete(oldestKey);
+    }
     loaded.set(customKey, ready);
     ready.catch(() => {
       if (loaded.get(customKey) === ready) loaded.delete(customKey);
@@ -122,13 +127,21 @@ function addFontEntry(bundle, entry, index = 0) {
 }
 
 function wrapFontBundle(raw) {
+  let freed = false;
+  const ensureLive = () => {
+    if (freed) {
+      throw new Error("FontBundle handle has already been freed");
+    }
+  };
   const handle = {
     raw,
     addFont(role, bytes, faceIndex = 0) {
+      ensureLive();
       const view = toUint8Array(bytes, `addFont("${role}").bytes`);
       return raw.addFont(role, view, faceIndex);
     },
     addNamedFont(family, bytes, options = {}) {
+      ensureLive();
       const view = toUint8Array(bytes, `addNamedFont("${family}").bytes`);
       return raw.addNamedFont(
         family,
@@ -139,17 +152,21 @@ function wrapFontBundle(raw) {
       );
     },
     len() {
+      ensureLive();
       return raw.len();
     },
     isEmpty() {
+      ensureLive();
       return raw.isEmpty();
     },
     free() {
+      if (freed) return;
+      freed = true;
       raw.free();
     },
   };
   if (typeof Symbol.dispose === "symbol") {
-    handle[Symbol.dispose] = () => raw.free();
+    handle[Symbol.dispose] = () => handle.free();
   }
   return handle;
 }

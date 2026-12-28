@@ -2,6 +2,31 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-28
+
+### Security
+- Enforced `#![forbid(unsafe_code)]` at both library (`src/lib.rs`) and CLI (`src/bin/sorane-typeset.rs`) crate roots.
+- **CSS & Selector Hardening**:
+  - Eliminated exponential "billion laughs" DoS and infinite cycles in `resolve_vars` via active-variable cycle detection and a 16 KiB resolved-byte budget; rejected non-finite length tokens and bounded `calc()`/`min()`/`max()` recursion (`MAX_MATH_EXPR_DEPTH = 32`).
+  - Bounded `@media`/`@layer` nesting (`MAX_AT_RULE_NESTING = 32`), `:not`/`:is`/`:where` nesting (`MAX_SELECTOR_NESTING = 16`), complex selector length (`MAX_SELECTOR_PARTS = 32`), and backtracking steps (`MAX_SELECTOR_MATCH_STEPS = 4096`); eliminated `i32::MIN % -1` panic in `:nth-child(an+b)` via `i64`.
+  - Eliminated unbounded recursion in `parse_spot_color` and `i32::MIN` overflow in cyclic `@counter-style` modulo arithmetic.
+  - Clamped `font-size` (`0.5..=1000.0` pt), `@page` dimensions (`18.0..=14400.0` pt), `leader()` repeat counts (`<= 4096`), CSS Grid `repeat(auto-fit/auto-fill)` tracks (`<= 64`), SVG `<foreignObject>` `<tspan>` counts (`<= 1024`), and guarded all `.clamp(min, max)` calls against inverted bounds.
+- **Fonts, OpenType `MATH` & Pagination Hardening**:
+  - Bounded `@font-face` registration (`<= 64` rules, `<= 32 MiB` per font, `<= 64 MiB` total), pre-validated WOFF1/WOFF2 `totalSfntSize` headers before decompression, validated `fvar` axis bounds, and bounds-checked `FontBundle::metrics` face IDs.
+  - Bounded OpenType `MATH` coverage/variant/assembly allocations (`<= 4096` / `256`) with slice validation before `Vec::with_capacity`.
+  - Eliminated an infinite pagination loop in `emit_lines_paginated` when orphan deferral exceeded `MAX_PAGES`.
+- **WebPub, PDF & WASM Hardening**:
+  - Escaped single quotes (`&#39;`) in `escape_html_attr` and escaped rewritten `href` values in `rewrite_chapter_hrefs`, preventing HTML attribute injection.
+  - Enforced bounded file reads (`32 MiB` per text file, `64 MiB` cumulative local images, `2,048` chapters), canonical-path image caching, and HTML comment skipping (`<!--...-->`) in `webpub.rs`.
+  - Validated finite coordinates/font sizes in `pdf.rs`, returned errors on invalid pages instead of silently shifting outline/anchor indices, hardened `escape_pdf_literal` and external link scheme validation, and consulted the PDF `xref` table when locating `/Catalog` for PDF/X-4 `/OutputIntents`.
+  - Bounded WASM `cmyk_profile_base64` decoding (`<= 16 MiB`), capped the JS loader module cache (`<= 16`), and made `FontBundleHandle.free()` idempotent with post-free guards.
+- Added security regression suite `crates/sorane-typeset/tests/v1_security_hardening.rs`.
+
+### Changed
+- Marked public extensible enums `#[non_exhaustive]` (`TypesetError`, `FontRole`, `PdfStandard`, `PathCommand`, `ImageFormat`, `SemanticTag`, `DrawItem`) for strict SemVer `1.x` forward compatibility.
+- Consolidated 5 duplicated `data:` URI image decoders across layout into a single bounded `decode_image_data_uri` (`<= 16 MiB`), deduplicated `@font-face` stylesheet font merging via `FontBundle::effective_for_stylesheet`, and reused `find_ascii_ci` / `find_html_tag_end` in `svg_compat.rs`.
+- Added `pageBreakBefore?: string` and `[Symbol.dispose]?(): void` to `wasm/loader.d.mts`, and updated `SECURITY.md`, crate metadata, and SBOM/WASM scripts for `v1.0.0`.
+
 ## [1.0.0-rc.1] - 2026-12-28
 
 ### Added

@@ -282,8 +282,8 @@ impl CounterStyleRegistry {
                 if def.symbols.is_empty() {
                     None
                 } else {
-                    let n = def.symbols.len() as i32;
-                    let idx = (value - 1).rem_euclid(n) as usize;
+                    let n = def.symbols.len() as i64;
+                    let idx = (i64::from(value) - 1).rem_euclid(n) as usize;
                     Some(def.symbols[idx].clone())
                 }
             }

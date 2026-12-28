@@ -146,11 +146,22 @@ pub struct ComplexSelector {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SelectorList(pub Vec<ComplexSelector>);
 
+const MAX_SELECTOR_NESTING: usize = 16;
+const MAX_SELECTOR_PARTS: usize = 32;
+const MAX_SELECTOR_MATCH_STEPS: usize = 4096;
+
 /// Parse a comma-separated CSS selector list, skipping invalid individual selectors.
 pub fn parse_selector_list(raw: &str) -> SelectorList {
+    parse_selector_list_depth(raw, 0)
+}
+
+fn parse_selector_list_depth(raw: &str, depth: usize) -> SelectorList {
+    if depth >= MAX_SELECTOR_NESTING {
+        return SelectorList(Vec::new());
+    }
     let mut out = Vec::new();
     for part in split_selector_list(raw) {
-        if let Some(sel) = parse_complex_selector(part) {
+        if let Some(sel) = parse_complex_selector_depth(part, depth) {
             out.push(sel);
         }
     }
@@ -294,7 +305,10 @@ impl<'a> SelCursor<'a> {
     }
 }
 
-fn parse_complex_selector(raw: &str) -> Option<ComplexSelector> {
+fn parse_complex_selector_depth(raw: &str, depth: usize) -> Option<ComplexSelector> {
+    if depth >= MAX_SELECTOR_NESTING {
+        return None;
+    }
     let mut cur = SelCursor::new(raw.trim());
     let mut parts: Vec<(CompoundSelector, Option<Combinator>)> = Vec::new();
     let mut pseudo_element: Option<PseudoElement> = None;
@@ -302,7 +316,10 @@ fn parse_complex_selector(raw: &str) -> Option<ComplexSelector> {
 
     cur.skip_ws();
     while !cur.rest().is_empty() {
-        let (compound, pe) = parse_compound_selector(&mut cur, &mut specificity)?;
+        if parts.len() >= MAX_SELECTOR_PARTS {
+            return None;
+        }
+        let (compound, pe) = parse_compound_selector_depth(&mut cur, &mut specificity, depth)?;
         if pe.is_some() {
             pseudo_element = pe;
         }
@@ -346,9 +363,10 @@ fn parse_complex_selector(raw: &str) -> Option<ComplexSelector> {
     })
 }
 
-fn parse_compound_selector(
+fn parse_compound_selector_depth(
     cur: &mut SelCursor<'_>,
     spec: &mut Specificity,
+    depth: usize,
 ) -> Option<(CompoundSelector, Option<PseudoElement>)> {
     let mut simples = Vec::new();
     let mut pseudo_element = None;
@@ -412,7 +430,7 @@ fn parse_compound_selector(
                 } else {
                     None
                 };
-                let (sel, add_spec) = parse_pseudo_class(&name, args)?;
+                let (sel, add_spec) = parse_pseudo_class_depth(&name, args, depth)?;
                 spec.add(add_spec);
                 simples.push(sel);
             }
@@ -504,7 +522,11 @@ fn max_specificity(list: &SelectorList) -> Specificity {
         .unwrap_or_default()
 }
 
-fn parse_pseudo_class(name: &str, args: Option<&str>) -> Option<(SimpleSelector, Specificity)> {
+fn parse_pseudo_class_depth(
+    name: &str,
+    args: Option<&str>,
+    depth: usize,
+) -> Option<(SimpleSelector, Specificity)> {
     match name {
         "root" => Some((SimpleSelector::Root, Specificity(0, 1, 0))),
         "first-child" => Some((SimpleSelector::FirstChild, Specificity(0, 1, 0))),
@@ -519,17 +541,26 @@ fn parse_pseudo_class(name: &str, args: Option<&str>) -> Option<(SimpleSelector,
             Some((SimpleSelector::NthChild { a, b }, Specificity(0, 1, 0)))
         }
         "not" => {
-            let list = parse_selector_list(args?);
+            if depth + 1 >= MAX_SELECTOR_NESTING {
+                return None;
+            }
+            let list = parse_selector_list_depth(args?, depth + 1);
             let spec = max_specificity(&list);
             Some((SimpleSelector::Not(list), spec))
         }
         "is" => {
-            let list = parse_selector_list(args?);
+            if depth + 1 >= MAX_SELECTOR_NESTING {
+                return None;
+            }
+            let list = parse_selector_list_depth(args?, depth + 1);
             let spec = max_specificity(&list);
             Some((SimpleSelector::Is(list), spec))
         }
         "where" => {
-            let list = parse_selector_list(args?);
+            if depth + 1 >= MAX_SELECTOR_NESTING {
+                return None;
+            }
+            let list = parse_selector_list_depth(args?, depth + 1);
             Some((SimpleSelector::Where(list), Specificity(0, 0, 0)))
         }
         // Interactive/non-print pseudo-classes parse cleanly but never match during print cascade.
@@ -572,10 +603,25 @@ fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
 
 /// Return whether `node` matches `sel` (ignoring any trailing pseudo-element, which callers check).
 pub fn matches_selector(dom: &Dom, node: NodeId, sel: &ComplexSelector) -> bool {
-    if dom.element(node).is_none() || sel.parts.is_empty() {
+    let mut steps = MAX_SELECTOR_MATCH_STEPS;
+    matches_selector_bounded(dom, node, sel, 0, &mut steps)
+}
+
+fn matches_selector_bounded(
+    dom: &Dom,
+    node: NodeId,
+    sel: &ComplexSelector,
+    depth: usize,
+    steps: &mut usize,
+) -> bool {
+    if depth >= MAX_SELECTOR_NESTING
+        || *steps == 0
+        || dom.element(node).is_none()
+        || sel.parts.is_empty()
+    {
         return false;
     }
-    match_parts_from(dom, node, &sel.parts, sel.parts.len() - 1)
+    match_parts_from(dom, node, &sel.parts, sel.parts.len() - 1, depth, steps)
 }
 
 fn match_parts_from(
@@ -583,8 +629,14 @@ fn match_parts_from(
     node: NodeId,
     parts: &[(CompoundSelector, Option<Combinator>)],
     idx: usize,
+    depth: usize,
+    steps: &mut usize,
 ) -> bool {
-    if !matches_compound(dom, node, &parts[idx].0) {
+    if *steps == 0 {
+        return false;
+    }
+    *steps -= 1;
+    if !matches_compound_bounded(dom, node, &parts[idx].0, depth, steps) {
         return false;
     }
     if idx == 0 {
@@ -595,7 +647,12 @@ fn match_parts_from(
         Combinator::Descendant => {
             let mut cur = dom.node(node).parent;
             while let Some(anc) = cur {
-                if dom.element(anc).is_some() && match_parts_from(dom, anc, parts, idx - 1) {
+                if *steps == 0 {
+                    return false;
+                }
+                if dom.element(anc).is_some()
+                    && match_parts_from(dom, anc, parts, idx - 1, depth, steps)
+                {
                     return true;
                 }
                 cur = dom.node(anc).parent;
@@ -606,13 +663,14 @@ fn match_parts_from(
             let Some(parent) = dom.node(node).parent else {
                 return false;
             };
-            dom.element(parent).is_some() && match_parts_from(dom, parent, parts, idx - 1)
+            dom.element(parent).is_some()
+                && match_parts_from(dom, parent, parts, idx - 1, depth, steps)
         }
         Combinator::NextSibling => {
             let Some((pos, sibs)) = dom.element_siblings(node) else {
                 return false;
             };
-            pos > 0 && match_parts_from(dom, sibs[pos - 1], parts, idx - 1)
+            pos > 0 && match_parts_from(dom, sibs[pos - 1], parts, idx - 1, depth, steps)
         }
         Combinator::SubsequentSibling => {
             let Some((pos, sibs)) = dom.element_siblings(node) else {
@@ -620,13 +678,24 @@ fn match_parts_from(
             };
             (0..pos)
                 .rev()
-                .any(|i| match_parts_from(dom, sibs[i], parts, idx - 1))
+                .any(|i| *steps > 0 && match_parts_from(dom, sibs[i], parts, idx - 1, depth, steps))
         }
     }
 }
 
 /// Return whether `node` matches every simple selector in `comp`.
 pub fn matches_compound(dom: &Dom, node: NodeId, comp: &CompoundSelector) -> bool {
+    let mut steps = MAX_SELECTOR_MATCH_STEPS;
+    matches_compound_bounded(dom, node, comp, 0, &mut steps)
+}
+
+fn matches_compound_bounded(
+    dom: &Dom,
+    node: NodeId,
+    comp: &CompoundSelector,
+    depth: usize,
+    steps: &mut usize,
+) -> bool {
     let Some(el) = dom.element(node) else {
         return false;
     };
@@ -678,12 +747,16 @@ pub fn matches_compound(dom: &Dom, node: NodeId, comp: &CompoundSelector) -> boo
                 .any(|&sib| dom.element(sib).is_some_and(|se| se.tag == el.tag))
         }),
         SimpleSelector::NthChild { a, b } => dom.element_siblings(node).is_some_and(|(p, _)| {
-            let idx = (p + 1) as i32;
-            if *a == 0 {
-                idx == *b
+            let Ok(idx) = i64::try_from(p.saturating_add(1)) else {
+                return false;
+            };
+            let a64 = i64::from(*a);
+            let b64 = i64::from(*b);
+            if a64 == 0 {
+                idx == b64
             } else {
-                let diff = idx - *b;
-                diff % *a == 0 && diff / *a >= 0
+                let diff = idx - b64;
+                diff % a64 == 0 && diff / a64 >= 0
             }
         }),
         SimpleSelector::Empty => dom
@@ -696,10 +769,14 @@ pub fn matches_compound(dom: &Dom, node: NodeId, comp: &CompoundSelector) -> boo
                 _ => false,
             }),
         SimpleSelector::Checked => el.attr("checked").is_some(),
-        SimpleSelector::Not(list) => !list.0.iter().any(|s| matches_selector(dom, node, s)),
-        SimpleSelector::Is(list) | SimpleSelector::Where(list) => {
-            list.0.iter().any(|s| matches_selector(dom, node, s))
-        }
+        SimpleSelector::Not(list) => !list
+            .0
+            .iter()
+            .any(|s| matches_selector_bounded(dom, node, s, depth + 1, steps)),
+        SimpleSelector::Is(list) | SimpleSelector::Where(list) => list
+            .0
+            .iter()
+            .any(|s| matches_selector_bounded(dom, node, s, depth + 1, steps)),
         SimpleSelector::NeverMatchInPrint => false,
     })
 }

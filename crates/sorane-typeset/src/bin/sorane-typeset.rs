@@ -6,6 +6,8 @@
 //! Web Publications (`publication.json` / directory) directly into deterministic PDF bytes
 //! without a browser engine.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeSet,
     env,
@@ -1230,14 +1232,8 @@ fn run() -> Result<(), String> {
             {
                 profile = Some(name.trim().to_string());
             }
-            let augmented;
-            let effective_fonts = if doc.stylesheet.font_faces.is_empty() {
-                &fonts
-            } else {
-                augmented = fonts.with_stylesheet_font_faces(&doc.stylesheet);
-                &augmented
-            };
-            let tree = paginate_document(&doc, effective_fonts).map_err(|e| e.to_string())?;
+            let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
+            let tree = paginate_document(&doc, &effective_fonts).map_err(|e| e.to_string())?;
             let mut effective_pdf = cfg.pdf.clone();
             if effective_pdf.lang.is_none() {
                 effective_pdf.lang = doc.lang.clone();
@@ -1248,7 +1244,7 @@ fn run() -> Result<(), String> {
             let pdf_bytes = if cfg.check {
                 Vec::new()
             } else {
-                render_pdf(&tree, effective_fonts, &effective_pdf).map_err(|e| e.to_string())?
+                render_pdf(&tree, &effective_fonts, &effective_pdf).map_err(|e| e.to_string())?
             };
             (tree, pdf_bytes)
         }

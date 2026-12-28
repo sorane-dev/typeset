@@ -11,7 +11,7 @@ mod vertical;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::Engine as _;
+use self::types::{DecodedImageData, decode_image_data_uri};
 
 use crate::{
     TypesetDocument, TypesetError,
@@ -2774,12 +2774,11 @@ impl<'a> Paginator<'a> {
             let mut prefix_items = Vec::new();
             // 1. Watermark SVG behind page content.
             if let Some(bg) = master.background_image.as_deref()
-                && let Some(b64_start) = bg.find("data:image/svg+xml;base64,")
+                && let Some(uri_start) = bg.find("data:image/svg+xml")
             {
-                let rest = &bg[b64_start + "data:image/svg+xml;base64,".len()..];
+                let rest = &bg[uri_start..];
                 let end = rest.find(['"', '\'', ')']).unwrap_or(rest.len());
-                if let Ok(svg_bytes) =
-                    base64::engine::general_purpose::STANDARD.decode(rest[..end].trim())
+                if let Some(DecodedImageData::Svg(svg_bytes)) = decode_image_data_uri(&rest[..end])
                 {
                     let wm_size = page.size.width_pt.min(page.size.height_pt) * 0.72;
                     let wm_rect = RectPt {

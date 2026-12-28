@@ -1,5 +1,5 @@
 {
-  "name": "sorane-mark-tests",
+  "name": "sorane-typeset-tests",
   "private": true,
   "type": "module",
   "devDependencies": {

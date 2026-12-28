@@ -2,8 +2,6 @@
 
 //! Horizontal replaced content layout (SVG, raster images, and block MathML).
 
-use base64::Engine as _;
-
 use crate::{
     box_tree::{LayoutBox, ReplacedKind},
     css::values::LengthPercentage,
@@ -18,8 +16,9 @@ use crate::{
 use crate::layout::{
     Paginator,
     types::{
-        DrawItem, ImageFormat, RectPt, SemanticTag, TaggedDrawItem, detect_raster_dimensions,
-        emit_math_box, make_rect_item, measure_svg_intrinsic_size, resolve_horizontal_box_bounds,
+        DecodedImageData, DrawItem, ImageFormat, RectPt, SemanticTag, TaggedDrawItem,
+        decode_image_data_uri, detect_raster_dimensions, emit_math_box, make_rect_item,
+        measure_svg_intrinsic_size, resolve_horizontal_box_bounds,
     },
 };
 
@@ -37,55 +36,15 @@ impl Paginator<'_> {
             ReplacedKind::Svg { xml } => {
                 self.place_svg_bytes(xml.as_bytes(), "", &b.style, max_w, max_h, indent_pt);
             }
-            ReplacedKind::Image { src, alt } => {
-                if let Some(b64) = src.strip_prefix("data:image/svg+xml;base64,") {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                    {
-                        self.place_svg_bytes(&bytes, alt, &b.style, max_w, max_h, indent_pt);
-                    }
-                } else if let Some(b64) = src.strip_prefix("data:image/png;base64,") {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                    {
-                        self.place_raster_bytes(
-                            bytes,
-                            ImageFormat::Png,
-                            alt,
-                            &b.style,
-                            max_w,
-                            max_h,
-                            indent_pt,
-                        );
-                    }
-                } else if let Some(b64) = src
-                    .strip_prefix("data:image/jpeg;base64,")
-                    .or_else(|| src.strip_prefix("data:image/jpg;base64,"))
-                {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                    {
-                        self.place_raster_bytes(
-                            bytes,
-                            ImageFormat::Jpeg,
-                            alt,
-                            &b.style,
-                            max_w,
-                            max_h,
-                            indent_pt,
-                        );
-                    }
-                } else if let Some(b64) = src.strip_prefix("data:image/webp;base64,")
-                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                {
-                    self.place_raster_bytes(
-                        bytes,
-                        ImageFormat::Webp,
-                        alt,
-                        &b.style,
-                        max_w,
-                        max_h,
-                        indent_pt,
-                    );
+            ReplacedKind::Image { src, alt } => match decode_image_data_uri(src) {
+                Some(DecodedImageData::Svg(bytes)) => {
+                    self.place_svg_bytes(&bytes, alt, &b.style, max_w, max_h, indent_pt);
                 }
-            }
+                Some(DecodedImageData::Raster(bytes, format)) => {
+                    self.place_raster_bytes(bytes, format, alt, &b.style, max_w, max_h, indent_pt);
+                }
+                None => {}
+            },
             ReplacedKind::MathMl { xml } => {
                 self.layout_display_math(b, xml, indent_pt);
             }
