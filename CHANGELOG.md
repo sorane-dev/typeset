@@ -25,7 +25,7 @@ All notable changes to `sorane-typeset` and `@sorane/typeset` are documented her
 ### Changed
 - Marked public extensible enums `#[non_exhaustive]` (`TypesetError`, `FontRole`, `PdfStandard`, `PathCommand`, `ImageFormat`, `SemanticTag`, `DrawItem`) for strict SemVer `1.x` forward compatibility.
 - Consolidated 5 duplicated `data:` URI image decoders across layout into a single bounded `decode_image_data_uri` (`<= 16 MiB`), deduplicated `@font-face` stylesheet font merging via `FontBundle::effective_for_stylesheet`, and reused `find_ascii_ci` / `find_html_tag_end` in `svg_compat.rs`.
-- Added `pageBreakBefore?: string` and `[Symbol.dispose]?(): void` to `wasm/loader.d.mts`, and updated `SECURITY.md`, crate metadata, and SBOM/WASM scripts for `v1.0.0`.
+- Added `pageBreakBefore?: string` and `[Symbol.dispose]?(): void` to `wasm/loader.d.mts`, updated `sorane-mark` dependency to `1.0` (`dev-dependencies` `sorane-xml` to `1.0`), and updated `SECURITY.md`, crate metadata, and SBOM/WASM scripts for `v1.0.0`.
 
 ## [1.0.0-rc.1] - 2026-12-28
 
