@@ -305,15 +305,63 @@ fn split_by_font<'a>(
     mono: bool,
     fonts: &FontBundle,
 ) -> Vec<(FontId, &'a str)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.is_ascii() {
+        if let Some(fid) = fonts.select_font_for_ascii_slice(text, font_family, bold, italic, mono)
+        {
+            return vec![(fid, text)];
+        }
+        let families = font_family
+            .map(crate::font::parse_font_family_list)
+            .unwrap_or_default();
+        let bytes = text.as_bytes();
+        let Some(mut cur_font) = fonts.select_font_for_cluster_parsed_families(
+            bytes[0] as char,
+            None,
+            &families,
+            bold,
+            italic,
+            mono,
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for (idx, &byte) in bytes.iter().enumerate().skip(1) {
+            let next_font = fonts
+                .select_font_for_cluster_parsed_families(
+                    byte as char,
+                    None,
+                    &families,
+                    bold,
+                    italic,
+                    mono,
+                )
+                .unwrap_or(cur_font);
+            if next_font != cur_font {
+                out.push((cur_font, &text[start..idx]));
+                cur_font = next_font;
+                start = idx;
+            }
+        }
+        out.push((cur_font, &text[start..]));
+        return out;
+    }
+
     let mut out = Vec::new();
     let clusters = crate::ja::iter_ivs_clusters(text);
     let Some(first) = clusters.first() else {
         return out;
     };
-    let Some(mut cur_font) = fonts.select_font_for_cluster_family(
+    let families = font_family
+        .map(crate::font::parse_font_family_list)
+        .unwrap_or_default();
+    let Some(mut cur_font) = fonts.select_font_for_cluster_parsed_families(
         first.base,
         first.selector,
-        font_family,
+        &families,
         bold,
         italic,
         mono,
@@ -323,7 +371,9 @@ fn split_by_font<'a>(
     let mut start = first.byte_start;
     for c in &clusters[1..] {
         let next_font = fonts
-            .select_font_for_cluster_family(c.base, c.selector, font_family, bold, italic, mono)
+            .select_font_for_cluster_parsed_families(
+                c.base, c.selector, &families, bold, italic, mono,
+            )
             .unwrap_or(cur_font);
         if next_font != cur_font {
             out.push((cur_font, &text[start..c.byte_start]));
@@ -685,9 +735,11 @@ impl PendingLine {
         run_text: &str,
         font_id: FontId,
         span: &InlineSpan,
-        fonts: &FontBundle,
+        session: &mut crate::font::ShapingSession<'_>,
         line_height_override: Option<f32>,
+        premeasured_adv: Option<f32>,
     ) {
+        let fonts = session.bundle();
         if span.preserve_whitespace {
             self.has_preserve_ws = true;
         } else if let Some(spacing) = &mut self.spacing {
@@ -708,20 +760,18 @@ impl PendingLine {
             &span.font_variations,
         );
         let is_rtl = span.bidi_level % 2 == 1;
-        let mut shaped = fonts.shape_run_full_lang(
-            font_id,
-            run_text,
-            span.font_size_pt,
-            is_rtl,
-            &span.font_features,
-            &resolved_vars,
-            span.lang.as_deref(),
-        );
-        let adv = apply_letter_spacing(
-            &mut shaped.glyphs,
-            shaped.advance_pt,
-            span.letter_spacing_pt,
-        );
+        let adv = premeasured_adv.unwrap_or_else(|| {
+            session.measure_run_advance_full(
+                font_id,
+                run_text,
+                span.font_size_pt,
+                is_rtl,
+                &span.font_features,
+                &resolved_vars,
+                span.lang.as_deref(),
+                span.letter_spacing_pt,
+            )
+        });
         let m = fonts.metrics(font_id, span.font_size_pt);
         self.ascent_pt = self.ascent_pt.max(m.ascent_pt);
         self.descent_pt = self.descent_pt.max(m.descent_pt);
@@ -751,7 +801,7 @@ impl PendingLine {
             color: span.color,
             paint: span.paint.clone(),
             text: run_text.to_owned(),
-            glyphs: shaped.glyphs,
+            glyphs: Vec::new(),
             inline_offset_pt: self.cursor_x,
             advance_pt: adv,
             baseline_shift_pt,
@@ -881,14 +931,17 @@ impl PendingLine {
         }
     }
 
-    fn finish(mut self, trim_end: bool, fonts: &FontBundle) -> ShapedLine {
+    fn finish(
+        mut self,
+        trim_end: bool,
+        session: &mut crate::font::ShapingSession<'_>,
+    ) -> ShapedLine {
         if trim_end {
             self.trim_trailing_space();
         }
         // Coalesce contiguous runs sharing style metadata first, then shape each merged run once
         // (avoids O(words^2) intermediate re-shaping while preserving clean PDF text extraction).
         let mut merged: Vec<PositionedRun> = Vec::with_capacity(self.runs.len());
-        let mut needs_reshape: Vec<bool> = Vec::with_capacity(self.runs.len());
         for run in self.runs.drain(..) {
             if let Some(last) = merged.last_mut()
                 && last.inline_math.is_none()
@@ -912,18 +965,18 @@ impl PendingLine {
                 && last.inline_border == run.inline_border
             {
                 last.text.push_str(&run.text);
-                if let Some(flag) = needs_reshape.last_mut() {
-                    *flag = true;
-                }
             } else {
                 merged.push(run);
-                needs_reshape.push(false);
             }
         }
-        for (run, dirty) in merged.iter_mut().zip(needs_reshape) {
-            if dirty {
+        for run in &mut merged {
+            if run.inline_math.is_none()
+                && run.inline_ruby.is_none()
+                && run.glyphs.is_empty()
+                && !run.text.is_empty()
+            {
                 let is_rtl = run.bidi_level % 2 == 1;
-                let mut shaped = fonts.shape_run_full_lang(
+                let mut shaped = session.shape_run_full(
                     run.font_id,
                     &run.text,
                     run.font_size_pt,
@@ -953,7 +1006,11 @@ impl PendingLine {
             && let Some(first_run) = merged.first_mut()
             && first_run.inline_math.is_none()
             && first_run.inline_ruby.is_none()
-            && !first_run.text.is_empty()
+            && first_run
+                .text
+                .chars()
+                .next()
+                .is_some_and(crate::ja::is_jlreq_opening_bracket)
         {
             let clusters = crate::ja::iter_ivs_clusters(&first_run.text);
             if clusters.len() == first_run.glyphs.len() {
@@ -1173,8 +1230,13 @@ pub struct HorizontalTextPolicy {
 
 impl From<&crate::style::ComputedStyle> for HorizontalTextPolicy {
     fn from(style: &crate::style::ComputedStyle) -> Self {
+        let line_break = if style.overflow_wrap() == crate::style::OverflowWrap::Anywhere {
+            LineBreak::Anywhere
+        } else {
+            style.line_break
+        };
         Self {
-            line_break: style.line_break,
+            line_break,
             spacing_trim: if style.space_all {
                 TextSpacingTrim::SpaceAll
             } else {
@@ -1333,6 +1395,20 @@ pub fn layout_inline_spans_with_policy(
     policy: HorizontalTextPolicy,
     fonts: &FontBundle,
 ) -> Vec<ShapedLine> {
+    let mut session = fonts.shaping_session();
+    layout_inline_spans_with_policy_session(spans, max_inline_pt, opts, policy, &mut session)
+}
+
+/// Like [`layout_inline_spans_with_policy`], reusing a caller-owned [`crate::font::ShapingSession`]
+/// so `rustybuzz::Face` handles are parsed once across an entire document.
+pub(crate) fn layout_inline_spans_with_policy_session(
+    spans: &[InlineSpan],
+    max_inline_pt: f32,
+    opts: InlineLayoutOptions,
+    policy: HorizontalTextPolicy,
+    session: &mut crate::font::ShapingSession<'_>,
+) -> Vec<ShapedLine> {
+    let fonts = session.bundle();
     use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness};
     let line_break = policy.line_break;
     let mut options = LineBreakOptions::default();
@@ -1387,7 +1463,7 @@ pub fn layout_inline_spans_with_policy(
             eff_opts,
             policy,
             &segmenter,
-            fonts,
+            session,
         )
     {
         return opt_lines;
@@ -1416,14 +1492,15 @@ pub fn layout_inline_spans_with_policy(
                       lines: &mut Vec<ShapedLine>,
                       forced: &mut Vec<usize>,
                       trim_end: bool,
-                      is_hard_break: bool| {
+                      is_hard_break: bool,
+                      session: &mut crate::font::ShapingSession<'_>| {
         if !cur.is_empty() {
             let next = cur.next_line(eff_max_w);
             let finished = std::mem::replace(cur, next);
             if is_hard_break {
                 forced.push(lines.len());
             }
-            lines.push(finished.finish(trim_end, fonts));
+            lines.push(finished.finish(trim_end, session));
         }
     };
 
@@ -1470,6 +1547,7 @@ pub fn layout_inline_spans_with_policy(
                                 &mut forced_break_indices,
                                 true,
                                 false,
+                                session,
                             );
                         }
                         if let Some(spacing) = &mut cur.spacing {
@@ -1481,7 +1559,14 @@ pub fn layout_inline_spans_with_policy(
                 }
             }
             if !cur.is_empty() && cur.cursor_x + ruby_box.width_pt > cur_max_w {
-                flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, false);
+                flush_line(
+                    &mut cur,
+                    &mut lines,
+                    &mut forced_break_indices,
+                    true,
+                    false,
+                    session,
+                );
             }
             if let Some(spacing) = &mut cur.spacing {
                 spacing.previous = Some((' ', 0.));
@@ -1510,7 +1595,14 @@ pub fn layout_inline_spans_with_policy(
                 eff_max_w
             };
             if !cur.is_empty() && cur.cursor_x + math.width_pt > cur_max_w {
-                flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, false);
+                flush_line(
+                    &mut cur,
+                    &mut lines,
+                    &mut forced_break_indices,
+                    true,
+                    false,
+                    session,
+                );
             }
             let avail = if lines.is_empty() { first_max_w } else { max_w };
             if math.width_pt > avail && avail > 12.0 {
@@ -1532,7 +1624,7 @@ pub fn layout_inline_spans_with_policy(
                         eff_max_w,
                         eff_first_w,
                         line_height_override,
-                        fonts,
+                        session,
                         &segmenter,
                         &mut cur,
                         &mut lines,
@@ -1566,7 +1658,14 @@ pub fn layout_inline_spans_with_policy(
                             footnote_calls: Vec::new(),
                         });
                     } else {
-                        flush_line(&mut cur, &mut lines, &mut forced_break_indices, false, true);
+                        flush_line(
+                            &mut cur,
+                            &mut lines,
+                            &mut forced_break_indices,
+                            false,
+                            true,
+                            session,
+                        );
                     }
                 }
             }
@@ -1587,7 +1686,16 @@ pub fn layout_inline_spans_with_policy(
                         .unwrap_or(FontId(0));
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    total_w += fonts.shape_run(fid, s, span.font_size_pt).advance_pt;
+                    total_w += session.measure_run_advance_full(
+                        fid,
+                        s,
+                        span.font_size_pt,
+                        false,
+                        &[],
+                        &[],
+                        span.lang.as_deref(),
+                        0.0,
+                    );
                     if let Some((last_fid, last_s)) = parts.last_mut()
                         && *last_fid == fid
                     {
@@ -1602,11 +1710,18 @@ pub fn layout_inline_spans_with_policy(
                     eff_max_w
                 };
                 if !cur.is_empty() && cur.cursor_x + total_w > cur_max_w + 0.001 {
-                    flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, false);
+                    flush_line(
+                        &mut cur,
+                        &mut lines,
+                        &mut forced_break_indices,
+                        true,
+                        false,
+                        session,
+                    );
                 }
                 for (fid, part) in parts {
                     if !part.is_empty() {
-                        cur.push_run(&part, fid, span, fonts, line_height_override);
+                        cur.push_run(&part, fid, span, session, line_height_override, None);
                     }
                 }
             }
@@ -1631,7 +1746,7 @@ pub fn layout_inline_spans_with_policy(
                     eff_max_w,
                     eff_first_w,
                     line_height_override,
-                    fonts,
+                    session,
                     &segmenter,
                     &mut cur,
                     &mut lines,
@@ -1643,7 +1758,14 @@ pub fn layout_inline_spans_with_policy(
         }
     }
 
-    flush_line(&mut cur, &mut lines, &mut forced_break_indices, true, true);
+    flush_line(
+        &mut cur,
+        &mut lines,
+        &mut forced_break_indices,
+        true,
+        true,
+        session,
+    );
 
     finalize_horizontal_lines(
         &mut lines,
@@ -1744,7 +1866,13 @@ pub(super) fn finalize_horizontal_lines(
     }
 }
 
-fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBundle) -> f32 {
+fn measure_run_width(
+    fid: FontId,
+    text: &str,
+    span: &InlineSpan,
+    session: &mut crate::font::ShapingSession<'_>,
+) -> f32 {
+    let fonts = session.bundle();
     let resolved_vars = fonts.resolve_variations(
         fid,
         span.font_size_pt,
@@ -1753,7 +1881,7 @@ fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBun
         &span.font_variations,
     );
     let is_rtl = span.bidi_level % 2 == 1;
-    let shaped = fonts.shape_run_full_lang(
+    session.measure_run_advance_full(
         fid,
         text,
         span.font_size_pt,
@@ -1761,16 +1889,8 @@ fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBun
         &span.font_features,
         &resolved_vars,
         span.lang.as_deref(),
-    );
-    if span.letter_spacing_pt.abs() <= 0.001 || shaped.glyphs.is_empty() {
-        shaped.advance_pt
-    } else {
-        shaped
-            .glyphs
-            .iter()
-            .map(|g| (g.x_advance_pt + span.letter_spacing_pt).max(0.0))
-            .sum()
-    }
+        span.letter_spacing_pt,
+    )
 }
 
 /// Find candidate hyphenation splits for a single-font token under `hyphens`, returning
@@ -1809,7 +1929,7 @@ fn place_text_chunk(
     max_w: f32,
     first_max_w: f32,
     line_height_override: Option<f32>,
-    fonts: &FontBundle,
+    session: &mut crate::font::ShapingSession<'_>,
     segmenter: &icu_segmenter::LineSegmenterBorrowed<'_>,
     cur: &mut PendingLine,
     lines: &mut Vec<ShapedLine>,
@@ -1832,28 +1952,29 @@ fn place_text_chunk(
             if !preserve_ws && cur.is_empty() && runs.is_empty() {
                 piece = piece.trim_start_matches(' ');
             }
-            for (fid, part) in split_by_font(
+            let split = split_by_font(
                 piece,
                 span.font_family.as_deref(),
                 span.bold,
                 span.italic,
                 span.mono,
-                fonts,
-            ) {
+                session.bundle(),
+            );
+            for (fid, part) in split {
                 let measured = if part.contains('\u{00AD}') {
                     let stripped = part.replace('\u{00AD}', "");
-                    measure_run_width(fid, &stripped, span, fonts)
+                    measure_run_width(fid, &stripped, span, session)
                 } else {
-                    measure_run_width(fid, part, span, fonts)
+                    measure_run_width(fid, part, span, session)
                 };
                 width += measured;
-                runs.push((fid, part, span));
+                runs.push((fid, part, span, measured));
             }
         }
         let base_available = if lines.is_empty() { first_max_w } else { max_w };
         let end_hang_slack = if !preserve_ws
             && hanging.hangs_end()
-            && let Some(&(_, last_part, last_span)) = runs.last()
+            && let Some(&(_, last_part, last_span, _)) = runs.last()
             && let Some(lc) = last_part.trim_end().chars().next_back()
         {
             let factor = crate::ja::horizontal_optical_end_hang_factor(lc, hanging, false);
@@ -1871,7 +1992,7 @@ fn place_text_chunk(
                 return 0.;
             };
             let before = trial.delta;
-            for &(_, part, span) in &runs {
+            for &(_, part, span, _) in &runs {
                 for c in part.chars().filter(|&c| c != '\u{00AD}') {
                     trial.consume(c, span.font_size_pt);
                 }
@@ -1885,7 +2006,7 @@ fn place_text_chunk(
             && runs.len() == 1
             && cur.cursor_x + width + adjustment(cur.spacing) > available + 0.001
         {
-            let (fid, raw_part, span) = runs[0];
+            let (fid, raw_part, span, _) = runs[0];
             let (clean, breaks) = greedy_hyphen_candidates(raw_part, hyphens);
             if !breaks.is_empty() {
                 let mut rest_start = 0usize;
@@ -1903,9 +2024,16 @@ fn place_text_chunk(
                     if rest_trim.is_empty() {
                         break;
                     }
-                    let rest_w = measure_run_width(fid, rest_trim, span, fonts);
+                    let rest_w = measure_run_width(fid, rest_trim, span, session);
                     if cur.cursor_x + rest_w <= avail + 0.001 {
-                        cur.push_run(rest_trim, fid, span, fonts, line_height_override);
+                        cur.push_run(
+                            rest_trim,
+                            fid,
+                            span,
+                            session,
+                            line_height_override,
+                            Some(rest_w),
+                        );
                         break;
                     }
                     // Pick the widest fitting hyphenation break point inside `rest_trim`.
@@ -1919,7 +2047,7 @@ fn place_text_chunk(
                             continue;
                         }
                         let with_hyphen = format!("{prefix}-");
-                        let w = measure_run_width(fid, &with_hyphen, span, fonts);
+                        let w = measure_run_width(fid, &with_hyphen, span, session);
                         if cur.cursor_x + w <= avail + 0.001 {
                             best_bp = Some(bp);
                         } else {
@@ -1928,10 +2056,10 @@ fn place_text_chunk(
                     }
                     if let Some(bp) = best_bp {
                         let with_hyphen = format!("{}-", &clean[rest_start..bp]);
-                        cur.push_run(&with_hyphen, fid, span, fonts, line_height_override);
+                        cur.push_run(&with_hyphen, fid, span, session, line_height_override, None);
                         let next = cur.next_line(max_w);
                         let finished = std::mem::replace(cur, next);
-                        lines.push(finished.finish(true, fonts));
+                        lines.push(finished.finish(true, session));
                         rest_start = bp;
                         did_hyphenate = true;
                         continue;
@@ -1939,11 +2067,18 @@ fn place_text_chunk(
                     if !cur.is_empty() {
                         let next = cur.next_line(max_w);
                         let finished = std::mem::replace(cur, next);
-                        lines.push(finished.finish(true, fonts));
+                        lines.push(finished.finish(true, session));
                         continue;
                     }
                     // Nothing fits even on an empty line; push remainder via fallback below.
-                    cur.push_run(rest_trim, fid, span, fonts, line_height_override);
+                    cur.push_run(
+                        rest_trim,
+                        fid,
+                        span,
+                        session,
+                        line_height_override,
+                        Some(rest_w),
+                    );
                     break;
                 }
                 if did_hyphenate || !cur.is_empty() {
@@ -1955,24 +2090,32 @@ fn place_text_chunk(
         if !cur.is_empty() && cur.cursor_x + width + adjustment(cur.spacing) > available + 0.001 {
             let next = cur.next_line(max_w);
             let finished = std::mem::replace(cur, next);
-            lines.push(finished.finish(!preserve_ws, fonts));
+            lines.push(finished.finish(!preserve_ws, session));
         }
         let available = if lines.is_empty() { first_max_w } else { max_w };
         let fits = width + adjustment(cur.spacing) <= available + 0.001;
-        for (fid, mut s, span) in runs {
+        for (fid, mut s, span, measured) in runs {
+            let orig_len = s.len();
             let owned_stripped;
             if !preserve_ws && s.contains('\u{00AD}') {
                 owned_stripped = s.replace('\u{00AD}', "");
                 s = owned_stripped.as_str();
             }
+            let mut trimmed_start = false;
             if !preserve_ws && cur.is_empty() {
-                s = s.trim_start_matches(' ');
+                let trimmed = s.trim_start_matches(' ');
+                if trimmed.len() != s.len() {
+                    trimmed_start = true;
+                    s = trimmed;
+                }
             }
             if s.is_empty() {
                 continue;
             }
             if fits {
-                cur.push_run(s, fid, span, fonts, line_height_override);
+                let pre =
+                    (!trimmed_start && (s.len() == orig_len || !preserve_ws)).then_some(measured);
+                cur.push_run(s, fid, span, session, line_height_override, pre);
                 continue;
             }
             // Emergency wrapping for oversized words must preserve IVS and combining marks.
@@ -1984,21 +2127,35 @@ fn place_text_chunk(
             {
                 let limit = if lines.is_empty() { first_max_w } else { max_w };
                 let candidate = &s[chunk_start..next_end];
-                if cur.cursor_x + measure_run_width(fid, candidate, span, fonts) > limit
+                if cur.cursor_x + measure_run_width(fid, candidate, span, session) > limit
                     && (ci > chunk_start || !cur.is_empty())
                 {
                     if ci > chunk_start {
-                        cur.push_run(&s[chunk_start..ci], fid, span, fonts, line_height_override);
+                        cur.push_run(
+                            &s[chunk_start..ci],
+                            fid,
+                            span,
+                            session,
+                            line_height_override,
+                            None,
+                        );
                         chunk_start = ci;
                     }
                     let next = cur.next_line(max_w);
                     let finished = std::mem::replace(cur, next);
-                    lines.push(finished.finish(false, fonts));
+                    lines.push(finished.finish(false, session));
                 }
                 ci = next_end;
             }
             if chunk_start < s.len() {
-                cur.push_run(&s[chunk_start..], fid, span, fonts, line_height_override);
+                cur.push_run(
+                    &s[chunk_start..],
+                    fid,
+                    span,
+                    session,
+                    line_height_override,
+                    None,
+                );
             }
         }
     }

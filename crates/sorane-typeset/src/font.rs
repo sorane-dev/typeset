@@ -406,11 +406,16 @@ struct CachedRawGlyph {
     y_offset: i32,
 }
 
+type SimpleShapeMap = HashMap<String, Arc<[CachedRawGlyph]>>;
+type SimpleShapeLangBuckets = Vec<(Option<String>, SimpleShapeMap)>;
+
 #[derive(Default)]
 struct FontCache {
     charmap: HashMap<(usize, char), Option<u32>>,
     ivs: HashMap<(usize, char, char), bool>,
     shapes: HashMap<ShapeCacheKey, Arc<[CachedRawGlyph]>>,
+    simple_shapes: HashMap<(FontId, u8), SimpleShapeLangBuckets>,
+    simple_shape_count: usize,
     shape_hits: usize,
     shape_misses: usize,
 }
@@ -420,13 +425,29 @@ impl FontCache {
         self.charmap.clear();
         self.ivs.clear();
         self.shapes.clear();
+        self.simple_shapes.clear();
+        self.simple_shape_count = 0;
     }
+}
+
+fn compute_ascii_coverage(font_ref: &FontRef<'_>, unicode_ranges: &[(u32, u32)]) -> u128 {
+    let charmap = font_ref.charmap();
+    let mut mask = 0u128;
+    for cp in 0u32..128u32 {
+        let allowed = unicode_ranges.is_empty()
+            || unicode_ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi);
+        if allowed && charmap.map(cp).is_some() {
+            mask |= 1u128 << cp;
+        }
+    }
+    mask
 }
 
 /// Deterministic font registry that never inspects host system fonts.
 #[derive(Default)]
 pub struct FontBundle {
     faces: Vec<FontFaceEntry>,
+    ascii_coverage: Vec<u128>,
     cache: Mutex<FontCache>,
 }
 
@@ -434,6 +455,7 @@ impl Clone for FontBundle {
     fn clone(&self) -> Self {
         Self {
             faces: self.faces.clone(),
+            ascii_coverage: self.ascii_coverage.clone(),
             cache: Mutex::new(FontCache::default()),
         }
     }
@@ -738,6 +760,7 @@ impl FontBundle {
     pub fn new() -> Self {
         Self {
             faces: Vec::new(),
+            ascii_coverage: Vec::new(),
             cache: Mutex::new(FontCache::default()),
         }
     }
@@ -767,7 +790,14 @@ impl FontBundle {
     /// (matching CSS `@font-face` `unicode-range`). Passing an empty slice restores full coverage.
     pub fn set_unicode_ranges(&mut self, id: FontId, ranges: Vec<(u32, u32)>) {
         if let Some(entry) = self.faces.get_mut(id.0) {
+            let mask = FontRef::from_index(&entry.data, entry.face_index)
+                .ok()
+                .map(|fr| compute_ascii_coverage(&fr, &ranges))
+                .unwrap_or(0);
             entry.unicode_ranges = ranges;
+            if let Some(slot) = self.ascii_coverage.get_mut(id.0) {
+                *slot = mask;
+            }
             if let Ok(mut cache) = self.cache.lock() {
                 cache.clear();
             }
@@ -970,7 +1000,12 @@ impl FontBundle {
                     entry.weight = weight;
                     entry.italic = italic;
                     entry.unicode_ranges = unicode_ranges.clone();
+                    let mask = FontRef::from_index(&entry.data, entry.face_index)
+                        .ok()
+                        .map(|fr| compute_ascii_coverage(&fr, &entry.unicode_ranges))
+                        .unwrap_or(0);
                     out.faces.push(entry);
+                    out.ascii_coverage.push(mask);
                     break;
                 }
             }
@@ -1015,6 +1050,7 @@ impl FontBundle {
         let ascent_em = (metrics.ascent / upem).max(0.5);
         let descent_em = (-metrics.descent / upem).max(0.15);
         let open_type_families = extract_opentype_families(&font_ref);
+        let ascii_mask = compute_ascii_coverage(&font_ref, &[]);
         let axes: Vec<FontAxisInfo> = font_ref
             .axes()
             .iter()
@@ -1051,6 +1087,7 @@ impl FontBundle {
             descent_em,
             axes,
         });
+        self.ascii_coverage.push(ascii_mask);
         Ok(id)
     }
 
@@ -1148,6 +1185,12 @@ impl FontBundle {
     }
 
     fn face_covers_char(&self, idx: usize, ch: char) -> bool {
+        if ch.is_ascii() {
+            return self
+                .ascii_coverage
+                .get(idx)
+                .is_some_and(|&mask| (mask & (1u128 << (ch as u32))) != 0);
+        }
         self.cached_charmap_lookup(idx, ch).is_some()
     }
 
@@ -1405,13 +1448,61 @@ impl FontBundle {
         None
     }
 
-    /// Select the best bundled font face for a `(base, optional variation_selector)` cluster,
-    /// consulting a CSS `font-family` priority list before falling back to semantic roles.
-    pub fn select_font_for_cluster_family(
+    /// Select the best bundled font face for an ASCII slice when a single face is guaranteed to
+    /// win for every byte in `text` (matching per-character `select_font_for_char_styled`).
+    pub(crate) fn select_font_for_ascii_slice(
+        &self,
+        text: &str,
+        font_family: Option<&str>,
+        bold: bool,
+        italic: bool,
+        mono: bool,
+    ) -> Option<FontId> {
+        if self.faces.is_empty() || font_family.is_some() || !text.is_ascii() || text.is_empty() {
+            return None;
+        }
+        let mut mask = 0u128;
+        for &b in text.as_bytes() {
+            mask |= 1u128 << b;
+        }
+        let priorities = styled_role_priority(bold, italic, mono);
+        for role in priorities {
+            for (i, f) in self.faces.iter().enumerate() {
+                if f.role == *role {
+                    let cov = self.ascii_coverage.get(i).copied().unwrap_or(0);
+                    if (cov & mask) == mask {
+                        return Some(FontId(i));
+                    }
+                    if (cov & mask) != 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+        for i in 0..self.faces.len() {
+            let cov = self.ascii_coverage.get(i).copied().unwrap_or(0);
+            if (cov & mask) == mask {
+                return Some(FontId(i));
+            }
+            if (cov & mask) != 0 {
+                return None;
+            }
+        }
+        let preferred_role = priorities[0];
+        self.faces
+            .iter()
+            .position(|f| f.role == preferred_role)
+            .or(Some(0))
+            .map(FontId)
+    }
+
+    /// Like [`Self::select_font_for_cluster_family`], taking an already-parsed family list so
+    /// multi-character loops avoid re-parsing CSS `font-family` per cluster.
+    pub(crate) fn select_font_for_cluster_parsed_families(
         &self,
         base: char,
         selector: Option<char>,
-        font_family: Option<&str>,
+        families: &[String],
         bold: bool,
         italic: bool,
         mono: bool,
@@ -1419,14 +1510,13 @@ impl FontBundle {
         if self.faces.is_empty() {
             return None;
         }
-        let families = font_family.map(parse_font_family_list).unwrap_or_default();
         if families.is_empty() {
             return self.select_font_for_cluster_styled(base, selector, bold, italic, mono);
         }
         let eff_mono = mono || families.iter().any(|f| f == "monospace");
 
         if let Some(vs) = selector {
-            if let Some(id) = self.find_family_match(&families, base, Some(vs), bold, italic) {
+            if let Some(id) = self.find_family_match(families, base, Some(vs), bold, italic) {
                 return Some(id);
             }
             let role_order = styled_role_priority(bold, italic, eff_mono);
@@ -1450,10 +1540,28 @@ impl FontBundle {
             }
         }
 
-        if let Some(id) = self.find_family_match(&families, base, None, bold, italic) {
+        if let Some(id) = self.find_family_match(families, base, None, bold, italic) {
             return Some(id);
         }
         self.select_font_for_char_styled(base, bold, italic, eff_mono)
+    }
+
+    /// Select the best bundled font face for a `(base, optional variation_selector)` cluster,
+    /// consulting a CSS `font-family` priority list before falling back to semantic roles.
+    pub fn select_font_for_cluster_family(
+        &self,
+        base: char,
+        selector: Option<char>,
+        font_family: Option<&str>,
+        bold: bool,
+        italic: bool,
+        mono: bool,
+    ) -> Option<FontId> {
+        if self.faces.is_empty() {
+            return None;
+        }
+        let families = font_family.map(parse_font_family_list).unwrap_or_default();
+        self.select_font_for_cluster_parsed_families(base, selector, &families, bold, italic, mono)
     }
 
     /// Select the best bundled font face for `ch`, consulting a CSS `font-family` priority list
@@ -1607,32 +1715,77 @@ impl FontBundle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn shape_cached_inner(
+    fn shape_raw_cached(
         &self,
         id: FontId,
         text: &str,
-        font_size_pt: f32,
         vertical: bool,
         rtl: bool,
         lang: Option<&str>,
         features: &[OpenTypeFeature],
         variations: &[FontVariation],
         preparsed_face: Option<&rustybuzz::Face<'_>>,
-    ) -> ShapedGlyphRun {
-        let Some(entry) = self.faces.get(id.0) else {
-            return ShapedGlyphRun {
-                font_id: id,
-                glyphs: Vec::new(),
-                advance_pt: 0.0,
-            };
-        };
+    ) -> Option<Arc<[CachedRawGlyph]>> {
+        let entry = self.faces.get(id.0)?;
         if text.is_empty() {
-            return ShapedGlyphRun {
-                font_id: id,
-                glyphs: Vec::new(),
-                advance_pt: 0.0,
-            };
+            return None;
         }
+        let is_simple = features.is_empty() && variations.is_empty();
+        if is_simple {
+            let flags = u8::from(vertical) | (u8::from(rtl) << 1);
+            let lang_trimmed = lang.map(str::trim).filter(|s| !s.is_empty());
+            let matches_lang = |bucket_lang: Option<&str>| match (bucket_lang, lang_trimmed) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            if let Ok(mut cache) = self.cache.lock()
+                && let Some(raw) = cache
+                    .simple_shapes
+                    .get(&(id, flags))
+                    .and_then(|buckets| {
+                        buckets
+                            .iter()
+                            .find(|(b_lang, _)| matches_lang(b_lang.as_deref()))
+                    })
+                    .and_then(|(_, m)| m.get(text))
+                    .cloned()
+            {
+                cache.shape_hits += 1;
+                return Some(raw);
+            }
+            let owned_face;
+            let face = match preparsed_face {
+                Some(f) => f,
+                None => {
+                    owned_face = rustybuzz::Face::from_slice(&entry.data, entry.face_index)?;
+                    &owned_face
+                }
+            };
+            let raw = Self::shape_raw_with_face(face, text, vertical, rtl, lang_trimmed, &[]);
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.shape_misses += 1;
+                if cache.simple_shape_count >= MAX_SHAPE_CACHE_ENTRIES {
+                    cache.simple_shapes.clear();
+                    cache.simple_shape_count = 0;
+                }
+                let buckets = cache.simple_shapes.entry((id, flags)).or_default();
+                let map = if let Some((_, existing)) = buckets
+                    .iter_mut()
+                    .find(|(b_lang, _)| matches_lang(b_lang.as_deref()))
+                {
+                    existing
+                } else {
+                    buckets.push((lang_trimmed.map(str::to_ascii_lowercase), HashMap::new()));
+                    &mut buckets.last_mut().expect("just pushed").1
+                };
+                if map.insert(text.to_owned(), Arc::clone(&raw)).is_none() {
+                    cache.simple_shape_count += 1;
+                }
+            }
+            return Some(raw);
+        }
+
         let canonical = canonicalize_features(features);
         let canonical_vars = canonicalize_variations(variations);
         let var_keys: Vec<([u8; 4], i32)> = canonical_vars
@@ -1656,17 +1809,11 @@ impl FontBundle {
             && let Some(raw) = cache.shapes.get(&key).cloned()
         {
             cache.shape_hits += 1;
-            return Self::scale_cached_run(id, entry, &raw, font_size_pt, vertical);
+            return Some(raw);
         }
         let owned_face;
         let face = if !canonical_vars.is_empty() {
-            let Some(mut f) = rustybuzz::Face::from_slice(&entry.data, entry.face_index) else {
-                return ShapedGlyphRun {
-                    font_id: id,
-                    glyphs: Vec::new(),
-                    advance_pt: 0.0,
-                };
-            };
+            let mut f = rustybuzz::Face::from_slice(&entry.data, entry.face_index)?;
             let rb_vars: Vec<rustybuzz::Variation> = canonical_vars
                 .iter()
                 .map(|v| rustybuzz::Variation {
@@ -1681,14 +1828,7 @@ impl FontBundle {
             match preparsed_face {
                 Some(f) => f,
                 None => {
-                    let Some(f) = rustybuzz::Face::from_slice(&entry.data, entry.face_index) else {
-                        return ShapedGlyphRun {
-                            font_id: id,
-                            glyphs: Vec::new(),
-                            advance_pt: 0.0,
-                        };
-                    };
-                    owned_face = f;
+                    owned_face = rustybuzz::Face::from_slice(&entry.data, entry.face_index)?;
                     &owned_face
                 }
             }
@@ -1708,7 +1848,88 @@ impl FontBundle {
             }
             cache.shapes.insert(key, Arc::clone(&raw));
         }
+        Some(raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_cached_inner(
+        &self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        vertical: bool,
+        rtl: bool,
+        lang: Option<&str>,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+        preparsed_face: Option<&rustybuzz::Face<'_>>,
+    ) -> ShapedGlyphRun {
+        let Some(entry) = self.faces.get(id.0) else {
+            return ShapedGlyphRun {
+                font_id: id,
+                glyphs: Vec::new(),
+                advance_pt: 0.0,
+            };
+        };
+        let Some(raw) = self.shape_raw_cached(
+            id,
+            text,
+            vertical,
+            rtl,
+            lang,
+            features,
+            variations,
+            preparsed_face,
+        ) else {
+            return ShapedGlyphRun {
+                font_id: id,
+                glyphs: Vec::new(),
+                advance_pt: 0.0,
+            };
+        };
         Self::scale_cached_run(id, entry, &raw, font_size_pt, vertical)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_advance_inner(
+        &self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        rtl: bool,
+        lang: Option<&str>,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+        letter_spacing_pt: f32,
+        preparsed_face: Option<&rustybuzz::Face<'_>>,
+    ) -> f32 {
+        let Some(entry) = self.faces.get(id.0) else {
+            return 0.0;
+        };
+        let Some(raw) = self.shape_raw_cached(
+            id,
+            text,
+            false,
+            rtl,
+            lang,
+            features,
+            variations,
+            preparsed_face,
+        ) else {
+            return 0.0;
+        };
+        let scale = font_size_pt / entry.units_per_em;
+        if letter_spacing_pt.abs() <= 0.001 {
+            let mut advance_pt = 0.0_f32;
+            for g in raw.iter() {
+                advance_pt += g.x_advance as f32 * scale;
+            }
+            advance_pt
+        } else {
+            raw.iter()
+                .map(|g| (g.x_advance as f32 * scale + letter_spacing_pt).max(0.0))
+                .sum()
+        }
     }
 
     /// Shape a font-homogeneous UTF-8 string using `rustybuzz` (with deterministic memoization).
@@ -2071,6 +2292,62 @@ impl<'a> ShapingSession<'a> {
         font_size_pt: f32,
     ) -> ShapedGlyphRun {
         self.shape_run_vertical_with_features(id, text, font_size_pt, &[])
+    }
+
+    /// Shape a horizontal run with optional RTL direction, OpenType features, variable font
+    /// axes, and BCP 47 language tag while reusing lazily pre-parsed `rustybuzz::Face` handles.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_run_full(
+        &mut self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        rtl: bool,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+        lang: Option<&str>,
+    ) -> ShapedGlyphRun {
+        let bundle = self.bundle;
+        let face = self.rb_face(id);
+        bundle.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            false,
+            rtl,
+            lang,
+            features,
+            variations,
+            face,
+        )
+    }
+
+    /// Measure a horizontal run's advance width without allocating a `Vec<ShapedGlyph>`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn measure_run_advance_full(
+        &mut self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        rtl: bool,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+        lang: Option<&str>,
+        letter_spacing_pt: f32,
+    ) -> f32 {
+        let bundle = self.bundle;
+        let face = self.rb_face(id);
+        bundle.measure_advance_inner(
+            id,
+            text,
+            font_size_pt,
+            rtl,
+            lang,
+            features,
+            variations,
+            letter_spacing_pt,
+            face,
+        )
     }
 }
 

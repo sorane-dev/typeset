@@ -13,7 +13,9 @@ use crate::{
         ColorRgba, InlineRuby, InlineSpan, PaintColor, layout_inline_spans, parse_css_paint_color,
     },
     math::{parse_mathml_dom, parse_mathml_xml},
-    style::{Direction, FontOpticalSizing, TextAlign, UnicodeBidi},
+    style::{
+        Direction, FontOpticalSizing, TextAlign, UnicodeBidi, Visibility, apply_text_transform,
+    },
 };
 
 use crate::layout::{
@@ -80,6 +82,33 @@ impl Default for InlineStyleCtx {
     }
 }
 
+impl InlineStyleCtx {
+    pub(super) fn from_style(style: &crate::style::ComputedStyle) -> Self {
+        Self {
+            font_weight: style.font_weight,
+            bold: style.font_weight >= 600,
+            italic: matches!(style.font_style.as_str(), "italic" | "oblique"),
+            mono: style
+                .font_family
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase().contains("mono")),
+            font_family: style.font_family.clone(),
+            font_features: style.resolved_font_features(),
+            font_variations: style.font_variation_settings.clone(),
+            optical_sizing: style.font_optical_sizing,
+            direction: style.direction,
+            unicode_bidi: style.unicode_bidi,
+            lang: style.lang.clone(),
+            underline: style.text_decoration_underline,
+            line_through: style.text_decoration_line_through,
+            letter_spacing_pt: style.letter_spacing_pt,
+            underline_offset_pt: style.text_underline_offset_pt,
+            decoration_thickness_pt: style.text_decoration_thickness_pt,
+            ..Default::default()
+        }
+    }
+}
+
 impl Paginator<'_> {
     pub(in crate::layout) fn collect_inline_spans(
         &mut self,
@@ -90,6 +119,7 @@ impl Paginator<'_> {
         href: Option<String>,
         superscript: bool,
     ) {
+        self.quote_depth = 0;
         let ctx = InlineStyleCtx {
             font_weight: if bold { 700 } else { 400 },
             bold,
@@ -106,29 +136,7 @@ impl Paginator<'_> {
         b: &LayoutBox,
         out: &mut Vec<InlineSpan>,
     ) {
-        let ctx = InlineStyleCtx {
-            font_weight: b.style.font_weight,
-            bold: b.style.font_weight >= 600,
-            italic: matches!(b.style.font_style.as_str(), "italic" | "oblique"),
-            mono: b
-                .style
-                .font_family
-                .as_deref()
-                .is_some_and(|f| f.to_ascii_lowercase().contains("mono")),
-            font_family: b.style.font_family.clone(),
-            font_features: b.style.resolved_font_features(),
-            font_variations: b.style.font_variation_settings.clone(),
-            optical_sizing: b.style.font_optical_sizing,
-            direction: b.style.direction,
-            unicode_bidi: b.style.unicode_bidi,
-            lang: b.style.lang.clone(),
-            underline: b.style.text_decoration_underline,
-            line_through: b.style.text_decoration_line_through,
-            letter_spacing_pt: b.style.letter_spacing_pt,
-            underline_offset_pt: b.style.text_underline_offset_pt,
-            decoration_thickness_pt: b.style.text_decoration_thickness_pt,
-            ..Default::default()
-        };
+        let ctx = InlineStyleCtx::from_style(&b.style);
         for &cid in &b.children {
             self.collect_inline_spans_styled(cid, out, &ctx);
         }
@@ -154,16 +162,17 @@ impl Paginator<'_> {
         out: &mut Vec<InlineSpan>,
         ctx: &InlineStyleCtx,
     ) {
-        let b = self.tree.get(box_id).clone();
+        let tree = self.tree;
+        let b = tree.get(box_id);
         if b.html_id.is_some() {
-            self.record_anchor(&b);
+            self.record_anchor(b);
         }
-        self.record_index_marker(&b);
+        self.record_index_marker(b);
         if matches!(b.kind, BoxKind::Footnote | BoxKind::Sidenote) {
             let stream = b.style.footnote_stream.as_deref();
             let seq = self.next_footnote_seq(stream);
             let call_text = self
-                .find_footnote_pseudo_text(&b, PseudoElement::FootnoteCall, seq)
+                .find_footnote_pseudo_text(b, PseudoElement::FootnoteCall, seq)
                 .unwrap_or_else(|| self.default_footnote_call_label(stream, seq));
             out.push(InlineSpan {
                 font_features: b.style.resolved_font_features(),
@@ -239,44 +248,98 @@ impl Paginator<'_> {
         } = b.kind
         {
             if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
-                self.collect_generated_spans_with_fn(
-                    &b,
-                    content,
-                    out,
-                    ctx.bold,
-                    ctx.mono,
-                    ctx.href.clone(),
-                    ctx.superscript,
-                    ctx.footnote_seq,
-                );
+                if b.style
+                    .custom_properties
+                    .contains_key("--sorane-content-raw")
+                {
+                    let mut depth = self.quote_depth;
+                    let text = self.resolve_generated_quote_text(b, &mut depth);
+                    self.quote_depth = depth;
+                    if let Some(t) = text
+                        && !t.is_empty()
+                    {
+                        let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+                        let is_hidden = b.style.visibility() != Visibility::Visible;
+                        let paint = if is_hidden {
+                            PaintColor::Rgba(ColorRgba {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: 0,
+                            })
+                        } else {
+                            b.style
+                                .color
+                                .as_deref()
+                                .and_then(parse_css_paint_color)
+                                .unwrap_or(PaintColor::BLACK)
+                        };
+                        let t = apply_text_transform(&t, b.style.text_transform());
+                        out.push(InlineSpan {
+                            font_weight: if ctx.bold { 700 } else { b.style.font_weight },
+                            italic: ctx.italic,
+                            font_family: b
+                                .style
+                                .font_family
+                                .clone()
+                                .or_else(|| ctx.font_family.clone()),
+                            lang: b.style.lang.clone().or_else(|| ctx.lang.clone()),
+                            href: ctx.href.clone(),
+                            superscript: ctx.superscript,
+                            subscript: ctx.subscript,
+                            underline: !is_hidden && ctx.underline,
+                            line_through: !is_hidden && ctx.line_through,
+                            ..InlineSpan::plain_paint(t, fs, ctx.bold, ctx.mono, paint)
+                        });
+                    }
+                } else {
+                    self.collect_generated_spans_with_fn(
+                        b,
+                        content,
+                        out,
+                        ctx.bold,
+                        ctx.mono,
+                        ctx.href.clone(),
+                        ctx.superscript,
+                        ctx.footnote_seq,
+                    );
+                }
             }
             return;
         }
         if let BoxKind::Text(ref t) = b.kind {
+            let is_hidden = b.style.visibility() != Visibility::Visible;
             let default_paint = if ctx.in_pre {
                 PaintColor::rgb(30, 35, 45)
             } else {
                 PaintColor::BLACK
             };
-            let paint = b
-                .style
-                .color
-                .as_deref()
-                .and_then(parse_css_paint_color)
-                .unwrap_or(default_paint);
-            let preserve = ctx.in_pre || matches!(b.style.white_space.as_str(), "pre" | "pre-wrap");
-            let no_wrap = !preserve && (ctx.no_wrap || b.style.white_space == "nowrap");
-            let text = if ctx.in_pre && t.contains('\t') {
-                t.replace('\t', "    ")
+            let paint = if is_hidden {
+                PaintColor::Rgba(ColorRgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                })
             } else {
-                t.clone()
+                b.style
+                    .color
+                    .as_deref()
+                    .and_then(parse_css_paint_color)
+                    .unwrap_or(default_paint)
+            };
+            let preserve = ctx.in_pre || matches!(b.style.white_space.as_str(), "pre" | "pre-wrap");
+            let is_pre_line = !ctx.in_pre && b.style.white_space == "pre-line";
+            let no_wrap =
+                !preserve && !is_pre_line && (ctx.no_wrap || b.style.white_space == "nowrap");
+            let transformed = apply_text_transform(t, b.style.text_transform());
+            let text = if ctx.in_pre && transformed.contains('\t') {
+                transformed.replace('\t', "    ")
+            } else {
+                transformed
             };
             let font_size_pt = if ctx.in_pre {
-                if b.style.font_size_pt >= 10.5 {
-                    8.5
-                } else {
-                    b.style.font_size_pt.clamp(6.5, 24.0)
-                }
+                b.style.font_size_pt.clamp(6.0, 24.0)
             } else {
                 b.style.font_size_pt.clamp(6.0, 48.0)
             };
@@ -306,37 +369,96 @@ impl Paginator<'_> {
             } else {
                 400
             };
+            let direction = if b.style.direction == Direction::Rtl {
+                Direction::Rtl
+            } else {
+                ctx.direction
+            };
+            let unicode_bidi = if b.style.unicode_bidi != UnicodeBidi::Normal {
+                b.style.unicode_bidi
+            } else {
+                ctx.unicode_bidi
+            };
+            let font_family = b
+                .style
+                .font_family
+                .clone()
+                .or_else(|| ctx.font_family.clone());
+            let inline_bg = (!is_hidden).then(|| ctx.inline_bg.clone()).flatten();
+            let inline_border = (!is_hidden).then(|| ctx.inline_border.clone()).flatten();
+            let underline = !is_hidden && ctx.underline;
+            let line_through = !is_hidden && ctx.line_through;
+
+            if is_pre_line && text.contains('\n') {
+                let mut segs = text.split('\n').peekable();
+                while let Some(seg) = segs.next() {
+                    if !seg.is_empty() {
+                        out.push(InlineSpan {
+                            font_weight: resolved_weight,
+                            italic: ctx.italic,
+                            font_family: font_family.clone(),
+                            font_features: font_features.clone(),
+                            font_variations: font_variations.clone(),
+                            optical_sizing,
+                            direction,
+                            unicode_bidi,
+                            lang: lang.clone(),
+                            href: ctx.href.clone(),
+                            preserve_whitespace: false,
+                            no_wrap: false,
+                            superscript: ctx.superscript,
+                            subscript: ctx.subscript,
+                            underline,
+                            line_through,
+                            inline_bg: inline_bg.clone(),
+                            inline_border: inline_border.clone(),
+                            letter_spacing_pt: ctx.letter_spacing_pt,
+                            underline_offset_pt: ctx.underline_offset_pt,
+                            decoration_thickness_pt: ctx.decoration_thickness_pt,
+                            ..InlineSpan::plain_paint(
+                                seg.to_owned(),
+                                font_size_pt,
+                                ctx.bold,
+                                ctx.mono,
+                                paint.clone(),
+                            )
+                        });
+                    }
+                    if segs.peek().is_some() {
+                        out.push(InlineSpan {
+                            preserve_whitespace: true,
+                            ..InlineSpan::plain_paint(
+                                "\n".to_owned(),
+                                font_size_pt,
+                                ctx.bold,
+                                ctx.mono,
+                                paint.clone(),
+                            )
+                        });
+                    }
+                }
+                return;
+            }
+
             out.push(InlineSpan {
                 font_weight: resolved_weight,
                 italic: ctx.italic,
-                font_family: b
-                    .style
-                    .font_family
-                    .clone()
-                    .or_else(|| ctx.font_family.clone()),
+                font_family,
                 font_features,
                 font_variations,
                 optical_sizing,
-                direction: if b.style.direction == Direction::Rtl {
-                    Direction::Rtl
-                } else {
-                    ctx.direction
-                },
-                unicode_bidi: if b.style.unicode_bidi != UnicodeBidi::Normal {
-                    b.style.unicode_bidi
-                } else {
-                    ctx.unicode_bidi
-                },
+                direction,
+                unicode_bidi,
                 lang,
                 href: ctx.href.clone(),
                 preserve_whitespace: preserve,
                 no_wrap,
                 superscript: ctx.superscript,
                 subscript: ctx.subscript,
-                underline: ctx.underline,
-                line_through: ctx.line_through,
-                inline_bg: ctx.inline_bg.clone(),
-                inline_border: ctx.inline_border.clone(),
+                underline,
+                line_through,
+                inline_bg,
+                inline_border,
                 letter_spacing_pt: ctx.letter_spacing_pt,
                 underline_offset_pt: ctx.underline_offset_pt,
                 decoration_thickness_pt: ctx.decoration_thickness_pt,
@@ -1002,6 +1124,8 @@ impl Paginator<'_> {
             footnote_seq: Some(seq),
             ..Default::default()
         };
+        let saved_quote_depth = self.quote_depth;
+        self.quote_depth = 0;
         for &cid in &b.children {
             let child = self.tree.get(cid);
             if matches!(
@@ -1027,6 +1151,7 @@ impl Paginator<'_> {
             }
             self.collect_inline_spans_styled(cid, &mut body_spans, &fn_ctx);
         }
+        self.quote_depth = saved_quote_depth;
         for s in &mut body_spans {
             s.font_size_pt = s.font_size_pt.min(fn_font_size);
         }
@@ -1038,6 +1163,10 @@ impl Paginator<'_> {
             Some(1.35),
             self.fonts,
         );
+        let inline_width_pt = lines
+            .iter()
+            .map(|l| l.inline_size_pt)
+            .fold(0.0_f32, f32::max);
         let height_pt = lines
             .iter()
             .map(|l| l.line_height_pt)
@@ -1048,8 +1177,10 @@ impl Paginator<'_> {
             seq,
             box_id,
             stream,
+            display: b.style.footnote_display,
             policy: b.style.footnote_policy,
             lines,
+            inline_width_pt,
             height_pt,
         }
     }

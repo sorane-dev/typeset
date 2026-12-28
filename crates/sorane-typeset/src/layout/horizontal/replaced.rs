@@ -171,7 +171,8 @@ impl Paginator<'_> {
             None
         };
         let box_y = self.current.cursor_y;
-        if bg_fill.is_some() || stroke.is_some() {
+        let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
+        if is_visible && (bg_fill.is_some() || stroke.is_some()) {
             self.current.items.push(TaggedDrawItem {
                 tag: SemanticTag::Artifact,
                 item: make_rect_item(
@@ -197,14 +198,16 @@ impl Paginator<'_> {
             _ => box_x + pad_l + ((inner_w - math.width_pt) * 0.5).max(0.0),
         };
         let baseline_y = box_y + pad_v + math.ascent_pt;
-        emit_math_box(
-            &mut self.current.items,
-            &math,
-            draw_x,
-            baseline_y,
-            &SemanticTag::Paragraph,
-            None,
-        );
+        if is_visible {
+            emit_math_box(
+                &mut self.current.items,
+                &math,
+                draw_x,
+                baseline_y,
+                &SemanticTag::Paragraph,
+                None,
+            );
+        }
         self.current.cursor_y += box_h + if mb > 0.0 { mb } else { 4.0 };
         self.current.has_content = true;
         self.current.mark_col_progress();
@@ -263,6 +266,7 @@ impl Paginator<'_> {
         let exp_w = style.inline_size.to_pt(fs, 12.0, Some(avail_w));
         let exp_h = style.block_size.to_pt(fs, 12.0, Some(avail_h));
 
+        let aspect = style.aspect_ratio().unwrap_or(aspect);
         let (mut w, mut h) = match (exp_w, exp_h) {
             (Some(ew), Some(eh)) => match style.object_fit {
                 ObjectFit::Contain => {
@@ -278,8 +282,15 @@ impl Paginator<'_> {
             (Some(ew), None) => (ew.max(1.0), (ew / aspect).max(1.0)),
             (None, Some(eh)) => ((eh * aspect).max(1.0), eh.max(1.0)),
             (None, None) => {
-                let scale = (eff_max_w / safe_iw).min(eff_max_h / safe_ih).min(1.0);
-                ((safe_iw * scale).max(1.0), (safe_ih * scale).max(1.0))
+                if style.aspect_ratio().is_some() {
+                    let w0 = safe_iw.min(eff_max_w).max(1.0);
+                    let h0 = (w0 / aspect).max(1.0);
+                    let scale = (eff_max_w / w0).min(eff_max_h / h0).min(1.0);
+                    ((w0 * scale).max(1.0), (h0 * scale).max(1.0))
+                } else {
+                    let scale = (eff_max_w / safe_iw).min(eff_max_h / safe_ih).min(1.0);
+                    ((safe_iw * scale).max(1.0), (safe_ih * scale).max(1.0))
+                }
             }
         };
 
@@ -320,15 +331,17 @@ impl Paginator<'_> {
         }
         let x = self.current.content_x() + indent_pt + x_off;
         let y = self.current.cursor_y;
-        self.current.items.push(TaggedDrawItem {
-            tag: SemanticTag::Figure {
-                alt: alt.to_owned(),
-            },
-            item: DrawItem::Svg {
-                rect: RectPt { x, y, w, h },
-                svg_bytes: bytes.to_vec(),
-            },
-        });
+        if style.visibility() == crate::style::Visibility::Visible {
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Figure {
+                    alt: alt.to_owned(),
+                },
+                item: DrawItem::Svg {
+                    rect: RectPt { x, y, w, h },
+                    svg_bytes: bytes.to_vec(),
+                },
+            });
+        }
         self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
         self.current.has_content = true;
         self.current.mark_col_progress();
@@ -360,16 +373,18 @@ impl Paginator<'_> {
         }
         let x = self.current.content_x() + indent_pt + x_off;
         let y = self.current.cursor_y;
-        self.current.items.push(TaggedDrawItem {
-            tag: SemanticTag::Figure {
-                alt: alt.to_owned(),
-            },
-            item: DrawItem::RasterImage {
-                rect: RectPt { x, y, w, h },
-                data,
-                format,
-            },
-        });
+        if style.visibility() == crate::style::Visibility::Visible {
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Figure {
+                    alt: alt.to_owned(),
+                },
+                item: DrawItem::RasterImage {
+                    rect: RectPt { x, y, w, h },
+                    data,
+                    format,
+                },
+            });
+        }
         self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
         self.current.has_content = true;
         self.current.mark_col_progress();

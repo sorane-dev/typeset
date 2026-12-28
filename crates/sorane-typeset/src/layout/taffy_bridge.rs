@@ -182,6 +182,7 @@ impl Paginator<'_> {
             let leaf_style = Style {
                 flex_grow: cs.flex_grow,
                 flex_shrink: cs.flex_shrink,
+                aspect_ratio: cs.aspect_ratio(),
                 size: Size {
                     width: leaf_w,
                     height: leaf_h,
@@ -249,6 +250,7 @@ impl Paginator<'_> {
             } else {
                 taffy::Display::Flex
             },
+            aspect_ratio: b.style.aspect_ratio(),
             size: Size {
                 width: Dimension::length(container_w),
                 height: explicit_h.map_or_else(Dimension::auto, Dimension::length),
@@ -579,7 +581,9 @@ impl Paginator<'_> {
             } else {
                 None
             };
-            if fill.is_some() || stroke.is_some() {
+            if b.style.visibility() == crate::style::Visibility::Visible
+                && (fill.is_some() || stroke.is_some())
+            {
                 self.current.items.push(TaggedDrawItem {
                     tag: SemanticTag::Artifact,
                     item: super::types::make_rect_item(

@@ -7,9 +7,11 @@
 //! `PDF/A-2b` / `PDF/UA-1` conformance validation.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU32},
 };
+
+mod pdfx4;
 
 use krilla::{
     Document, SerializeSettings,
@@ -21,6 +23,7 @@ use krilla::{
     },
     configure::{Accessibility, Archival, Configuration, ConfigurationBuilder, PdfVersion},
     destination::{Destination, XyzDestination},
+    embed::{AssociationKind, EmbeddedFile, MimeType},
     geom::{PathBuilder, Point, Rect, Size, Transform},
     icc::ICCProfile,
     image::Image,
@@ -61,6 +64,8 @@ pub enum PdfStandard {
     Default,
     /// ISO 19005-2 PDF/A-2b archival conformance.
     PdfA2b,
+    /// ISO 19005-3 PDF/A-3b archival conformance allowing embedded associated files (`/EmbeddedFiles`).
+    PdfA3b,
     /// ISO 19005-4 PDF/A-4 archival conformance (PDF 2.0).
     PdfA4,
     /// ISO 15930-7 PDF/X-4 commercial prepress conformance with CMYK `GTS_PDFX` OutputIntent.
@@ -69,6 +74,8 @@ pub enum PdfStandard {
     PdfUa1,
     /// Dual PDF/A-2b + PDF/UA-1 archival and accessible PDF conformance.
     PdfA2bUa1,
+    /// Dual PDF/A-3b + PDF/UA-1 archival, accessible PDF conformance with embedded associated files.
+    PdfA3bUa1,
 }
 
 impl PdfStandard {
@@ -77,11 +84,93 @@ impl PdfStandard {
     }
 
     fn is_ua1(self) -> bool {
-        matches!(self, Self::PdfUa1 | Self::PdfA2bUa1)
+        matches!(self, Self::PdfUa1 | Self::PdfA2bUa1 | Self::PdfA3bUa1)
     }
 
     fn is_pdfx4(self) -> bool {
         matches!(self, Self::PdfX4)
+    }
+}
+
+/// PDF/A-3 `/AFRelationship` describing how an embedded file relates to the enclosing document.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdfAttachmentRelationship {
+    /// The PDF was created from this source file (e.g. Markdown manuscript).
+    Source,
+    /// Machine-readable data used to derive or validate the document (e.g. JSON Schema, Spec IR).
+    Data,
+    /// An alternative representation of the document (e.g. XML / Factur-X).
+    Alternative,
+    /// Supplemental resources accompanying the document (e.g. SBOM, ABNF/CDDL grammars).
+    #[default]
+    Supplement,
+    /// No specific relationship declared.
+    Unspecified,
+}
+
+impl PdfAttachmentRelationship {
+    fn to_krilla(self) -> AssociationKind {
+        match self {
+            Self::Source => AssociationKind::Source,
+            Self::Data => AssociationKind::Data,
+            Self::Alternative => AssociationKind::Alternative,
+            Self::Supplement => AssociationKind::Supplement,
+            Self::Unspecified => AssociationKind::Unspecified,
+        }
+    }
+}
+
+/// An embedded file attachment written to `/Names /EmbeddedFiles` (PDF/A-3 associated file).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PdfAttachment {
+    /// Filename stored in `/UF` and `/F` (e.g. `"options.schema.json"`).
+    pub name: String,
+    /// IANA MIME media type (e.g. `"application/schema+json"`, `"application/json"`).
+    pub mime_type: String,
+    /// Human-readable description (`/Desc`, required for PDF/A-3 conformance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// PDF/A-3 `/AFRelationship` association kind.
+    #[serde(default)]
+    pub relationship: PdfAttachmentRelationship,
+    /// Raw attachment payload bytes.
+    #[serde(default, skip_serializing)]
+    pub bytes: Vec<u8>,
+}
+
+impl PdfAttachment {
+    /// Create a new PDF attachment with the given filename, MIME type, and raw payload bytes.
+    pub fn new(
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mime_type: mime_type.into(),
+            description: None,
+            relationship: PdfAttachmentRelationship::Supplement,
+            bytes: bytes.into(),
+        }
+    }
+
+    /// Set the human-readable description (`/Desc`).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        let s = description.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.description = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Set the PDF/A-3 `/AFRelationship` association kind.
+    pub fn with_relationship(mut self, relationship: PdfAttachmentRelationship) -> Self {
+        self.relationship = relationship;
+        self
     }
 }
 
@@ -115,6 +204,162 @@ impl Default for PdfOptions {
             cmyk_profile: None,
             output_intent_name: None,
         }
+    }
+}
+
+/// Extended PDF document metadata embedded in `/Info` and XMP (`dc:creator`, `dc:description`,
+/// `pdf:Keywords`, `xmp:CreatorTool`, document identifier, and PDF/A-3 embedded attachments)
+/// without changing [`PdfOptions`]'s stable v1 struct layout.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PdfMetadata {
+    /// Document authors (`/Author`, XMP `dc:creator`).
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// Document subject or abstract description (`/Subject`, XMP `dc:description`).
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Document keywords (`/Keywords`, XMP `pdf:Keywords`).
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Authoring application identifier (`/Creator`, XMP `xmp:CreatorTool`).
+    #[serde(default)]
+    pub creator: Option<String>,
+    /// Optional stable document identifier embedded in XMP/trailer metadata.
+    #[serde(default)]
+    pub document_id: Option<String>,
+    /// Optional embedded file attachments (`/Names /EmbeddedFiles`, supported in Default, PDF/UA-1, and PDF/A-3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PdfAttachment>,
+}
+
+impl PdfMetadata {
+    /// Construct empty PDF metadata.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Extract fallback PDF metadata from standard HTML `<meta>` tags
+    /// (`author`, `description`/`subject`, `keywords`, `generator`, `document-id`/`doc-id`).
+    pub fn from_dom(dom: &crate::dom::Dom) -> Self {
+        let mut authors = Vec::new();
+        for raw in dom.meta_contents("author") {
+            for part in raw.split([';', '\n']) {
+                let t = part.trim();
+                if !t.is_empty() && !authors.iter().any(|a| a == t) {
+                    authors.push(t.to_owned());
+                }
+            }
+        }
+        let subject = dom
+            .meta_content("description")
+            .or_else(|| dom.meta_content("subject"));
+        let mut keywords = Vec::new();
+        for raw in dom.meta_contents("keywords") {
+            for part in raw.split([',', ';', '\n']) {
+                let t = part.trim();
+                if !t.is_empty() && !keywords.iter().any(|k| k == t) {
+                    keywords.push(t.to_owned());
+                }
+            }
+        }
+        let creator = dom.meta_content("generator");
+        let document_id = dom
+            .meta_content("document-id")
+            .or_else(|| dom.meta_content("doc-id"))
+            .or_else(|| dom.meta_content("dcterms.identifier"));
+        Self {
+            authors,
+            subject,
+            keywords,
+            creator,
+            document_id,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Fill any empty/`None` fields in `self` from `fallback`.
+    pub fn with_fallback(mut self, fallback: &Self) -> Self {
+        if self.authors.is_empty() {
+            self.authors = fallback.authors.clone();
+        }
+        if self.subject.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            self.subject = fallback.subject.clone();
+        }
+        if self.keywords.is_empty() {
+            self.keywords = fallback.keywords.clone();
+        }
+        if self.creator.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            self.creator = fallback.creator.clone();
+        }
+        if self
+            .document_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.document_id = fallback.document_id.clone();
+        }
+        if self.attachments.is_empty() {
+            self.attachments = fallback.attachments.clone();
+        }
+        self
+    }
+
+    /// Append an author name.
+    pub fn with_author(mut self, author: impl Into<String>) -> Self {
+        let s = author.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.authors.push(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Set the document subject / description.
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        let s = subject.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.subject = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Replace or append keywords.
+    pub fn with_keywords(mut self, keywords: impl IntoIterator<Item = String>) -> Self {
+        for kw in keywords {
+            let trimmed = kw.trim();
+            if !trimmed.is_empty() {
+                self.keywords.push(trimmed.to_owned());
+            }
+        }
+        self
+    }
+
+    /// Set the authoring creator tool name.
+    pub fn with_creator(mut self, creator: impl Into<String>) -> Self {
+        let s = creator.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.creator = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Set an explicit document identifier.
+    pub fn with_document_id(mut self, document_id: impl Into<String>) -> Self {
+        let s = document_id.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.document_id = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Append a PDF/A-3 embedded file attachment.
+    pub fn with_attachment(mut self, attachment: PdfAttachment) -> Self {
+        self.attachments.push(attachment);
+        self
     }
 }
 
@@ -222,6 +467,8 @@ fn make_tag_group(tag: &SemanticTag, item: &DrawItem, is_ua1: bool) -> TagGroup 
         SemanticTag::TableHeaderCell => TagGroup::new(Tag::TH(TableHeaderScope::Column)),
         SemanticTag::TableDataCell => TagGroup::new(Tag::TD),
         SemanticTag::StructuredTableCell(cell) => table_cell_group(cell),
+        SemanticTag::TableCaption { .. } => TagGroup::new(Tag::Caption),
+        SemanticTag::TableFooterBackground { .. } => TagGroup::new(Tag::Section),
         SemanticTag::Figure { alt } => {
             let alt_opt = if !alt.trim().is_empty() {
                 Some(alt.clone())
@@ -259,37 +506,101 @@ fn table_cell_group(cell: &TableCellTag) -> TagGroup {
     }
 }
 
+struct TaggedTableRow {
+    cells: BTreeMap<usize, TagGroup>,
+    all_col_header: bool,
+}
+
 struct TaggedTable {
     id: usize,
-    rows: BTreeMap<usize, BTreeMap<usize, TagGroup>>,
+    caption: Option<TagGroup>,
+    rows: BTreeMap<usize, TaggedTableRow>,
 }
 
 impl TaggedTable {
     fn new(id: usize) -> Self {
         Self {
             id,
+            caption: None,
             rows: BTreeMap::new(),
         }
     }
 
+    fn push_caption(&mut self, content: Identifier, lang: Option<&str>) {
+        let cap = self
+            .caption
+            .get_or_insert_with(|| TagGroup::new(Tag::Caption));
+        wrap_ident_with_lang(content, lang, cap);
+    }
+
     fn push(&mut self, cell: &TableCellTag, content: Identifier, lang: Option<&str>) {
-        let cell_group = self
-            .rows
-            .entry(cell.row)
-            .or_default()
+        let row = self.rows.entry(cell.row).or_insert_with(|| TaggedTableRow {
+            cells: BTreeMap::new(),
+            all_col_header: true,
+        });
+        row.all_col_header &= cell.header && cell.header_scope == HeaderScope::Column;
+        let cell_group = row
+            .cells
             .entry(cell.column)
             .or_insert_with(|| table_cell_group(cell));
         wrap_ident_with_lang(content, lang, cell_group);
     }
 
-    fn finish(self) -> TagGroup {
+    fn finish(self, footer_rows: &BTreeSet<(usize, usize)>) -> TagGroup {
         let mut table = TagGroup::new(Tag::Table);
-        for cells in self.rows.into_values() {
-            let mut row = TagGroup::new(Tag::TR);
-            for cell in cells.into_values() {
-                row.push(cell);
+        // ISO 32000-1 Table 337 & PDF/UA-1 Clause 7.5 require Caption first inside Table.
+        if let Some(cap) = self.caption {
+            table.push(cap);
+        }
+        let mut thead_rows = Vec::new();
+        let mut tbody_rows = Vec::new();
+        let mut tfoot_rows = Vec::new();
+        let mut in_leading_header = true;
+        for (row_idx, row_data) in self.rows {
+            let mut tr = TagGroup::new(Tag::TR);
+            for cell in row_data.cells.into_values() {
+                tr.push(cell);
             }
-            table.push(row);
+            if footer_rows.contains(&(self.id, row_idx)) {
+                in_leading_header = false;
+                tfoot_rows.push(tr);
+            } else if in_leading_header && row_data.all_col_header {
+                thead_rows.push(tr);
+            } else {
+                in_leading_header = false;
+                tbody_rows.push(tr);
+            }
+        }
+        if tbody_rows.is_empty() && tfoot_rows.is_empty() {
+            for tr in thead_rows {
+                table.push(tr);
+            }
+        } else if !thead_rows.is_empty() || !tfoot_rows.is_empty() {
+            if !thead_rows.is_empty() {
+                let mut thead = TagGroup::new(Tag::THead);
+                for tr in thead_rows {
+                    thead.push(tr);
+                }
+                table.push(thead);
+            }
+            if !tbody_rows.is_empty() {
+                let mut tbody = TagGroup::new(Tag::TBody);
+                for tr in tbody_rows {
+                    tbody.push(tr);
+                }
+                table.push(tbody);
+            }
+            if !tfoot_rows.is_empty() {
+                let mut tfoot = TagGroup::new(Tag::TFoot);
+                for tr in tfoot_rows {
+                    tfoot.push(tr);
+                }
+                table.push(tfoot);
+            }
+        } else {
+            for tr in tbody_rows {
+                table.push(tr);
+            }
         }
         table
     }
@@ -516,6 +827,7 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
     let builder = match standard {
         PdfStandard::Default => return Ok(Configuration::default()),
         PdfStandard::PdfA2b => ConfigurationBuilder::new().with_archival_validator(Archival::A2_B),
+        PdfStandard::PdfA3b => ConfigurationBuilder::new().with_archival_validator(Archival::A3_B),
         PdfStandard::PdfA4 => ConfigurationBuilder::new().with_archival_validator(Archival::A4),
         PdfStandard::PdfX4 => ConfigurationBuilder::new().with_version(PdfVersion::Pdf16),
         PdfStandard::PdfUa1 => {
@@ -523,6 +835,9 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
         }
         PdfStandard::PdfA2bUa1 => ConfigurationBuilder::new()
             .with_archival_validator(Archival::A2_B)
+            .with_accessibility_validator(Accessibility::UA1),
+        PdfStandard::PdfA3bUa1 => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A3_B)
             .with_accessibility_validator(Accessibility::UA1),
     };
     builder
@@ -572,6 +887,18 @@ pub fn render_pdf(
     tree: &FragmentTree,
     fonts: &FontBundle,
     options: &PdfOptions,
+) -> Result<Vec<u8>, TypesetError> {
+    render_pdf_with_metadata(tree, fonts, options, &PdfMetadata::default())
+}
+
+/// Render a paginated [`FragmentTree`] into deterministic PDF bytes with explicit [`PdfMetadata`]
+/// (`/Author`, `/Subject`, `/Keywords`, `/Creator`, and document identifier) embedded in `/Info`
+/// and XMP metadata streams.
+pub fn render_pdf_with_metadata(
+    tree: &FragmentTree,
+    fonts: &FontBundle,
+    options: &PdfOptions,
+    metadata: &PdfMetadata,
 ) -> Result<Vec<u8>, TypesetError> {
     if fonts.is_empty() {
         return Err(TypesetError::NoFontsLoaded);
@@ -625,11 +952,93 @@ pub fn render_pdf(
     if let Some(ref lang) = effective_lang {
         meta = meta.language(lang.clone());
     }
+    let authors: Vec<String> = metadata
+        .authors
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !authors.is_empty() {
+        meta = meta.authors(authors);
+    }
+    if let Some(subject) = metadata
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta = meta.description(subject.to_owned());
+    }
+    let keywords: Vec<String> = metadata
+        .keywords
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !keywords.is_empty() {
+        meta = meta.keywords(keywords);
+    }
+    if let Some(creator) = metadata
+        .creator
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        meta = meta.creator(creator.to_owned());
+    }
+    if let Some(document_id) = metadata
+        .document_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        meta = meta.document_id(document_id.to_owned());
+    }
     if is_validated {
         // Fixed deterministic date (zero wall-clock dependency) required by PDF/A and PDF/X.
         meta = meta.creation_date(DateTime::new(2026).month(1).day(1));
     }
     doc.set_metadata(meta);
+
+    let deterministic_mod_date = DateTime::new(2026).month(1).day(1);
+    for att in &metadata.attachments {
+        let name = att.name.trim();
+        if name.is_empty() {
+            return Err(TypesetError::PdfEncode(
+                "embedded PDF attachment name must not be empty".to_owned(),
+            ));
+        }
+        let mime = MimeType::new(att.mime_type.trim()).ok_or_else(|| {
+            TypesetError::PdfEncode(format!(
+                "invalid MIME type {:?} for PDF attachment {name:?}",
+                att.mime_type
+            ))
+        })?;
+        let description = att
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Embedded specification artifact")
+            .to_owned();
+        let embedded = EmbeddedFile {
+            path: name.to_owned(),
+            mime_type: Some(mime),
+            description: Some(description),
+            association_kind: att.relationship.to_krilla(),
+            data: att.bytes.clone().into(),
+            modification_date: Some(deterministic_mod_date),
+            compress: None,
+            location: None,
+        };
+        if doc.embed_file(embedded).is_none() {
+            return Err(TypesetError::PdfEncode(format!(
+                "duplicate PDF attachment filename {name:?}"
+            )));
+        }
+    }
 
     let mut krilla_fonts: Vec<Font> = Vec::with_capacity(fonts.faces().len());
     let mut seen_fonts: Vec<(&[u8], u32, Font)> = Vec::new();
@@ -673,6 +1082,7 @@ pub fn render_pdf(
     let mut tag_tree = TagTree::new();
     let mut doc_group = TagGroup::new(Tag::Part);
     let mut table_tags: Option<TaggedTable> = None;
+    let mut table_footer_rows: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut list_tags: Option<TaggedList> = None;
     let mut max_heading_level: u8 = 0;
     let mut active_heading: Option<(u8, u8)> = None;
@@ -715,9 +1125,17 @@ pub fn render_pdf(
         }
 
         for tagged in &page_frag.items {
+            if let SemanticTag::TableFooterBackground { table, row } = tagged.tag {
+                table_footer_rows.insert((table, row));
+                if matches!(tagged.item, DrawItem::Rect { rect, .. } if rect.w <= 0.0 || rect.h <= 0.0)
+                {
+                    continue;
+                }
+            }
             let is_artifact = matches!(
                 tagged.tag,
                 SemanticTag::Artifact
+                    | SemanticTag::TableFooterBackground { .. }
                     | SemanticTag::StructuredTableCell(TableCellTag { repeated: true, .. })
             );
 
@@ -993,8 +1411,9 @@ pub fn render_pdf(
                 surface.end_tagged();
                 if !is_artifact && let Some(ident) = ident {
                     let lang_override = run_lang_override(&tagged.item, effective_lang.as_deref());
-                    let cell = match &tagged.tag {
-                        SemanticTag::StructuredTableCell(cell) => Some(cell),
+                    let table_item_id = match &tagged.tag {
+                        SemanticTag::StructuredTableCell(cell) => Some(cell.table),
+                        SemanticTag::TableCaption { table } => Some(*table),
                         _ => None,
                     };
                     let is_list_tag = matches!(
@@ -1002,18 +1421,22 @@ pub fn render_pdf(
                         SemanticTag::ListLabel | SemanticTag::ListBody | SemanticTag::ListItem
                     );
                     if let Some(table) = &table_tags
-                        && cell.is_none_or(|cell| cell.table != table.id)
+                        && table_item_id.is_none_or(|tid| tid != table.id)
                         && let Some(table) = table_tags.take()
                     {
-                        doc_group.push(table.finish());
+                        doc_group.push(table.finish(&table_footer_rows));
                     }
                     if !is_list_tag && let Some(list) = list_tags.take() {
                         doc_group.push(list.finish());
                     }
-                    if let Some(cell) = cell {
+                    if let SemanticTag::StructuredTableCell(cell) = &tagged.tag {
                         table_tags
                             .get_or_insert_with(|| TaggedTable::new(cell.table))
                             .push(cell, ident, lang_override);
+                    } else if let SemanticTag::TableCaption { table } = &tagged.tag {
+                        table_tags
+                            .get_or_insert_with(|| TaggedTable::new(*table))
+                            .push_caption(ident, lang_override);
                     } else if is_list_tag {
                         let list = list_tags.get_or_insert_with(TaggedList::new);
                         match tagged.tag {
@@ -1103,7 +1526,7 @@ pub fn render_pdf(
 
     if effective_tagged {
         if let Some(table) = table_tags {
-            doc_group.push(table.finish());
+            doc_group.push(table.finish(&table_footer_rows));
         }
         if let Some(list) = list_tags {
             doc_group.push(list.finish());
@@ -1140,558 +1563,10 @@ pub fn render_pdf(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Custom CMYK");
         let title = effective_title.as_deref().unwrap_or("Untitled Document");
-        return append_pdfx4_output_intent(bytes, icc_bytes, intent_name, title);
+        return pdfx4::append_pdfx4_output_intent(bytes, icc_bytes, intent_name, title);
     }
 
     Ok(bytes)
-}
-
-fn escape_pdf_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
-            c if c.is_ascii_control() => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\{:03o}", c as u8);
-            }
-            _ => out.push('?'),
-        }
-    }
-    out
-}
-
-fn find_bytes_rpos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .rposition(|window| window == needle)
-}
-
-fn parse_pdf_usize_after(slice: &[u8], key: &[u8]) -> Option<usize> {
-    let pos = slice
-        .windows(key.len())
-        .position(|w| w == key)
-        .map(|p| p + key.len())?;
-    let rest = &slice[pos..];
-    let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
-    let digits = &rest[start..];
-    let end = digits
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(digits.len());
-    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
-}
-
-fn extract_balanced_dict(data: &[u8], start_search: usize) -> Option<&[u8]> {
-    let open = data[start_search..]
-        .windows(2)
-        .position(|w| w == b"<<")
-        .map(|p| start_search + p)?;
-    let mut i = open + 2;
-    let mut depth = 1usize;
-    let mut in_string = 0usize;
-    let mut escaped = false;
-    while i < data.len() {
-        let b = data[i];
-        if in_string > 0 {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'(' {
-                in_string += 1;
-            } else if b == b')' {
-                in_string -= 1;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            in_string = 1;
-            i += 1;
-            continue;
-        }
-        if i + 1 < data.len() && data[i] == b'<' && data[i + 1] == b'<' {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        if i + 1 < data.len() && data[i] == b'>' && data[i + 1] == b'>' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&data[open + 2..i]);
-            }
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Look up an indirect object's byte offset from a classic ASCII `xref` table at `xref_offset`.
-fn lookup_xref_obj_offset(pdf: &[u8], xref_offset: usize, target_obj: usize) -> Option<usize> {
-    let tail = pdf.get(xref_offset..)?;
-    let text = std::str::from_utf8(tail).ok()?;
-    let mut lines = text.lines();
-    if lines.next()?.trim() != "xref" {
-        return None;
-    }
-    while let Some(header) = lines.next() {
-        let h = header.trim();
-        if h.is_empty() {
-            continue;
-        }
-        if h.starts_with("trailer") {
-            break;
-        }
-        let mut parts = h.split_ascii_whitespace();
-        let first_obj: usize = parts.next()?.parse().ok()?;
-        let count: usize = parts.next()?.parse().ok()?;
-        for i in 0..count {
-            let entry = lines.next()?;
-            if first_obj + i == target_obj {
-                let mut eparts = entry.split_ascii_whitespace();
-                let offset: usize = eparts.next()?.parse().ok()?;
-                let _gen = eparts.next()?;
-                let status = eparts.next()?;
-                if status == "n" {
-                    return Some(offset);
-                }
-                return None;
-            }
-        }
-    }
-    None
-}
-
-fn find_indirect_obj_dict(pdf: &[u8], xref_offset: usize, obj_num: usize) -> Option<&[u8]> {
-    let needle = format!("{obj_num} 0 obj");
-    let nb = needle.as_bytes();
-    if let Some(off) = lookup_xref_obj_offset(pdf, xref_offset, obj_num)
-        && pdf.get(off..off + nb.len()) == Some(nb)
-    {
-        return extract_balanced_dict(pdf, off + nb.len());
-    }
-    let mut search = 0usize;
-    while search + nb.len() <= pdf.len() {
-        let rel = pdf[search..].windows(nb.len()).position(|w| w == nb)?;
-        let pos = search + rel;
-        let valid_before = pos == 0 || matches!(pdf[pos - 1], b'\n' | b'\r');
-        let after_idx = pos + nb.len();
-        let valid_after = after_idx < pdf.len()
-            && (pdf[after_idx].is_ascii_whitespace() || pdf[after_idx] == b'<');
-        if valid_before && valid_after {
-            return extract_balanced_dict(pdf, after_idx);
-        }
-        search = pos + 1;
-    }
-    None
-}
-
-fn escape_xml_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}') => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Derive a deterministic 16-byte digest from `data` and `seed` (zero wall-clock / RNG).
-fn deterministic_id_bytes(data: &[u8], seed: u64) -> [u8; 16] {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ seed.rotate_left(17);
-    for (idx, &b) in data.iter().enumerate() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 ^= u64::from(b).wrapping_add(idx as u64);
-        h2 = h2.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h2 ^= h2 >> 33;
-    }
-    h1 ^= h2 >> 17;
-    h2 ^= h1.rotate_left(29);
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..].copy_from_slice(&h2.to_be_bytes());
-    out
-}
-
-fn hex_encode_upper(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn format_uuid_lower(bytes: [u8; 16]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(36);
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn is_pdf_delim_or_ws(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || matches!(
-            b,
-            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-        )
-}
-
-fn skip_pdf_ws(data: &[u8], mut i: usize) -> usize {
-    while i < data.len() && data[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn skip_pdf_literal_string(data: &[u8], mut i: usize) -> usize {
-    if i >= data.len() || data[i] != b'(' {
-        return i;
-    }
-    i += 1;
-    let mut depth = 1usize;
-    let mut escaped = false;
-    while i < data.len() && depth > 0 {
-        let b = data[i];
-        if escaped {
-            escaped = false;
-        } else if b == b'\\' {
-            escaped = true;
-        } else if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-        }
-        i += 1;
-    }
-    i
-}
-
-fn skip_pdf_value(data: &[u8], mut i: usize) -> usize {
-    i = skip_pdf_ws(data, i);
-    if i >= data.len() {
-        return i;
-    }
-    match data[i] {
-        b'(' => skip_pdf_literal_string(data, i),
-        b'<' if i + 1 < data.len() && data[i + 1] == b'<' => {
-            i += 2;
-            let mut depth = 1usize;
-            while i < data.len() && depth > 0 {
-                if data[i] == b'(' {
-                    i = skip_pdf_literal_string(data, i);
-                } else if i + 1 < data.len() && data[i] == b'<' && data[i + 1] == b'<' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < data.len() && data[i] == b'>' && data[i + 1] == b'>' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            i
-        }
-        b'<' => {
-            i += 1;
-            while i < data.len() && data[i] != b'>' {
-                i += 1;
-            }
-            (i + 1).min(data.len())
-        }
-        b'[' => {
-            i += 1;
-            let mut depth = 1usize;
-            while i < data.len() && depth > 0 {
-                match data[i] {
-                    b'(' => i = skip_pdf_literal_string(data, i),
-                    b'[' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b']' => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-            i
-        }
-        b'/' => {
-            i += 1;
-            while i < data.len() && !is_pdf_delim_or_ws(data[i]) {
-                i += 1;
-            }
-            i
-        }
-        _ => {
-            let start = i;
-            while i < data.len() && !is_pdf_delim_or_ws(data[i]) {
-                i += 1;
-            }
-            // Handle indirect object reference: `<obj> <gen> R`.
-            if data[start..i].iter().all(|b| b.is_ascii_digit()) && i > start {
-                let g_start = skip_pdf_ws(data, i);
-                let mut g_end = g_start;
-                while g_end < data.len() && data[g_end].is_ascii_digit() {
-                    g_end += 1;
-                }
-                if g_end > g_start {
-                    let r_start = skip_pdf_ws(data, g_end);
-                    if r_start < data.len()
-                        && data[r_start] == b'R'
-                        && (r_start + 1 == data.len() || is_pdf_delim_or_ws(data[r_start + 1]))
-                    {
-                        return r_start + 1;
-                    }
-                }
-            }
-            i
-        }
-    }
-}
-
-/// Remove top-level occurrences of `key` (e.g. `b"/Metadata"`) and their values from a PDF
-/// dictionary body so incremental updates never emit duplicate keys.
-fn strip_pdf_dict_entry(dict_body: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(dict_body.len());
-    let mut i = 0usize;
-    while i < dict_body.len() {
-        i = skip_pdf_ws(dict_body, i);
-        if i >= dict_body.len() {
-            break;
-        }
-        if dict_body[i] != b'/' {
-            let next = skip_pdf_value(dict_body, i);
-            let end = if next > i { next } else { i + 1 };
-            out.extend_from_slice(&dict_body[i..end]);
-            out.push(b' ');
-            i = end;
-            continue;
-        }
-        let k_start = i;
-        let k_end = skip_pdf_value(dict_body, k_start);
-        let v_end = skip_pdf_value(dict_body, k_end);
-        if &dict_body[k_start..k_end] == key {
-            i = v_end;
-            continue;
-        }
-        out.extend_from_slice(&dict_body[k_start..v_end]);
-        out.push(b' ');
-        i = v_end;
-    }
-    while out.last().is_some_and(u8::is_ascii_whitespace) {
-        out.pop();
-    }
-    out
-}
-
-fn build_pdfx4_xmp_metadata(title: &str, doc_uuid: &str, instance_uuid: &str) -> String {
-    let escaped_title = escape_xml_text(title);
-    format!(
-        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/">
-  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-    <rdf:Description rdf:about=""
-        xmlns:dc="http://purl.org/dc/elements/1.1/"
-        xmlns:pdf="http://ns.adobe.com/pdf/1.3/"
-        xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/"
-        xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-        xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">
-      <pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion>
-      <pdf:Producer>sorane-typeset</pdf:Producer>
-      <pdf:Trapped>False</pdf:Trapped>
-      <xmp:CreatorTool>sorane-typeset</xmp:CreatorTool>
-      <xmp:CreateDate>2026-01-01T00:00:00Z</xmp:CreateDate>
-      <xmp:ModifyDate>2026-01-01T00:00:00Z</xmp:ModifyDate>
-      <dc:title>
-        <rdf:Alt>
-          <rdf:li xml:lang="x-default">{escaped_title}</rdf:li>
-        </rdf:Alt>
-      </dc:title>
-      <xmpMM:DocumentID>uuid:{doc_uuid}</xmpMM:DocumentID>
-      <xmpMM:InstanceID>uuid:{instance_uuid}</xmpMM:InstanceID>
-      <xmpMM:VersionID>1</xmpMM:VersionID>
-      <xmpMM:RenditionClass>default</xmpMM:RenditionClass>
-    </rdf:Description>
-  </rdf:RDF>
-</x:xmpmeta>
-<?xpacket end="r"?>"#
-    )
-}
-
-/// Append a standards-compliant PDF §7.5.6 incremental update embedding a CMYK `GTS_PDFX`
-/// `/OutputIntent` with `/DestOutputProfile`, PDF/X-4 XMP metadata stream, `/GTS_PDFXVersion`,
-/// `/Trapped /False`, `/ModDate`, and deterministic trailer `/ID`.
-fn append_pdfx4_output_intent(
-    mut pdf: Vec<u8>,
-    icc_bytes: &[u8],
-    intent_name: &str,
-    title: &str,
-) -> Result<Vec<u8>, TypesetError> {
-    let startxref_pos = find_bytes_rpos(&pdf, b"startxref")
-        .ok_or_else(|| TypesetError::PdfEncode("missing startxref in base PDF".to_owned()))?;
-    let prev_xref = parse_pdf_usize_after(&pdf[startxref_pos..], b"startxref")
-        .ok_or_else(|| TypesetError::PdfEncode("malformed startxref offset".to_owned()))?;
-    let trailer_pos = find_bytes_rpos(&pdf[..startxref_pos], b"trailer")
-        .ok_or_else(|| TypesetError::PdfEncode("missing trailer in base PDF".to_owned()))?;
-    let trailer_dict = extract_balanced_dict(&pdf, trailer_pos)
-        .ok_or_else(|| TypesetError::PdfEncode("malformed trailer dictionary".to_owned()))?
-        .to_vec();
-
-    let orig_size = parse_pdf_usize_after(&trailer_dict, b"/Size")
-        .ok_or_else(|| TypesetError::PdfEncode("missing /Size in PDF trailer".to_owned()))?;
-    let root_obj = parse_pdf_usize_after(&trailer_dict, b"/Root")
-        .ok_or_else(|| TypesetError::PdfEncode("missing /Root in PDF trailer".to_owned()))?;
-    let existing_info_obj = parse_pdf_usize_after(&trailer_dict, b"/Info");
-
-    // Preserve optional `/ID [...]` array from the original trailer, or derive deterministically.
-    let id_clause: Vec<u8> = trailer_dict
-        .windows(3)
-        .position(|w| w == b"/ID")
-        .and_then(|pos| {
-            let rest = &trailer_dict[pos..];
-            let open = rest.iter().position(|&b| b == b'[')?;
-            let close = rest[open..].iter().position(|&b| b == b']')?;
-            Some(rest[..=open + close].to_vec())
-        })
-        .unwrap_or_else(|| {
-            let hex = hex_encode_upper(&deterministic_id_bytes(&pdf, 0x5044_4658_3449_4431));
-            format!("/ID [<{hex}> <{hex}>]").into_bytes()
-        });
-
-    let raw_root_body = find_indirect_obj_dict(&pdf, prev_xref, root_obj)
-        .ok_or_else(|| TypesetError::PdfEncode("missing /Root catalog object".to_owned()))?;
-    let root_no_oi = strip_pdf_dict_entry(raw_root_body, b"/OutputIntents");
-    let root_dict_body = strip_pdf_dict_entry(&root_no_oi, b"/Metadata");
-
-    let existing_info_body = existing_info_obj
-        .and_then(|num| find_indirect_obj_dict(&pdf, prev_xref, num))
-        .map(|s| {
-            let a = strip_pdf_dict_entry(s, b"/GTS_PDFXVersion");
-            let b = strip_pdf_dict_entry(&a, b"/Trapped");
-            strip_pdf_dict_entry(&b, b"/ModDate")
-        });
-
-    let doc_uuid = format_uuid_lower(deterministic_id_bytes(&pdf, 0x584d_5044_4f43_4944));
-    let instance_uuid = format_uuid_lower(deterministic_id_bytes(&pdf, 0x584d_5049_4e53_5431));
-    let xmp_xml = build_pdfx4_xmp_metadata(title, &doc_uuid, &instance_uuid);
-
-    let icc_obj = orig_size;
-    let oi_obj = orig_size + 1;
-    let meta_obj = orig_size + 2;
-    let (info_obj, new_size) = match existing_info_obj {
-        Some(num) => (num, orig_size + 3),
-        None => (orig_size + 3, orig_size + 4),
-    };
-
-    if !pdf.ends_with(b"\n") {
-        pdf.push(b'\n');
-    }
-
-    let mut offsets: Vec<(usize, usize)> = Vec::new();
-    let escaped_intent = escape_pdf_literal(intent_name);
-
-    // 1. Embedded 4-channel CMYK ICC profile stream (`/DestOutputProfile`).
-    offsets.push((icc_obj, pdf.len()));
-    pdf.extend_from_slice(
-        format!(
-            "{icc_obj} 0 obj\n<< /N 4 /Length {} >>\nstream\n",
-            icc_bytes.len()
-        )
-        .as_bytes(),
-    );
-    pdf.extend_from_slice(icc_bytes);
-    pdf.extend_from_slice(b"\nendstream\nendobj\n");
-
-    // 2. PDF/X-4 `/OutputIntent` dictionary (`/S /GTS_PDFX`).
-    offsets.push((oi_obj, pdf.len()));
-    pdf.extend_from_slice(
-        format!(
-            "{oi_obj} 0 obj\n<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier ({escaped_intent}) /OutputCondition ({escaped_intent}) /RegistryName (http://www.color.org) /Info ({escaped_intent}) /DestOutputProfile {icc_obj} 0 R >>\nendobj\n"
-        )
-        .as_bytes(),
-    );
-
-    // 3. Uncompressed XMP metadata stream carrying `pdfxid:GTS_PDFXVersion`, `pdf:Trapped`, and IDs.
-    offsets.push((meta_obj, pdf.len()));
-    pdf.extend_from_slice(
-        format!(
-            "{meta_obj} 0 obj\n<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
-            xmp_xml.len()
-        )
-        .as_bytes(),
-    );
-    pdf.extend_from_slice(xmp_xml.as_bytes());
-    pdf.extend_from_slice(b"\nendstream\nendobj\n");
-
-    // 4. Updated `/Info` dictionary carrying `/ModDate`, `/GTS_PDFXVersion (PDF/X-4)`, and `/Trapped /False`.
-    offsets.push((info_obj, pdf.len()));
-    pdf.extend_from_slice(format!("{info_obj} 0 obj\n<< ").as_bytes());
-    if let Some(ref body) = existing_info_body {
-        if !body.is_empty() {
-            pdf.extend_from_slice(body);
-            pdf.push(b' ');
-        }
-    } else {
-        pdf.extend_from_slice(b"/Producer (sorane-typeset) ");
-    }
-    pdf.extend_from_slice(
-        b"/ModDate (D:20260101000000Z) /GTS_PDFXVersion (PDF/X-4) /Trapped /False >>\nendobj\n",
-    );
-
-    // 5. Updated `/Catalog` object referencing `/Metadata` and `/OutputIntents`.
-    offsets.push((root_obj, pdf.len()));
-    pdf.extend_from_slice(format!("{root_obj} 0 obj\n<< ").as_bytes());
-    pdf.extend_from_slice(&root_dict_body);
-    pdf.extend_from_slice(
-        format!(" /Metadata {meta_obj} 0 R /OutputIntents [{oi_obj} 0 R] >>\nendobj\n").as_bytes(),
-    );
-
-    // 6. Incremental `xref` table (sorted by object number) + trailer.
-    offsets.sort_by_key(|&(num, _)| num);
-    let new_xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n");
-    for (obj_num, off) in offsets {
-        pdf.extend_from_slice(format!("{obj_num} 1\n{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {new_size} /Root {root_obj} 0 R /Info {info_obj} 0 R /Prev {prev_xref} "
-        )
-        .as_bytes(),
-    );
-    pdf.extend_from_slice(&id_clause);
-    pdf.extend_from_slice(format!(" >>\nstartxref\n{new_xref_offset}\n%%EOF\n").as_bytes());
-    Ok(pdf)
 }
 
 fn build_hierarchical_outline(entries: &[OutlineEntry], page_offsets: &[f32]) -> Outline {
@@ -1703,8 +1578,9 @@ fn build_hierarchical_outline(entries: &[OutlineEntry], page_offsets: &[f32]) ->
         let dest = XyzDestination::new(entry.page_index, Point::from_xy(off, entry.y_pt + off));
         let node = OutlineNode::new(entry.title.clone(), dest).with_open(entry.level <= 1);
         while let Some(&(top_level, _)) = stack.last() {
-            if top_level >= entry.level {
-                let (_, finished) = stack.pop().unwrap();
+            if top_level >= entry.level
+                && let Some((_, finished)) = stack.pop()
+            {
                 if let Some((_, parent)) = stack.last_mut() {
                     parent.push_child(finished);
                 } else {

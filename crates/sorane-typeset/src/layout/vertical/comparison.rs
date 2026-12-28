@@ -431,6 +431,7 @@ impl Paginator<'_> {
                         extras,
                     );
                 } else {
+                    self.quote_depth = 0;
                     self.collect_vertical_items(
                         child,
                         &mut pending_items,
@@ -458,6 +459,7 @@ impl Paginator<'_> {
 
         let mut items = Vec::new();
         let mut item_langs = Vec::new();
+        self.quote_depth = 0;
         self.collect_vertical_items(
             block,
             &mut items,

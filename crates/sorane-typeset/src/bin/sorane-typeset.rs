@@ -27,7 +27,9 @@ use sorane_mark::{
 use sorane_typeset::{
     font::{FontBundle, FontRole},
     layout::{DrawItem, FragmentTree, PageFragment, SemanticTag, TableCellTag, paginate_document},
-    pdf::{PdfOptions, render_pdf},
+    pdf::{
+        PdfAttachment, PdfAttachmentRelationship, PdfMetadata, PdfOptions, render_pdf_with_metadata,
+    },
     prepare_document,
     wasm::parse_pdf_standard,
     webpub::{
@@ -89,9 +91,15 @@ CSS & PDF options:
       --extra-css FILE              Append extra stylesheet (repeatable)
       --title TEXT                  PDF metadata title
       --lang LANG                   PDF metadata RFC 3066 language tag
+      --author TEXT                 PDF metadata author (repeatable)
+      --subject TEXT                PDF metadata subject / description
+      --keywords LIST               PDF metadata keywords (comma-separated, repeatable)
+      --creator TEXT                PDF metadata creator tool name
+      --document-id ID              PDF metadata document identifier
+      --attach PATH[:MIME[:DESC]]   Embed associated file in PDF/A-3 / PDF (repeatable, max 16 MiB)
       --no-tagged                   Disable Tagged PDF (/StructTreeRoot)
       --no-links                    Disable clickable PDF link annotations
-      --pdf-standard default|pdf-a2b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1
+      --pdf-standard default|pdf-a2b|pdf-a3b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1|pdf-a3b-ua1
       --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4)
       --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4 /OutputIntents
   -h, --help                        Print this help message
@@ -150,6 +158,7 @@ struct CliConfig {
     allow_safe_html: bool,
     no_print_styles: bool,
     pdf: PdfOptions,
+    pdf_metadata: PdfMetadata,
 }
 
 impl Default for CliConfig {
@@ -182,6 +191,7 @@ impl Default for CliConfig {
             allow_safe_html: false,
             no_print_styles: false,
             pdf: PdfOptions::default(),
+            pdf_metadata: PdfMetadata::default(),
         }
     }
 }
@@ -192,6 +202,87 @@ fn next_value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<S
         .ok_or_else(|| format!("{flag} requires a value"))?;
     raw.into_string()
         .map_err(|_| format!("{flag} value must be valid UTF-8"))
+}
+
+fn infer_attachment_mime(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".schema.json") {
+        "application/schema+json"
+    } else if lower.ends_with(".cdx.json") {
+        "application/vnd.cyclonedx+json"
+    } else if lower.ends_with(".spdx.json") {
+        "application/spdx+json"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".xml") {
+        "application/xml"
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "application/yaml"
+    } else if lower.ends_with(".abnf")
+        || lower.ends_with(".cddl")
+        || lower.ends_with(".ebnf")
+        || lower.ends_with(".md")
+        || lower.ends_with(".txt")
+    {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn parse_attach_arg(spec: &str) -> Result<PdfAttachment, String> {
+    const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
+    let mut parts = spec.splitn(3, ':');
+    let path_str = parts.next().unwrap_or("").trim();
+    if path_str.is_empty() {
+        return Err("--attach requires PATH[:MIME[:DESC]]".to_owned());
+    }
+    let path = Path::new(path_str);
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to open --attach {path_str:?}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat --attach {path_str:?}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("--attach {path_str:?} is not a regular file"));
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "--attach {path_str:?} exceeds 16 MiB limit ({} bytes)",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_ATTACHMENT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read --attach {path_str:?}: {e}"))?;
+    if buf.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(format!("--attach {path_str:?} exceeds 16 MiB limit"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("--attach path {path_str:?} has no valid UTF-8 filename"))?
+        .to_owned();
+    let mime = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| infer_attachment_mime(&name))
+        .to_owned();
+    let desc = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut att = PdfAttachment::new(name, mime, buf)
+        .with_relationship(PdfAttachmentRelationship::Supplement);
+    if let Some(d) = desc {
+        att = att.with_description(d);
+    }
+    Ok(att)
 }
 
 fn parse_mode(raw: &str) -> Result<InputMode, String> {
@@ -370,6 +461,36 @@ where
                     return Err("--output-intent-name must not be empty".to_owned());
                 }
                 cfg.pdf.output_intent_name = Some(val);
+            }
+            "--author" => {
+                let val = next_value(&mut args, "--author")?;
+                cfg.pdf_metadata = cfg.pdf_metadata.with_author(val);
+            }
+            "--subject" => {
+                let val = next_value(&mut args, "--subject")?;
+                cfg.pdf_metadata = cfg.pdf_metadata.with_subject(val);
+            }
+            "--keywords" => {
+                let val = next_value(&mut args, "--keywords")?;
+                let parts: Vec<String> = val
+                    .split([',', ';'])
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                cfg.pdf_metadata = cfg.pdf_metadata.with_keywords(parts);
+            }
+            "--creator" => {
+                let val = next_value(&mut args, "--creator")?;
+                cfg.pdf_metadata = cfg.pdf_metadata.with_creator(val);
+            }
+            "--document-id" => {
+                let val = next_value(&mut args, "--document-id")?;
+                cfg.pdf_metadata = cfg.pdf_metadata.with_document_id(val);
+            }
+            "--attach" => {
+                let spec = next_value(&mut args, "--attach")?;
+                let attachment = parse_attach_arg(&spec)?;
+                cfg.pdf_metadata = cfg.pdf_metadata.with_attachment(attachment);
             }
             other => return Err(format!("unknown option: {other}\n\n{USAGE}")),
         }
@@ -1524,10 +1645,15 @@ fn run() -> Result<(), String> {
             if cfg.strict_layout && effective_pdf.title.is_none() {
                 effective_pdf.title = doc.dom.title();
             }
+            let effective_meta = cfg
+                .pdf_metadata
+                .clone()
+                .with_fallback(&PdfMetadata::from_dom(&doc.dom));
             let pdf_bytes = if cfg.check {
                 Vec::new()
             } else {
-                render_pdf(&tree, &effective_fonts, &effective_pdf).map_err(|e| e.to_string())?
+                render_pdf_with_metadata(&tree, &effective_fonts, &effective_pdf, &effective_meta)
+                    .map_err(|e| e.to_string())?
             };
             (tree, pdf_bytes)
         }

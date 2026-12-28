@@ -52,6 +52,12 @@ export interface RenderPdfOptions extends InitOptions {
   extraCss?: string;
   title?: string;
   lang?: string;
+  author?: string;
+  authors?: string[];
+  subject?: string;
+  keywords?: string[];
+  creator?: string;
+  documentId?: string;
   tagged?: boolean;
   standard?: PdfStandard | string;
   enableLinks?: boolean;

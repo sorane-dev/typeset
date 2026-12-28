@@ -178,6 +178,34 @@ impl Dom {
             .filter(|s| !s.is_empty())
     }
 
+    /// Return all non-empty `content` attribute values of `<meta name="...">` elements matching `name`
+    /// (case-insensitively) in document order.
+    pub fn meta_contents(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            if let Some(el) = self.element(id)
+                && el.tag == "meta"
+                && el.namespace == NamespaceKind::Html
+                && el
+                    .attr("name")
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case(name))
+                && let Some(content) = el.attr("content").map(str::trim).filter(|c| !c.is_empty())
+            {
+                out.push(content.to_owned());
+            }
+            for &child in self.nodes[id.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
+    /// Return the first non-empty `content` attribute value of `<meta name="...">` matching `name`.
+    pub fn meta_content(&self, name: &str) -> Option<String> {
+        self.meta_contents(name).into_iter().next()
+    }
+
     /// Collect the text contents of all `style` elements in document order.
     pub fn extract_style_texts(&self) -> Vec<String> {
         let mut out = Vec::new();

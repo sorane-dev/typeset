@@ -78,6 +78,12 @@ function toPdfOptionsJson(options) {
   const payload = {};
   if (options.title !== undefined) payload.title = options.title;
   if (options.lang !== undefined) payload.lang = options.lang;
+  if (options.author !== undefined) payload.author = options.author;
+  if (options.authors !== undefined) payload.authors = options.authors;
+  if (options.subject !== undefined) payload.subject = options.subject;
+  if (options.keywords !== undefined) payload.keywords = options.keywords;
+  if (options.creator !== undefined) payload.creator = options.creator;
+  if (options.documentId !== undefined) payload.document_id = options.documentId;
   if (options.tagged !== undefined) payload.tagged = options.tagged;
   if (options.standard !== undefined) payload.standard = options.standard;
   if (options.enableLinks !== undefined) payload.enable_links = options.enableLinks;

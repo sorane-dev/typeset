@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::{
     font::FontRole,
-    pdf::{PdfOptions, PdfStandard},
+    pdf::{PdfMetadata, PdfOptions, PdfStandard},
 };
 
 const fn default_true() -> bool {
@@ -58,6 +58,24 @@ impl Default for WasmPdfOptions {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct WasmPdfOptionsPayload {
+    #[serde(flatten)]
+    base: WasmPdfOptions,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    creator: Option<String>,
+    #[serde(default)]
+    document_id: Option<String>,
+}
+
 /// Parse a string role name into a [`FontRole`].
 ///
 /// Accepted values (case-insensitive, `-` / `_` interchangeable):
@@ -82,23 +100,33 @@ pub fn parse_pdf_standard(raw: &str) -> Result<PdfStandard, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "default" => Ok(PdfStandard::Default),
         "pdf-a2b" | "pdf/a-2b" | "pdfa2b" => Ok(PdfStandard::PdfA2b),
+        "pdf-a3b" | "pdf/a-3b" | "pdfa3b" => Ok(PdfStandard::PdfA3b),
         "pdf-a4" | "pdf/a-4" | "pdfa4" => Ok(PdfStandard::PdfA4),
         "pdf-x4" | "pdf/x-4" | "pdfx4" => Ok(PdfStandard::PdfX4),
         "pdf-ua1" | "pdf/ua-1" | "pdfua1" => Ok(PdfStandard::PdfUa1),
         "pdf-a2b-ua1" | "pdf/a-2b+ua-1" | "pdfa2b-ua1" | "pdfa2bua1" => Ok(PdfStandard::PdfA2bUa1),
+        "pdf-a3b-ua1" | "pdf/a-3b+ua-1" | "pdfa3b-ua1" | "pdfa3bua1" => Ok(PdfStandard::PdfA3bUa1),
         other => Err(format!(
-            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a4, pdf-x4, pdf-ua1, or pdf-a2b-ua1"
+            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a3b, pdf-a4, pdf-x4, pdf-ua1, pdf-a2b-ua1, or pdf-a3b-ua1"
         )),
     }
 }
 
 /// Parse optional JSON [`WasmPdfOptions`] into [`PdfOptions`].
 pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> {
+    parse_pdf_options_and_metadata_json(json).map(|(opts, _)| opts)
+}
+
+/// Parse optional JSON PDF export options into both [`PdfOptions`] and [`PdfMetadata`].
+pub fn parse_pdf_options_and_metadata_json(
+    json: Option<&str>,
+) -> Result<(PdfOptions, PdfMetadata), String> {
     let Some(raw) = json.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(PdfOptions::default());
+        return Ok((PdfOptions::default(), PdfMetadata::default()));
     };
-    let parsed: WasmPdfOptions =
+    let payload: WasmPdfOptionsPayload =
         serde_json::from_str(raw).map_err(|e| format!("invalid PDF options JSON: {e}"))?;
+    let parsed = payload.base;
     let standard = match parsed.standard.as_deref() {
         Some(s) => parse_pdf_standard(s)?,
         None => PdfStandard::Default,
@@ -124,7 +152,7 @@ pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> 
         }
         _ => None,
     };
-    Ok(PdfOptions {
+    let opts = PdfOptions {
         title: parsed.title,
         lang: parsed.lang,
         tagged: parsed.tagged,
@@ -132,7 +160,25 @@ pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> 
         enable_links: parsed.enable_links,
         cmyk_profile,
         output_intent_name: parsed.output_intent_name,
-    })
+    };
+    let mut meta = PdfMetadata::default();
+    if let Some(a) = payload.author {
+        meta = meta.with_author(a);
+    }
+    for a in payload.authors {
+        meta = meta.with_author(a);
+    }
+    if let Some(s) = payload.subject {
+        meta = meta.with_subject(s);
+    }
+    meta = meta.with_keywords(payload.keywords);
+    if let Some(c) = payload.creator {
+        meta = meta.with_creator(c);
+    }
+    if let Some(d) = payload.document_id {
+        meta = meta.with_document_id(d);
+    }
+    Ok((opts, meta))
 }
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
@@ -141,12 +187,12 @@ mod bindings {
 
     use wasm_bindgen::prelude::*;
 
-    use super::{parse_font_role, parse_pdf_options_json};
+    use super::{parse_font_role, parse_pdf_options_and_metadata_json};
     use crate::{
         ENGINE_VERSION, IR_SCHEMA_VERSION,
         font::FontBundle,
         layout::paginate_document,
-        prepare_document, render_html_to_pdf,
+        prepare_document, render_html_to_pdf_with_metadata,
         webpub::{parse_webpub_manifest, render_webpub_chapters_to_pdf},
     };
 
@@ -237,15 +283,16 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
-        let pdf_opts =
-            parse_pdf_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
+        let (pdf_opts, pdf_meta) = parse_pdf_options_and_metadata_json(options_json.as_deref())
+            .map_err(|e| JsError::new(&e))?;
         let css_slices: Vec<&str> = extra_css
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .into_iter()
             .collect();
-        let (_tree, pdf_bytes) = render_html_to_pdf(html, &css_slices, &fonts.inner, &pdf_opts)
-            .map_err(|e| JsError::new(&e.to_string()))?;
+        let (_tree, pdf_bytes) =
+            render_html_to_pdf_with_metadata(html, &css_slices, &fonts.inner, &pdf_opts, &pdf_meta)
+                .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(pdf_bytes)
     }
 
@@ -277,8 +324,8 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
-        let pdf_opts =
-            parse_pdf_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
+        let (pdf_opts, _pdf_meta) = parse_pdf_options_and_metadata_json(options_json.as_deref())
+            .map_err(|e| JsError::new(&e))?;
         let manifest =
             parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
         let resources: BTreeMap<String, String> = serde_json::from_str(resources_json)

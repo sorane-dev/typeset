@@ -45,7 +45,7 @@ use crate::{
     dom::{Dom, parse_html},
     font::FontBundle,
     layout::{FragmentTree, paginate_document},
-    pdf::{PdfOptions, render_pdf},
+    pdf::{PdfMetadata, PdfOptions, render_pdf_with_metadata},
     style::{PageMasterSet, WritingMode, compute_styles},
 };
 
@@ -138,11 +138,26 @@ pub fn prepare_document(html: &str, extra_css: &[&str]) -> TypesetDocument {
 }
 
 /// End-to-end convenience entry point converting HTML5 + CSS directly into a [`FragmentTree`] and PDF bytes.
+///
+/// Automatically extracts `<meta name="author"|"description"|"keywords"|"generator">` fallback
+/// metadata from the HTML document head.
 pub fn render_html_to_pdf(
     html: &str,
     extra_css: &[&str],
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
+    render_html_to_pdf_with_metadata(html, extra_css, fonts, pdf_options, &PdfMetadata::default())
+}
+
+/// End-to-end entry point converting HTML5 + CSS into a [`FragmentTree`] and PDF bytes with
+/// explicit [`PdfMetadata`] overrides (falling back to HTML `<meta>` tags when fields are unset).
+pub fn render_html_to_pdf_with_metadata(
+    html: &str,
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
     let doc = prepare_document(html, extra_css);
     let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
@@ -151,6 +166,9 @@ pub fn render_html_to_pdf(
     if effective_opts.lang.is_none() {
         effective_opts.lang = doc.lang.clone();
     }
-    let pdf_bytes = render_pdf(&tree, &effective_fonts, &effective_opts)?;
+    let dom_meta = PdfMetadata::from_dom(&doc.dom);
+    let effective_meta = metadata.clone().with_fallback(&dom_meta);
+    let pdf_bytes =
+        render_pdf_with_metadata(&tree, &effective_fonts, &effective_opts, &effective_meta)?;
     Ok((tree, pdf_bytes))
 }

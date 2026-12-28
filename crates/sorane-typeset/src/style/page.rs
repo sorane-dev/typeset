@@ -21,9 +21,84 @@ fn parse_page_length_pt(val: &str, fs: f32, root_fs: f32) -> Option<f32> {
 }
 
 use super::{
-    cascade::{extract_color_token, parse_border_width_pt},
-    types::PhysicalEdges,
+    cascade::{extract_border_style_token, extract_color_token, parse_border_width_pt},
+    types::{BorderStyle, PhysicalEdges, TextAlign, VerticalAlign},
 };
+
+/// Resolved border stroke on a single edge of a `@page` margin box.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarginBoxBorder {
+    /// Stroke width in points (`pt`).
+    pub width_pt: f32,
+    /// Optional stroke color literal.
+    pub color: Option<String>,
+    /// Border stroke style (`solid`, `dashed`, `dotted`, `double`, `none`).
+    pub style: BorderStyle,
+}
+
+/// Extended typography, padding, alignment, and border decorations for a `@page` margin box.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarginBoxDecorations {
+    /// Optional explicit font family list.
+    pub font_family: Option<String>,
+    /// Optional explicit italic style (`font-style: italic|oblique`).
+    pub italic: Option<bool>,
+    /// Optional explicit letter-spacing in points (`pt`).
+    pub letter_spacing_pt: Option<f32>,
+    /// Optional explicit text alignment overriding default slot alignment.
+    pub text_align: Option<TextAlign>,
+    /// Optional explicit vertical alignment within the margin box slot.
+    pub vertical_align: Option<VerticalAlign>,
+    /// Physical padding in points (`pt`).
+    pub padding_pt: PhysicalEdges<f32>,
+    /// Optional top border stroke.
+    pub border_top: Option<MarginBoxBorder>,
+    /// Optional right border stroke.
+    pub border_right: Option<MarginBoxBorder>,
+    /// Optional bottom border stroke.
+    pub border_bottom: Option<MarginBoxBorder>,
+    /// Optional left border stroke.
+    pub border_left: Option<MarginBoxBorder>,
+}
+
+impl Default for MarginBoxDecorations {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            italic: None,
+            letter_spacing_pt: None,
+            text_align: None,
+            vertical_align: None,
+            padding_pt: PhysicalEdges {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+            border_top: None,
+            border_right: None,
+            border_bottom: None,
+            border_left: None,
+        }
+    }
+}
+
+impl MarginBoxDecorations {
+    /// Return whether any margin-box border stroke is active.
+    pub fn has_any_border(&self) -> bool {
+        [
+            &self.border_top,
+            &self.border_right,
+            &self.border_bottom,
+            &self.border_left,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|b| b.width_pt > 0.0 && b.style != BorderStyle::None)
+    }
+}
 
 /// Resolved `@footnote` area geometry and separator rule for a page master.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -447,5 +522,251 @@ impl PageMasterSet {
             margin_boxes,
             footnote_area,
         }
+    }
+
+    /// Resolve extended typography, padding, alignment, and border decorations for every
+    /// matching `@page` margin box without breaking [`ResolvedMarginBox`]'s stable v1 schema.
+    pub fn resolve_margin_box_decorations(
+        &self,
+        page_name: Option<&str>,
+        page_number_1based: usize,
+        is_blank: bool,
+        rtl_progression: bool,
+    ) -> BTreeMap<MarginBoxType, MarginBoxDecorations> {
+        let is_first = page_number_1based == 1;
+        let side = if rtl_progression {
+            if page_number_1based % 2 == 1 {
+                PagePseudo::Left
+            } else {
+                PagePseudo::Right
+            }
+        } else if page_number_1based % 2 == 1 {
+            PagePseudo::Right
+        } else {
+            PagePseudo::Left
+        };
+
+        let mut matching: Vec<(usize, u8, u8, u8, &PageRule)> = self
+            .rules
+            .iter()
+            .filter(|rule| {
+                let name_ok = match (&rule.page_name, page_name) {
+                    (None, _) => true,
+                    (Some(rn), Some(pn)) => rn.eq_ignore_ascii_case(pn),
+                    (Some(_), None) => false,
+                };
+                if !name_ok {
+                    return false;
+                }
+                rule.pseudos.iter().all(|p| match p {
+                    PagePseudo::First => is_first,
+                    PagePseudo::Blank => is_blank,
+                    PagePseudo::Left => side == PagePseudo::Left,
+                    PagePseudo::Right => side == PagePseudo::Right,
+                })
+            })
+            .map(|rule| {
+                let has_name = u8::from(rule.page_name.is_some());
+                let has_first_or_blank = u8::from(
+                    rule.pseudos
+                        .iter()
+                        .any(|p| matches!(p, PagePseudo::First | PagePseudo::Blank)),
+                );
+                let has_side = u8::from(
+                    rule.pseudos
+                        .iter()
+                        .any(|p| matches!(p, PagePseudo::Left | PagePseudo::Right)),
+                );
+                (
+                    rule.source_order,
+                    has_name,
+                    has_first_or_blank,
+                    has_side,
+                    rule,
+                )
+            })
+            .collect();
+
+        matching.sort_by_key(|(order, has_name, has_fb, has_side, _)| {
+            (*has_name, *has_fb, *has_side, *order)
+        });
+
+        let mut page_vars = self.root_custom_properties.clone();
+        for (_, _, _, _, rule) in &matching {
+            for decl in &rule.declarations {
+                if decl.name.starts_with("--") {
+                    page_vars.insert(decl.name.clone(), decl.value.clone());
+                }
+            }
+        }
+
+        let parse_border_side = |val: &str, existing: Option<MarginBoxBorder>| -> MarginBoxBorder {
+            let mut b = existing.unwrap_or(MarginBoxBorder {
+                width_pt: 0.5,
+                color: None,
+                style: BorderStyle::Solid,
+            });
+            if let Some(bs) = extract_border_style_token(val) {
+                b.style = bs;
+                if bs == BorderStyle::None {
+                    b.width_pt = 0.0;
+                }
+            }
+            if let Some(pt) = parse_border_width_pt(val, 9.0, 12.0) {
+                b.width_pt = pt.max(0.0);
+            }
+            if let Some(col) = extract_color_token(val) {
+                b.color = Some(col);
+            }
+            b
+        };
+
+        let mut out: BTreeMap<MarginBoxType, MarginBoxDecorations> = BTreeMap::new();
+        for (_, _, _, _, rule) in matching {
+            for mb in &rule.margin_boxes {
+                let entry = out.entry(mb.box_type).or_default();
+                for decl in &mb.declarations {
+                    let val = resolve_vars(&decl.value, &page_vars);
+                    let trimmed = val.trim();
+                    match decl.name.as_str() {
+                        "font-family" if !trimmed.is_empty() => {
+                            entry.font_family = Some(trimmed.to_owned());
+                        }
+                        "font-style" => match trimmed.to_ascii_lowercase().as_str() {
+                            "italic" | "oblique" => entry.italic = Some(true),
+                            "normal" => entry.italic = Some(false),
+                            _ => {}
+                        },
+                        "letter-spacing" => {
+                            if trimmed.eq_ignore_ascii_case("normal") {
+                                entry.letter_spacing_pt = Some(0.0);
+                            } else if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0)
+                                && pt.is_finite()
+                            {
+                                entry.letter_spacing_pt = Some(pt.clamp(-4.0, 24.0));
+                            }
+                        }
+                        "text-align" => match trimmed.to_ascii_lowercase().as_str() {
+                            "left" | "start" => entry.text_align = Some(TextAlign::Left),
+                            "center" => entry.text_align = Some(TextAlign::Center),
+                            "right" | "end" => entry.text_align = Some(TextAlign::Right),
+                            _ => {}
+                        },
+                        "vertical-align" => match trimmed.to_ascii_lowercase().as_str() {
+                            "top" | "text-top" => entry.vertical_align = Some(VerticalAlign::Top),
+                            "middle" => entry.vertical_align = Some(VerticalAlign::Middle),
+                            "bottom" | "text-bottom" => {
+                                entry.vertical_align = Some(VerticalAlign::Bottom);
+                            }
+                            "baseline" => entry.vertical_align = Some(VerticalAlign::Baseline),
+                            _ => {}
+                        },
+                        "padding" => {
+                            if let Some([t, r, b, l]) = parse_box_shorthand_4(trimmed) {
+                                entry.padding_pt = PhysicalEdges {
+                                    top: t.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
+                                    right: r.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
+                                    bottom: b.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
+                                    left: l.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
+                                };
+                            } else if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
+                                let p = pt.max(0.0);
+                                entry.padding_pt = PhysicalEdges {
+                                    top: p,
+                                    right: p,
+                                    bottom: p,
+                                    left: p,
+                                };
+                            }
+                        }
+                        "padding-top" | "padding-block-start" => {
+                            if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
+                                entry.padding_pt.top = pt.max(0.0);
+                            }
+                        }
+                        "padding-right" | "padding-inline-end" => {
+                            if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
+                                entry.padding_pt.right = pt.max(0.0);
+                            }
+                        }
+                        "padding-bottom" | "padding-block-end" => {
+                            if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
+                                entry.padding_pt.bottom = pt.max(0.0);
+                            }
+                        }
+                        "padding-left" | "padding-inline-start" => {
+                            if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
+                                entry.padding_pt.left = pt.max(0.0);
+                            }
+                        }
+                        "border" => {
+                            let parsed = parse_border_side(trimmed, None);
+                            entry.border_top = Some(parsed.clone());
+                            entry.border_right = Some(parsed.clone());
+                            entry.border_bottom = Some(parsed.clone());
+                            entry.border_left = Some(parsed);
+                        }
+                        "border-top" | "border-block-start" => {
+                            entry.border_top =
+                                Some(parse_border_side(trimmed, entry.border_top.take()));
+                        }
+                        "border-right" | "border-inline-end" => {
+                            entry.border_right =
+                                Some(parse_border_side(trimmed, entry.border_right.take()));
+                        }
+                        "border-bottom" | "border-block-end" => {
+                            entry.border_bottom =
+                                Some(parse_border_side(trimmed, entry.border_bottom.take()));
+                        }
+                        "border-left" | "border-inline-start" => {
+                            entry.border_left =
+                                Some(parse_border_side(trimmed, entry.border_left.take()));
+                        }
+                        "border-top-color" => {
+                            entry
+                                .border_top
+                                .get_or_insert(MarginBoxBorder {
+                                    width_pt: 0.5,
+                                    color: None,
+                                    style: BorderStyle::Solid,
+                                })
+                                .color = Some(trimmed.to_owned());
+                        }
+                        "border-bottom-color" => {
+                            entry
+                                .border_bottom
+                                .get_or_insert(MarginBoxBorder {
+                                    width_pt: 0.5,
+                                    color: None,
+                                    style: BorderStyle::Solid,
+                                })
+                                .color = Some(trimmed.to_owned());
+                        }
+                        "border-left-color" => {
+                            entry
+                                .border_left
+                                .get_or_insert(MarginBoxBorder {
+                                    width_pt: 0.5,
+                                    color: None,
+                                    style: BorderStyle::Solid,
+                                })
+                                .color = Some(trimmed.to_owned());
+                        }
+                        "border-right-color" => {
+                            entry
+                                .border_right
+                                .get_or_insert(MarginBoxBorder {
+                                    width_pt: 0.5,
+                                    color: None,
+                                    style: BorderStyle::Solid,
+                                })
+                                .color = Some(trimmed.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
     }
 }
