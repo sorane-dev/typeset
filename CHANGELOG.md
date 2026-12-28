@@ -2,25 +2,34 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-28
 
 ### Added
-- **CSS Fidelity (Track 1)**:
+- **Specification PDF Quality (C1–C4, PR #11)**:
+  - Added rich table cell rendering (block flow, `<pre>`, SVG/raster images, per-side borders, explicit padding and font-size overrides).
+  - Added all 16 `@page` margin boxes with borders and multi-line decorations.
+  - Implemented `overflow-wrap` / `word-wrap` / `word-break` and `<pre>` wrapping.
+  - Added PDF document metadata extraction and overrides across the library, CLI, and WASM (`v12_spec_pdf_quality.rs`).
+- **PDF/A-3 Embedded Associated Files (C5, PR #13)**:
+  - Added `PdfStandard::PdfA3b` and `PdfStandard::PdfA3bUa1`, `PdfAttachment`, `PdfAttachmentRelationship`, and CLI `--attach` flag for `/EmbeddedFiles` associated files (`v12_spec_pdf_quality.rs`).
+- **CSS Fidelity (Track 1, PR #12)**:
   - Implemented `table-layout: fixed | auto`, `border-collapse: collapse | separate`, `border-spacing`, and table cell `vertical-align: top | middle | bottom`.
   - Implemented `text-transform` (`uppercase`, `lowercase`, `capitalize`, `full-width`), `white-space: pre-line`, `quotes` / `<q>` nesting (`open-quote` / `close-quote`), `visibility: hidden` (reserving space while allowing `visibility: visible` children), `aspect-ratio` (replaced images, auto-height blocks, `taffy` flex/grid items), and `footnote-display: inline | compact` horizontal packing (`v12_track1_css_fidelity.rs`).
-- **Vertical Headnotes & PDF/UA-1 Table Structure Tags (Track 2)**:
+- **Vertical Headnotes & PDF/UA-1 Table Structure Tags (Track 2, PR #12)**:
   - Placed vertical-mode `float: sidenote` notes in the top margin (頭注) with X-axis collision avoidance in both `vertical-rl` and `vertical-lr` and narrow-margin fallback to the bottom footnote area.
-  - Added `#[non_exhaustive]` `SemanticTag::TableCaption` and `SemanticTag::TableFooterBackground` variants and updated `pdf.rs` to emit PDF/UA-1 `Tag::Caption` as the first child of `Tag::Table` (even for `caption-side: bottom`) and group rows into `Tag::THead`, `Tag::TBody` (preserving `<th scope="row">`), and `Tag::TFoot` (including multi-page repeating footers and empty/hidden footer rows) (`v12_track2_vertical_sidenote_pdfua_table.rs`).
-- **Spec Conformance Guard (Track 3)**:
+  - Added `#[non_exhaustive]` `SemanticTag::TableCaption` and `SemanticTag::TableFooterBackground` variants and updated `pdf/mod.rs` to emit PDF/UA-1 `Tag::Caption` as the first child of `Tag::Table` (even for `caption-side: bottom`) and group rows into `Tag::THead`, `Tag::TBody` (preserving `<th scope="row">`), and `Tag::TFoot` (including multi-page repeating footers and empty/hidden footer rows) (`v12_track2_vertical_sidenote_pdfua_table.rs`).
+- **Spec Conformance Guard (Track 3, PR #12)**:
   - Added `crates/sorane-typeset/tests/v12_track3_spec_conformance.rs` verifying that every CSS property documented in `docs/css-typesetting-spec.md` is explicitly categorized as implemented or graceful-default, plus a cascade roundtrip smoke test for core and v1.2 properties.
 
 ### Changed
-- **Pagination Performance (Track 3)**:
+- **Internal Refactoring (PR #10)**:
+  - Split `src/pdf.rs` into `src/pdf/mod.rs` and `src/pdf/pdfx4.rs`, unified `InlineStyleCtx::from_style`, and refreshed `Cargo.lock`.
+- **Pagination Performance (Track 3, PR #12)**:
   - Added lock-free ASCII glyph coverage bitmasks (`u128`), allocation-free `simple_shapes` cache lookup for default features/variations, zero-allocation `measure_run_advance_full`, single-pass finalized run shaping in `PendingLine::finish`, document-wide `ShapingSession` reuse on `Paginator`, and removed hot-loop `LayoutBox::clone()` calls.
   - Improved `bench_corpus` (`--release`) pagination with bit-identical PDF output (`92799`, `89187`, `1425083` bytes): `long-book-300p` (330 pages, 3 passes) pagination `437.19 ms → 162.25 ms` (2.70×), total `693.35 ms → 298.91 ms` (2.32×); `horizontal-book` pagination `14.09 ms → 5.09 ms`; `vertical-ja-book` pagination `6.03 ms → 1.72 ms`.
 
 ### Fixed
-- **Release CI (Track 3)**: Moved `aarch64-apple-darwin` release builds in `.github/workflows/release.yml` from `macos-15-intel` to native `macos-15` runners to prevent Intel runner queue contention and cancellations.
+- **Release CI (Track 3, PR #12)**: Moved `aarch64-apple-darwin` release builds in `.github/workflows/release.yml` from `macos-15-intel` to native `macos-15` runners to prevent Intel runner queue contention and cancellations.
 
 ### Documentation
 - Synchronized `docs/css-typesetting-spec.md` and `crates/sorane-typeset/README.md` with the Track 1–3 changes.
