@@ -56,17 +56,20 @@ Mode & Output:
       check                         JSON report instead of PDF, fail on layout errors
       --strict-layout               Reject layout errors, unresolved links or nonconvergence
       --layout-report FILE          Write page and cross-reference diagnostics as JSON
+      --audit-glyphs                Report missing (.notdef) glyphs across all pages to stderr
+      --fail-on-missing-glyphs      Audit glyphs and exit non-zero if any .notdef glyph is found
       --dump-ir FILE                Write paginated FragmentTree JSON to FILE
 
 Fonts (explicit by default for deterministic output):
-      --font-regular PATH[:INDEX]
-      --font-bold PATH[:INDEX]
-      --font-italic PATH[:INDEX]
-      --font-bold-italic PATH[:INDEX]
-      --font-mono PATH[:INDEX]
-      --font-cjk PATH[:INDEX]
+      --font-regular PATH[:INDEX|:*]
+      --font-bold PATH[:INDEX|:*]
+      --font-italic PATH[:INDEX|:*]
+      --font-bold-italic PATH[:INDEX|:*]
+      --font-mono PATH[:INDEX|:*]
+      --font-cjk PATH[:INDEX|:*]
+      --font-collection [ROLE:]PATH Load all faces from an OTC/TTC collection (default role: cjk)
       --font-family SPEC            Register named font family (repeatable):
-                                    NAME[:bold|:italic|:bold-italic|:WEIGHT[:italic]]=PATH[:INDEX]
+                                    NAME[:bold|:italic|:bold-italic|:WEIGHT[:italic]]=PATH[:INDEX|:*]
       --auto-fonts                  Probe common Linux/macOS font paths at CLI boundary
 
 Markdown / Standalone options:
@@ -127,6 +130,8 @@ struct CliConfig {
     dump_ir: Option<PathBuf>,
     layout_report: Option<PathBuf>,
     strict_layout: bool,
+    audit_glyphs: bool,
+    fail_on_missing_glyphs: bool,
     fonts: Vec<FontArg>,
     named_fonts: Vec<NamedFontArg>,
     auto_fonts: bool,
@@ -157,6 +162,8 @@ impl Default for CliConfig {
             dump_ir: None,
             layout_report: None,
             strict_layout: false,
+            audit_glyphs: false,
+            fail_on_missing_glyphs: false,
             fonts: Vec::new(),
             named_fonts: Vec::new(),
             auto_fonts: false,
@@ -261,6 +268,11 @@ where
                 cfg.profile = Some(next_value(&mut args, s)?.parse()?)
             }
             "--strict-layout" => cfg.strict_layout = true,
+            "--audit-glyphs" => cfg.audit_glyphs = true,
+            "--fail-on-missing-glyphs" => {
+                cfg.audit_glyphs = true;
+                cfg.fail_on_missing_glyphs = true;
+            }
             "--layout-report" => {
                 cfg.layout_report = Some(PathBuf::from(next_value(&mut args, s)?));
             }
@@ -291,6 +303,10 @@ where
                 role: FontRole::CjkFallback,
                 spec: next_value(&mut args, s)?,
             }),
+            "--font-collection" => {
+                let raw = next_value(&mut args, "--font-collection")?;
+                cfg.fonts.push(parse_font_collection_arg(&raw)?);
+            }
             "--font-family" => {
                 let raw = next_value(&mut args, "--font-family")?;
                 cfg.named_fonts.push(parse_named_font_arg(&raw)?);
@@ -373,18 +389,54 @@ where
     Ok(Some(cfg))
 }
 
-fn parse_font_spec(spec: &str) -> Result<(PathBuf, u32), String> {
+fn parse_font_spec(spec: &str) -> Result<(PathBuf, Option<u32>), String> {
     if let Some((path, idx_str)) = spec.rsplit_once(':')
         && !path.is_empty()
         && !idx_str.is_empty()
-        && idx_str.chars().all(|c| c.is_ascii_digit())
     {
-        let idx = idx_str
-            .parse::<u32>()
-            .map_err(|e| format!("invalid font face index in {spec:?}: {e}"))?;
-        return Ok((PathBuf::from(path), idx));
+        if idx_str == "*" {
+            return Ok((PathBuf::from(path), None));
+        }
+        if idx_str.chars().all(|c| c.is_ascii_digit()) {
+            let idx = idx_str
+                .parse::<u32>()
+                .map_err(|e| format!("invalid font face index in {spec:?}: {e}"))?;
+            return Ok((PathBuf::from(path), Some(idx)));
+        }
     }
-    Ok((PathBuf::from(spec), 0))
+    Ok((PathBuf::from(spec), Some(0)))
+}
+
+fn parse_font_collection_arg(raw: &str) -> Result<FontArg, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--font-collection requires a path".to_owned());
+    }
+    let (role, path) = if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let parsed_role = match prefix.trim().to_ascii_lowercase().as_str() {
+            "regular" | "normal" => Some(FontRole::Regular),
+            "bold" => Some(FontRole::Bold),
+            "italic" | "oblique" => Some(FontRole::Italic),
+            "bold-italic" | "bold_italic" | "bolditalic" => Some(FontRole::BoldItalic),
+            "mono" | "monospace" => Some(FontRole::Mono),
+            "cjk" | "cjk-fallback" => Some(FontRole::CjkFallback),
+            _ => None,
+        };
+        if let Some(r) = parsed_role {
+            (r, rest.trim())
+        } else {
+            (FontRole::CjkFallback, trimmed)
+        }
+    } else {
+        (FontRole::CjkFallback, trimmed)
+    };
+    if path.is_empty() {
+        return Err(format!("missing font collection path in {raw:?}"));
+    }
+    Ok(FontArg {
+        role,
+        spec: format!("{path}:*"),
+    })
 }
 
 fn load_auto_fonts(bundle: &mut FontBundle) {
@@ -545,23 +597,47 @@ fn load_fonts(cfg: &CliConfig) -> Result<FontBundle, String> {
         let (path, face_index) = parse_font_spec(&entry.spec)?;
         let bytes =
             fs::read(&path).map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
-        bundle
-            .add_font(entry.role, bytes, face_index)
-            .map_err(|e| format!("failed to load font {}:{face_index}: {e}", path.display()))?;
+        match face_index {
+            Some(idx) => {
+                bundle
+                    .add_font(entry.role, bytes, idx)
+                    .map_err(|e| format!("failed to load font {}:{idx}: {e}", path.display()))?;
+            }
+            None => {
+                bundle.add_font_collection(entry.role, bytes).map_err(|e| {
+                    format!("failed to load font collection {}: {e}", path.display())
+                })?;
+            }
+        }
     }
     for entry in &cfg.named_fonts {
         let (path, face_index) = parse_font_spec(&entry.spec)?;
         let bytes =
             fs::read(&path).map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
-        bundle
-            .add_named_font(&entry.family, entry.weight, entry.italic, bytes, face_index)
-            .map_err(|e| {
-                format!(
-                    "failed to load named font {:?} from {}:{face_index}: {e}",
-                    entry.family,
-                    path.display()
-                )
-            })?;
+        match face_index {
+            Some(idx) => {
+                bundle
+                    .add_named_font(&entry.family, entry.weight, entry.italic, bytes, idx)
+                    .map_err(|e| {
+                        format!(
+                            "failed to load named font {:?} from {}:{idx}: {e}",
+                            entry.family,
+                            path.display()
+                        )
+                    })?;
+            }
+            None => {
+                bundle
+                    .add_named_font_collection(&entry.family, entry.weight, entry.italic, bytes)
+                    .map_err(|e| {
+                        format!(
+                            "failed to load named font collection {:?} from {}: {e}",
+                            entry.family,
+                            path.display()
+                        )
+                    })?;
+            }
+        }
     }
     if cfg.auto_fonts && bundle.is_empty() {
         load_auto_fonts(&mut bundle);
@@ -673,6 +749,177 @@ fn wrap_chapter_html(body: &str, title: Option<&str>, lang: Option<&str>) -> Str
     )
 }
 
+fn is_safe_css_dimension(val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() || v.len() > 24 {
+        return false;
+    }
+    if v.eq_ignore_ascii_case("auto") {
+        return true;
+    }
+    let bytes = v.as_bytes();
+    let mut i = 0;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return false;
+    }
+    let unit = &v[i..];
+    matches!(
+        unit,
+        "%" | "px" | "mm" | "cm" | "in" | "pt" | "em" | "rem" | "vw" | "vh" | ""
+    )
+}
+
+fn parse_image_attr_block(raw_inner: &str) -> Option<String> {
+    let mut styles = Vec::new();
+    for tok in raw_inner.split_whitespace() {
+        let (k, v) = tok.split_once('=')?;
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim_matches('\'');
+        if !matches!(
+            key.as_str(),
+            "width" | "height" | "max-width" | "max-height"
+        ) || !is_safe_css_dimension(val)
+        {
+            return None;
+        }
+        let css_val = if val.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            format!("{val}px")
+        } else {
+            val.to_owned()
+        };
+        styles.push(format!("{key}: {css_val}"));
+    }
+    if styles.is_empty() {
+        None
+    } else {
+        Some(styles.join("; "))
+    }
+}
+
+fn inject_style_into_img_tag(img_tag: &str, extra_style: &str) -> String {
+    let lower = img_tag.to_ascii_lowercase();
+    if let Some(pos) = lower.find("style=\"") {
+        let val_start = pos + 7;
+        if let Some(rel_end) = img_tag[val_start..].find('"') {
+            let val_end = val_start + rel_end;
+            let existing = img_tag[val_start..val_end].trim().trim_end_matches(';');
+            let merged = if existing.is_empty() {
+                extra_style.to_owned()
+            } else {
+                format!("{existing}; {extra_style}")
+            };
+            return format!("{}{}{}", &img_tag[..val_start], merged, &img_tag[val_end..]);
+        }
+    }
+    if let Some(prefix) = img_tag.strip_suffix("/>") {
+        format!("{prefix} style=\"{extra_style}\" />")
+    } else if let Some(prefix) = img_tag.strip_suffix('>') {
+        format!("{prefix} style=\"{extra_style}\">")
+    } else {
+        img_tag.to_owned()
+    }
+}
+
+fn extract_img_alt_attr(img_tag: &str) -> Option<&str> {
+    let bytes = img_tag.as_bytes();
+    let lower = img_tag.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("alt=") {
+        let pos = search + rel;
+        let prev_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        if prev_ok {
+            let after = pos + 4;
+            if let Some(&q) = bytes.get(after)
+                && (q == b'"' || q == b'\'')
+                && let Some(end_rel) = img_tag[after + 1..].find(q as char)
+            {
+                return Some(&img_tag[after + 1..after + 1 + end_rel]);
+            }
+        }
+        search = pos + 4;
+    }
+    None
+}
+
+/// Apply Pandoc/VFM `{width=...}` / `{height=...}` image attribute blocks and promote standalone
+/// captioned `<p><img ... alt="..."></p>` paragraphs into `<figure><img><figcaption>...</figcaption></figure>`.
+fn enhance_markdown_figures(html: &str) -> String {
+    // Pass 1: apply trailing `{width=...}` / `{height=...}` blocks immediately after `<img ...>`.
+    let mut pass1 = String::with_capacity(html.len());
+    let mut cursor = 0;
+    while let Some(rel) = html[cursor..].find("<img ") {
+        let img_start = cursor + rel;
+        pass1.push_str(&html[cursor..img_start]);
+        let Some(gt_rel) = html[img_start..].find('>') else {
+            pass1.push_str(&html[img_start..]);
+            cursor = html.len();
+            break;
+        };
+        let img_end = img_start + gt_rel + 1;
+        let img_tag = &html[img_start..img_end];
+        let after = &html[img_end..];
+        if let Some(rest_brace) = after.strip_prefix('{')
+            && let Some(close_rel) = rest_brace.find('}')
+            && let Some(style_str) = parse_image_attr_block(&rest_brace[..close_rel])
+        {
+            pass1.push_str(&inject_style_into_img_tag(img_tag, &style_str));
+            cursor = img_end + 1 + close_rel + 1;
+        } else {
+            pass1.push_str(img_tag);
+            cursor = img_end;
+        }
+    }
+    pass1.push_str(&html[cursor..]);
+
+    // Pass 2: promote standalone `<p><img ... alt="NONEMPTY"></p>` into `<figure>...</figure>`.
+    let mut out = String::with_capacity(pass1.len());
+    let mut pos = 0;
+    while let Some(rel) = pass1[pos..].find("<p>") {
+        let p_start = pos + rel;
+        out.push_str(&pass1[pos..p_start]);
+        let inner_start = p_start + 3;
+        let Some(end_rel) = pass1[inner_start..].find("</p>") else {
+            out.push_str(&pass1[p_start..]);
+            pos = pass1.len();
+            break;
+        };
+        let inner_end = inner_start + end_rel;
+        let inner = pass1[inner_start..inner_end].trim();
+        let is_single_img = inner.starts_with("<img ")
+            && inner.ends_with('>')
+            && inner.find('>').is_some_and(|gt| gt + 1 == inner.len());
+        if is_single_img
+            && let Some(alt) = extract_img_alt_attr(inner)
+            && !alt.trim().is_empty()
+        {
+            out.push_str("<figure>");
+            out.push_str(inner);
+            out.push_str("<figcaption>");
+            out.push_str(alt);
+            out.push_str("</figcaption></figure>");
+        } else {
+            out.push_str(&pass1[p_start..inner_end + 4]);
+        }
+        pos = inner_end + 4;
+    }
+    out.push_str(&pass1[pos..]);
+    out
+}
+
 fn render_markdown_chapter_html(
     source: &str,
     render_opts: &RenderOptions,
@@ -696,7 +943,8 @@ fn render_markdown_chapter_html(
         .as_ref()
         .and_then(|m| m.lang.as_deref())
         .or(fallback_lang);
-    let html = wrap_chapter_html(&rendered.document.html, title.as_deref(), lang);
+    let body_html = enhance_markdown_figures(&rendered.document.html);
+    let html = wrap_chapter_html(&body_html, title.as_deref(), lang);
     let theme_css = rendered.stylesheet.map(|s| s.css);
     Ok((html, title, theme_css))
 }
@@ -1239,7 +1487,7 @@ fn run() -> Result<(), String> {
                             s.writing_mode = Some(mode);
                         }
                     }
-                    rendered.standalone_html(&standalone_opts)
+                    enhance_markdown_figures(&rendered.standalone_html(&standalone_opts))
                 }
                 InputMode::Html => source,
                 InputMode::WebPub | InputMode::ProjectConfig => unreachable!(),
@@ -1290,6 +1538,43 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to serialize FragmentTree JSON: {e}"))?;
         fs::write(ir_path, json)
             .map_err(|e| format!("failed to write IR to {}: {e}", ir_path.display()))?;
+    }
+
+    if cfg.audit_glyphs {
+        let missing = tree.audit_missing_glyphs(&fonts);
+        if missing.is_empty() {
+            eprintln!(
+                "glyph-audit: OK (0 missing glyphs across {} pages)",
+                tree.pages.len()
+            );
+        } else {
+            eprintln!(
+                "glyph-audit: found {} missing (.notdef) glyph(s) across {} pages:",
+                missing.len(),
+                tree.pages.len()
+            );
+            for entry in missing.iter().take(100) {
+                eprintln!(
+                    "  p.{}: {} ({:?}) in {} (font#{}, face {}) context={:?}",
+                    entry.page,
+                    entry.codepoint,
+                    entry.character,
+                    entry.font_name,
+                    entry.font_id,
+                    entry.face_index,
+                    entry.context,
+                );
+            }
+            if missing.len() > 100 {
+                eprintln!("  ... and {} more", missing.len() - 100);
+            }
+            if cfg.fail_on_missing_glyphs {
+                return Err(format!(
+                    "glyph audit failed: {} missing (.notdef) glyph(s) found",
+                    missing.len()
+                ));
+            }
+        }
     }
 
     if cfg.check || cfg.layout_report.is_some() {

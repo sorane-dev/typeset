@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    str::FromStr,
     sync::{Arc, Mutex},
 };
 
@@ -12,7 +13,7 @@ use serde::Serialize;
 use skrifa::{
     FontRef, MetadataProvider,
     instance::{LocationRef, Size},
-    raw::TableProvider as _,
+    raw::{FileRef, TableProvider as _},
     string::StringId,
 };
 
@@ -365,6 +366,18 @@ impl FontFaceEntry {
             .iter()
             .any(|&(lo, hi)| cp >= lo && cp <= hi)
     }
+
+    /// Return whether this face natively supports the requested `bold` style, accounting for
+    /// OpenType Variable Font (`fvar`) `wght` axis bounds.
+    pub fn supports_bold_style(&self, bold: bool) -> bool {
+        if let Some(ax) = self.axes.iter().find(|a| &a.tag == b"wght") {
+            if bold {
+                return ax.max_value >= 600.0 && ax.min_value <= 700.0;
+            }
+            return ax.min_value <= 500.0 && ax.max_value >= 400.0;
+        }
+        (self.weight >= 600) == bold
+    }
 }
 
 /// Maximum memoized shaped runs kept in [`FontBundle`]'s deterministic cache.
@@ -377,6 +390,7 @@ struct ShapeCacheKey {
     font_id: FontId,
     vertical: bool,
     rtl: bool,
+    lang: Option<String>,
     features: Vec<OpenTypeFeature>,
     variations: Vec<([u8; 4], i32)>,
     text: String,
@@ -528,12 +542,15 @@ fn role_default_style(role: FontRole) -> (u16, bool) {
     }
 }
 
-/// Maximum decoded byte size accepted for a single font container (32 MiB).
-pub(crate) const MAX_FONT_DATA_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum decoded byte size accepted for a single font container (256 MiB, accommodating
+/// large pan-CJK Super OTC / Variable Font collections such as Bunsen Mincho VF OTC).
+pub(crate) const MAX_FONT_DATA_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum decoded byte size accepted for an untrusted inline CSS `@font-face` `data:` URI (32 MiB).
+const MAX_FONT_FACE_DATA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FONT_FACE_RULES: usize = 64;
 const MAX_FONT_FACE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum base64 character length corresponding to `MAX_FONT_DATA_BYTES`.
-const MAX_FONT_BASE64_LEN: usize = (MAX_FONT_DATA_BYTES / 3 + 2) * 4;
+/// Maximum base64 character length corresponding to `MAX_FONT_FACE_DATA_BYTES`.
+const MAX_FONT_BASE64_LEN: usize = (MAX_FONT_FACE_DATA_BYTES / 3 + 2) * 4;
 
 pub(crate) fn parse_css_font_weight(raw: &str) -> u16 {
     let lower = raw.trim().to_ascii_lowercase();
@@ -584,7 +601,7 @@ fn parse_font_face_src(src: &str) -> (Option<Vec<u8>>, Vec<String>) {
                                 .collect();
                             if cleaned.len() <= MAX_FONT_BASE64_LEN
                                 && let Ok(decoded) = BASE64_STANDARD.decode(cleaned)
-                                && decoded.len() <= MAX_FONT_DATA_BYTES
+                                && decoded.len() <= MAX_FONT_FACE_DATA_BYTES
                             {
                                 bytes_out = Some(decoded);
                             }
@@ -685,6 +702,37 @@ fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, TypesetError> {
     }
 }
 
+fn infer_role_for_named_font(norm: &str, eff_weight: u16, italic: bool) -> FontRole {
+    if norm.contains("mono") || norm.contains("code") {
+        FontRole::Mono
+    } else if eff_weight >= 600 && italic {
+        FontRole::BoldItalic
+    } else if eff_weight >= 600 {
+        FontRole::Bold
+    } else if italic {
+        FontRole::Italic
+    } else {
+        FontRole::Regular
+    }
+}
+
+fn collection_face_count(bytes: &[u8]) -> Result<u32, TypesetError> {
+    match FileRef::new(bytes)
+        .map_err(|e| TypesetError::FontLoad(format!("invalid font file: {e}")))?
+    {
+        FileRef::Font(_) => Ok(1),
+        FileRef::Collection(ttc) => {
+            let count = ttc.len();
+            if count == 0 {
+                return Err(TypesetError::FontLoad(
+                    "font collection contains zero faces".to_owned(),
+                ));
+            }
+            Ok(count)
+        }
+    }
+}
+
 impl FontBundle {
     /// Create an empty font bundle.
     pub fn new() -> Self {
@@ -737,6 +785,30 @@ impl FontBundle {
         self.push_font_entry(role, None, weight, italic, bytes, face_index)
     }
 
+    /// Validate and register ALL faces inside a TTF/OTF/TTC/OTC/WOFF/WOFF2 font or collection
+    /// under a semantic [`FontRole`], sharing a single backing [`Arc<Vec<u8>>`].
+    pub fn add_font_collection(
+        &mut self,
+        role: FontRole,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<FontId>, TypesetError> {
+        let (weight, italic) = role_default_style(role);
+        let decoded = Arc::new(decode_font_container(bytes)?);
+        let count = collection_face_count(&decoded)?;
+        let mut ids = Vec::with_capacity(count as usize);
+        for face_index in 0..count {
+            ids.push(self.push_font_entry_arc(
+                role,
+                None,
+                weight,
+                italic,
+                Arc::clone(&decoded),
+                face_index,
+            )?);
+        }
+        Ok(ids)
+    }
+
     /// Validate and register a TTF/OTF/TTC/WOFF/WOFF2 font face under an explicit CSS `font-family` name,
     /// weight (`100..=900`), and italic flag.
     pub fn add_named_font(
@@ -754,18 +826,45 @@ impl FontBundle {
             ));
         }
         let eff_weight = weight.clamp(100, 900);
-        let role = if norm.contains("mono") || norm.contains("code") {
-            FontRole::Mono
-        } else if eff_weight >= 600 && italic {
-            FontRole::BoldItalic
-        } else if eff_weight >= 600 {
-            FontRole::Bold
-        } else if italic {
-            FontRole::Italic
-        } else {
-            FontRole::Regular
-        };
+        let role = infer_role_for_named_font(&norm, eff_weight, italic);
         self.push_font_entry(role, Some(norm), eff_weight, italic, bytes, face_index)
+    }
+
+    /// Validate and register ALL faces inside a TTF/OTF/TTC/OTC/WOFF/WOFF2 font or collection
+    /// under the same explicit CSS `font-family` name in collection face order (`0..count`),
+    /// sharing a single backing [`Arc<Vec<u8>>`].
+    ///
+    /// This enables multi-face CJK collections (such as MJ-face + GJ-face OTCs) to be queried
+    /// through a single CSS `font-family` with automatic face-order glyph/IVS fallback.
+    pub fn add_named_font_collection(
+        &mut self,
+        family: impl Into<String>,
+        weight: u16,
+        italic: bool,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<FontId>, TypesetError> {
+        let norm = normalize_font_family_name(&family.into());
+        if norm.is_empty() {
+            return Err(TypesetError::FontLoad(
+                "font family name must not be empty".to_owned(),
+            ));
+        }
+        let eff_weight = weight.clamp(100, 900);
+        let role = infer_role_for_named_font(&norm, eff_weight, italic);
+        let decoded = Arc::new(decode_font_container(bytes)?);
+        let count = collection_face_count(&decoded)?;
+        let mut ids = Vec::with_capacity(count as usize);
+        for face_index in 0..count {
+            ids.push(self.push_font_entry_arc(
+                role,
+                Some(norm.clone()),
+                eff_weight,
+                italic,
+                Arc::clone(&decoded),
+                face_index,
+            )?);
+        }
+        Ok(ids)
     }
 
     /// Attach an additional normalized CSS `font-family` alias to an already-registered face.
@@ -888,12 +987,24 @@ impl FontBundle {
         bytes: Vec<u8>,
         face_index: u32,
     ) -> Result<FontId, TypesetError> {
-        let bytes = decode_font_container(bytes)?;
-        let font_ref = FontRef::from_index(&bytes, face_index)
+        let bytes = Arc::new(decode_font_container(bytes)?);
+        self.push_font_entry_arc(role, family, weight, italic, bytes, face_index)
+    }
+
+    fn push_font_entry_arc(
+        &mut self,
+        role: FontRole,
+        family: Option<String>,
+        weight: u16,
+        italic: bool,
+        data: Arc<Vec<u8>>,
+        face_index: u32,
+    ) -> Result<FontId, TypesetError> {
+        let font_ref = FontRef::from_index(&data, face_index)
             .map_err(|e| TypesetError::FontLoad(format!("invalid font face {face_index}: {e}")))?;
         if font_ref.head().is_err()
             || font_ref.maxp().is_err()
-            || rustybuzz::Face::from_slice(&bytes, face_index).is_none()
+            || rustybuzz::Face::from_slice(&data, face_index).is_none()
         {
             return Err(TypesetError::FontLoad(format!(
                 "corrupted or incomplete font tables in face {face_index}"
@@ -933,7 +1044,7 @@ impl FontBundle {
             unicode_ranges: Vec::new(),
             weight,
             italic,
-            data: Arc::new(bytes),
+            data,
             face_index,
             units_per_em: upem,
             ascent_em,
@@ -1256,9 +1367,10 @@ impl FontBundle {
                     || (!is_generic && f.open_type_families.iter().any(|n| n == fam))
             };
 
-            // Pass A: exact style match across explicit names, aliases, and OpenType names.
+            // Pass A: exact style match across explicit names, aliases, and OpenType names
+            // (including Variable Font `wght` axes covering the requested weight).
             if let Some((idx, _)) = self.faces.iter().enumerate().find(|(i, f)| {
-                matches_any(f) && (f.weight >= 600) == bold && f.italic == italic && covers(*i)
+                matches_any(f) && f.supports_bold_style(bold) && f.italic == italic && covers(*i)
             }) {
                 return Some(FontId(idx));
             }
@@ -1271,7 +1383,11 @@ impl FontBundle {
                     continue;
                 }
                 let italic_match = f.italic == italic;
-                let weight_dist = (i32::from(f.weight) - target_weight).abs();
+                let weight_dist = if f.supports_bold_style(bold) {
+                    0
+                } else {
+                    (i32::from(f.weight) - target_weight).abs()
+                };
                 let replace = match best {
                     None => true,
                     Some((_, bi, bd)) => {
@@ -1440,11 +1556,17 @@ impl FontBundle {
         text: &str,
         vertical: bool,
         rtl: bool,
+        lang: Option<&str>,
         canonical_features: &[OpenTypeFeature],
     ) -> Arc<[CachedRawGlyph]> {
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
+        if let Some(tag) = lang.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(rb_lang) = rustybuzz::Language::from_str(tag)
+        {
+            buffer.set_language(rb_lang);
+        }
         if vertical {
             buffer.set_direction(rustybuzz::Direction::TopToBottom);
         } else if rtl {
@@ -1492,6 +1614,7 @@ impl FontBundle {
         font_size_pt: f32,
         vertical: bool,
         rtl: bool,
+        lang: Option<&str>,
         features: &[OpenTypeFeature],
         variations: &[FontVariation],
         preparsed_face: Option<&rustybuzz::Face<'_>>,
@@ -1516,10 +1639,15 @@ impl FontBundle {
             .iter()
             .map(FontVariation::quantized_key)
             .collect();
+        let norm_lang = lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
         let key = ShapeCacheKey {
             font_id: id,
             vertical,
             rtl,
+            lang: norm_lang,
             features: canonical,
             variations: var_keys,
             text: text.to_owned(),
@@ -1565,7 +1693,14 @@ impl FontBundle {
                 }
             }
         };
-        let raw = Self::shape_raw_with_face(face, text, vertical, rtl, &key.features);
+        let raw = Self::shape_raw_with_face(
+            face,
+            text,
+            vertical,
+            rtl,
+            key.lang.as_deref(),
+            &key.features,
+        );
         if let Ok(mut cache) = self.cache.lock() {
             cache.shape_misses += 1;
             if cache.shapes.len() >= MAX_SHAPE_CACHE_ENTRIES {
@@ -1578,7 +1713,7 @@ impl FontBundle {
 
     /// Shape a font-homogeneous UTF-8 string using `rustybuzz` (with deterministic memoization).
     pub fn shape_run(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, false, false, &[], &[], None)
+        self.shape_cached_inner(id, text, font_size_pt, false, false, None, &[], &[], None)
     }
 
     /// Shape a font-homogeneous UTF-8 string horizontally with explicit OpenType features.
@@ -1589,7 +1724,17 @@ impl FontBundle {
         font_size_pt: f32,
         features: &[OpenTypeFeature],
     ) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, false, false, features, &[], None)
+        self.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            false,
+            false,
+            None,
+            features,
+            &[],
+            None,
+        )
     }
 
     /// Shape a font-homogeneous UTF-8 string horizontally with explicit RTL direction, OpenType
@@ -1609,6 +1754,34 @@ impl FontBundle {
             font_size_pt,
             false,
             rtl,
+            None,
+            features,
+            variations,
+            None,
+        )
+    }
+
+    /// Shape a font-homogeneous UTF-8 string horizontally with explicit RTL direction, OpenType
+    /// features, Variable Font axis coordinates, and optional BCP 47 language tag (enabling
+    /// OpenType `locl` regional glyph forms).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shape_run_full_lang(
+        &self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        rtl: bool,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+        lang: Option<&str>,
+    ) -> ShapedGlyphRun {
+        self.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            false,
+            rtl,
+            lang,
             features,
             variations,
             None,
@@ -1621,7 +1794,7 @@ impl FontBundle {
     /// moves downward along the column), while [`ShapedGlyphRun::advance_pt`] reports the positive
     /// downward vertical span in points (`pt`).
     pub fn shape_run_vertical(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, true, false, &[], &[], None)
+        self.shape_cached_inner(id, text, font_size_pt, true, false, None, &[], &[], None)
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically with explicit OpenType features
@@ -1633,7 +1806,17 @@ impl FontBundle {
         font_size_pt: f32,
         features: &[OpenTypeFeature],
     ) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, true, false, features, &[], None)
+        self.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            true,
+            false,
+            None,
+            features,
+            &[],
+            None,
+        )
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically with explicit OpenType features and
@@ -1652,6 +1835,31 @@ impl FontBundle {
             font_size_pt,
             true,
             false,
+            None,
+            features,
+            variations,
+            None,
+        )
+    }
+
+    /// Shape a font-homogeneous UTF-8 string vertically with explicit OpenType features, Variable
+    /// Font axis coordinates, and optional BCP 47 language tag (`locl`).
+    pub fn shape_run_vertical_full_lang(
+        &self,
+        id: FontId,
+        text: &str,
+        font_size_pt: f32,
+        features: &[OpenTypeFeature],
+        variations: &[FontVariation],
+        lang: Option<&str>,
+    ) -> ShapedGlyphRun {
+        self.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            true,
+            false,
+            lang,
             features,
             variations,
             None,
@@ -1744,8 +1952,14 @@ impl FontBundle {
         let mut db = usvg::fontdb::Database::new();
         let mut regular = None;
         let mut mono = None;
+        let mut loaded_by_ptr: HashMap<usize, Vec<usvg::fontdb::ID>> = HashMap::new();
         for entry in &self.faces {
-            let loaded = db.load_font_source(usvg::fontdb::Source::Binary(entry.data.clone()));
+            let ptr = Arc::as_ptr(&entry.data) as usize;
+            let loaded = loaded_by_ptr.entry(ptr).or_insert_with(|| {
+                db.load_font_source(usvg::fontdb::Source::Binary(entry.data.clone()))
+                    .into_iter()
+                    .collect()
+            });
             let family = loaded
                 .iter()
                 .filter_map(|&id| db.face(id))
@@ -1808,7 +2022,17 @@ impl<'a> ShapingSession<'a> {
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
         let face = self.rb_face(id);
-        bundle.shape_cached_inner(id, text, font_size_pt, false, false, features, &[], face)
+        bundle.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            false,
+            false,
+            None,
+            features,
+            &[],
+            face,
+        )
     }
 
     /// Shape a font-homogeneous UTF-8 string horizontally with default features.
@@ -1826,7 +2050,17 @@ impl<'a> ShapingSession<'a> {
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
         let face = self.rb_face(id);
-        bundle.shape_cached_inner(id, text, font_size_pt, true, false, features, &[], face)
+        bundle.shape_cached_inner(
+            id,
+            text,
+            font_size_pt,
+            true,
+            false,
+            None,
+            features,
+            &[],
+            face,
+        )
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically with default `vert` feature.

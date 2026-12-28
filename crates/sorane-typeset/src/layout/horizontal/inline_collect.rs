@@ -360,7 +360,11 @@ impl Paginator<'_> {
         } else {
             (None, None)
         };
-        let explicit_bg = if !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+        let is_inline_box = matches!(
+            b.kind,
+            BoxKind::Inline | BoxKind::Ruby | BoxKind::RubyBase | BoxKind::RubyText
+        );
+        let explicit_bg = if is_inline_box {
             b.style
                 .background_color
                 .as_deref()
@@ -373,9 +377,7 @@ impl Paginator<'_> {
             Some(c) => Some(c),
             None => chip_bg.or_else(|| ctx.inline_bg.clone()),
         };
-        let explicit_border = if !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock)
-            && b.style.border_width.block_start > 0.0
-        {
+        let explicit_border = if is_inline_box && b.style.border_width.block_start > 0.0 {
             b.style
                 .border_color
                 .as_deref()

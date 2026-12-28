@@ -1388,8 +1388,15 @@ fn atomize_items(
                             i += 1;
                         }
                         let slice = &text[start..end];
-                        let shaped =
-                            fonts.shape_run_with_features(fid, slice, *font_size_pt, font_features);
+                        let shaped = fonts.shape_run_full_lang(
+                            fid,
+                            slice,
+                            *font_size_pt,
+                            false,
+                            font_features,
+                            &[],
+                            item_lang.map(String::as_str),
+                        );
                         out.push(VAtom {
                             kind: VAtomKind::Rotated {
                                 text: slice.to_owned(),
@@ -1423,11 +1430,13 @@ fn atomize_items(
                                 *mono,
                             )
                             .unwrap_or(FontId(0));
-                        let shaped = fonts.shape_run_vertical_with_features(
+                        let shaped = fonts.shape_run_vertical_full_lang(
                             fid,
                             c.slice,
                             *font_size_pt,
                             font_features,
+                            &[],
+                            item_lang.map(String::as_str),
                         );
                         let adv = if letter_spacing_pt.abs() > 0.001 {
                             (shaped.advance_pt + *letter_spacing_pt).max(0.0)
@@ -1600,11 +1609,13 @@ fn finish_vertical_line(
                         break;
                     }
                 }
-                let mut shaped = fonts.shape_run_vertical_with_features(
+                let mut shaped = fonts.shape_run_vertical_full_lang(
                     *font_id,
                     &combined,
                     *font_size_pt,
                     font_features,
+                    &[],
+                    atom.lang.as_deref(),
                 );
                 let mut eff_adv = shaped.advance_pt;
                 if letter_spacing_pt.abs() > 0.001 {

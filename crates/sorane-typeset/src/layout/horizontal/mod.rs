@@ -563,7 +563,10 @@ impl Paginator<'_> {
             self.current.cursor_y += mt;
         }
         let total_h: f32 = lines.iter().map(|l| l.line_height_pt).sum();
-        if keep_with_next && self.current.has_content && self.current.remaining_h() < total_h + 18.0
+        let min_follow_h = mb + 38.0;
+        if keep_with_next
+            && self.current.has_content
+            && self.current.remaining_h() < total_h + min_follow_h
         {
             self.advance_column_or_page();
         }

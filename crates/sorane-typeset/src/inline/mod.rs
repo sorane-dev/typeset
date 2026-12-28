@@ -708,13 +708,14 @@ impl PendingLine {
             &span.font_variations,
         );
         let is_rtl = span.bidi_level % 2 == 1;
-        let mut shaped = fonts.shape_run_full(
+        let mut shaped = fonts.shape_run_full_lang(
             font_id,
             run_text,
             span.font_size_pt,
             is_rtl,
             &span.font_features,
             &resolved_vars,
+            span.lang.as_deref(),
         );
         let adv = apply_letter_spacing(
             &mut shaped.glyphs,
@@ -922,13 +923,14 @@ impl PendingLine {
         for (run, dirty) in merged.iter_mut().zip(needs_reshape) {
             if dirty {
                 let is_rtl = run.bidi_level % 2 == 1;
-                let mut shaped = fonts.shape_run_full(
+                let mut shaped = fonts.shape_run_full_lang(
                     run.font_id,
                     &run.text,
                     run.font_size_pt,
                     is_rtl,
                     &run.font_features,
                     &run.font_variations,
+                    run.lang.as_deref(),
                 );
                 run.advance_pt = apply_letter_spacing(
                     &mut shaped.glyphs,
@@ -1751,13 +1753,14 @@ fn measure_run_width(fid: FontId, text: &str, span: &InlineSpan, fonts: &FontBun
         &span.font_variations,
     );
     let is_rtl = span.bidi_level % 2 == 1;
-    let shaped = fonts.shape_run_full(
+    let shaped = fonts.shape_run_full_lang(
         fid,
         text,
         span.font_size_pt,
         is_rtl,
         &span.font_features,
         &resolved_vars,
+        span.lang.as_deref(),
     );
     if span.letter_spacing_pt.abs() <= 0.001 || shaped.glyphs.is_empty() {
         shaped.advance_pt

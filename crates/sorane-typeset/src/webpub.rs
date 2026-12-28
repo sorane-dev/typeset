@@ -152,7 +152,11 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn rewrite_chapter_hrefs(body: &str, url_to_anchor: &BTreeMap<String, String>) -> String {
+fn rewrite_chapter_hrefs(
+    body: &str,
+    chapter_url: &str,
+    url_to_anchor: &BTreeMap<String, String>,
+) -> String {
     if url_to_anchor.is_empty() || !body.contains("href=") {
         return body.to_owned();
     }
@@ -172,7 +176,7 @@ fn rewrite_chapter_hrefs(body: &str, url_to_anchor: &BTreeMap<String, String>) -
             return out;
         };
         let raw_href = &after_quote[..end_quote];
-        let rewritten = rewrite_single_href(raw_href, url_to_anchor);
+        let rewritten = rewrite_single_href(raw_href, chapter_url, url_to_anchor);
         if rewritten == raw_href {
             out.push_str(raw_href);
         } else {
@@ -185,7 +189,32 @@ fn rewrite_chapter_hrefs(body: &str, url_to_anchor: &BTreeMap<String, String>) -
     out
 }
 
-fn rewrite_single_href(raw_href: &str, url_to_anchor: &BTreeMap<String, String>) -> String {
+fn resolve_relative_chapter_url(chapter_url: &str, rel_target: &str) -> String {
+    let base = chapter_url.strip_prefix("./").unwrap_or(chapter_url);
+    let mut parts: Vec<&str> = match base.rsplit_once('/') {
+        Some((dir, _)) => dir
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect(),
+        None => Vec::new(),
+    };
+    for seg in rel_target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn rewrite_single_href(
+    raw_href: &str,
+    chapter_url: &str,
+    url_to_anchor: &BTreeMap<String, String>,
+) -> String {
     if raw_href.starts_with("http://")
         || raw_href.starts_with("https://")
         || raw_href.starts_with("mailto:")
@@ -201,7 +230,11 @@ fn rewrite_single_href(raw_href: &str, url_to_anchor: &BTreeMap<String, String>)
         Some((f, frag)) => (f, Some(frag)),
         None => (trimmed, None),
     };
-    if let Some(chapter_anchor) = url_to_anchor.get(file_part) {
+    let anchor = url_to_anchor.get(file_part).or_else(|| {
+        let resolved = resolve_relative_chapter_url(chapter_url, file_part);
+        url_to_anchor.get(&resolved)
+    });
+    if let Some(chapter_anchor) = anchor {
         if let Some(frag) = frag_part
             && !frag.is_empty()
         {
@@ -274,7 +307,7 @@ pub fn combine_webpub_chapters(
             push_unique_css(&mut merged_css, &css_text);
         }
         let body = extract_body_inner_html(html);
-        let rewritten = rewrite_chapter_hrefs(body, &url_to_anchor);
+        let rewritten = rewrite_chapter_hrefs(body, url, &url_to_anchor);
         let escaped_url = escape_html_attr(url);
         let title_attr = parsed
             .title()

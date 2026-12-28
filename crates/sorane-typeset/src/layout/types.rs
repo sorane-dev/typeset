@@ -349,6 +349,99 @@ pub struct FragmentTree {
     pub index_entries: Vec<IndexEntry>,
 }
 
+/// One missing glyph (`.notdef`, `glyph_id == 0`) detected during preflight audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingGlyphEntry {
+    /// 1-based physical page number.
+    pub page: usize,
+    /// Unicode scalar value at the glyph's cluster offset (e.g. `"U+4E00"`), or `"unknown"`.
+    pub codepoint: String,
+    /// The offending character at the cluster offset.
+    pub character: String,
+    /// Font face index inside [`crate::font::FontBundle`].
+    pub font_id: usize,
+    /// Human-readable font name (explicit family, OpenType family, or fallback label).
+    pub font_name: String,
+    /// Collection face index within the font file.
+    pub face_index: u32,
+    /// Compact context snippet from the containing [`DrawItem::TextRun`].
+    pub context: String,
+}
+
+impl FragmentTree {
+    /// Audit all laid-out [`DrawItem::TextRun`] glyphs across every page and return every
+    /// `.notdef` (`glyph_id == 0`) occurrence with page number, Unicode code point, font face,
+    /// and surrounding text context.
+    pub fn audit_missing_glyphs(&self, fonts: &crate::font::FontBundle) -> Vec<MissingGlyphEntry> {
+        let faces = fonts.faces();
+        let mut out = Vec::new();
+        for page in &self.pages {
+            for tagged in &page.items {
+                let DrawItem::TextRun {
+                    font_id,
+                    text,
+                    glyphs,
+                    ..
+                } = &tagged.item
+                else {
+                    continue;
+                };
+                for g in glyphs {
+                    if g.glyph_id != 0 {
+                        continue;
+                    }
+                    let cluster = (g.cluster as usize).min(text.len());
+                    let ch = text.get(cluster..).and_then(|s| s.chars().next());
+                    let (codepoint, character) = match ch {
+                        Some(c) => (format!("U+{:04X}", c as u32), c.to_string()),
+                        None => ("unknown".to_owned(), String::new()),
+                    };
+                    let (font_name, face_index) = match faces.get(font_id.0) {
+                        Some(f) => {
+                            let label = f
+                                .family
+                                .as_deref()
+                                .or_else(|| f.open_type_families.first().map(String::as_str))
+                                .unwrap_or("unnamed")
+                                .to_owned();
+                            (label, f.face_index)
+                        }
+                        None => (format!("font#{}", font_id.0), 0),
+                    };
+                    let context = compact_context_snippet(text, cluster);
+                    out.push(MissingGlyphEntry {
+                        page: page.page_number,
+                        codepoint,
+                        character,
+                        font_id: font_id.0,
+                        font_name,
+                        face_index,
+                        context,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+fn compact_context_snippet(text: &str, byte_offset: usize) -> String {
+    let mut char_indices: Vec<(usize, char)> = text.char_indices().collect();
+    if char_indices.is_empty() {
+        return String::new();
+    }
+    let pos = char_indices
+        .iter()
+        .position(|&(b, _)| b >= byte_offset)
+        .unwrap_or(char_indices.len().saturating_sub(1));
+    let start = pos.saturating_sub(8);
+    let end = (pos + 9).min(char_indices.len());
+    char_indices
+        .drain(start..end)
+        .map(|(_, c)| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// One collected back-of-book index reference recorded during pagination.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct IndexEntry {

@@ -42,8 +42,8 @@ use types::{
 };
 pub use types::{
     AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, HeaderScope, ImageFormat, IndexEntry,
-    LayoutDiagnostic, OutlineEntry, PageFragment, PathCommand, RectPt, SemanticTag, TableCellTag,
-    TaggedDrawItem, compress_page_ranges,
+    LayoutDiagnostic, MissingGlyphEntry, OutlineEntry, PageFragment, PathCommand, RectPt,
+    SemanticTag, TableCellTag, TaggedDrawItem, compress_page_ranges,
 };
 
 /// Body-wide vertical composition. Columns flow right-to-left in each band,
@@ -1765,6 +1765,12 @@ impl<'a> Paginator<'a> {
             return;
         }
 
+        // Capture the enclosing named-page scope BEFORE any break-before applies `b.style.page`,
+        // so elements with both `break-before: page` and `page: <name>` restore the enclosing
+        // page name when exiting instead of leaking `<name>` to all subsequent boxes.
+        let prev_page_name = self.current.page_name.clone();
+        let changed_page_name = b.style.page.is_some() && b.style.page != prev_page_name;
+
         // Handle explicit break-before / pending break-after
         if let Some(pending) = self.pending_break.take() {
             let target = b
@@ -1786,10 +1792,8 @@ impl<'a> Paginator<'a> {
             self.apply_break(b.style.break_before, target);
         }
 
-        // Named page scope switch
-        let prev_page_name = self.current.page_name.clone();
-        let changed_page_name = b.style.page.is_some() && b.style.page != prev_page_name;
-        if changed_page_name {
+        // Named page scope switch (when break-before did not already switch to `b.style.page`)
+        if changed_page_name && self.current.page_name != b.style.page {
             self.switch_page_name(b.style.page.clone());
         }
 
