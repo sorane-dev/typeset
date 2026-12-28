@@ -324,7 +324,7 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
-        let (pdf_opts, _pdf_meta) = parse_pdf_options_and_metadata_json(options_json.as_deref())
+        let (pdf_opts, pdf_meta) = parse_pdf_options_and_metadata_json(options_json.as_deref())
             .map_err(|e| JsError::new(&e))?;
         let manifest =
             parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
@@ -354,12 +354,13 @@ mod bindings {
             chapters.push((item.url.clone(), html.clone()));
         }
 
-        let (_tree, pdf_bytes) = render_webpub_chapters_to_pdf(
+        let (_tree, pdf_bytes) = crate::webpub::render_webpub_chapters_to_pdf_with_metadata(
             &manifest,
             &chapters,
             &resource_css,
             &fonts.inner,
             &pdf_opts,
+            &pdf_meta,
         )
         .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(pdf_bytes)

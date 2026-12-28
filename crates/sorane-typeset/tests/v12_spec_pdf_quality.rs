@@ -599,3 +599,79 @@ fn c5_pdf_a3_embedded_spec_attachments_are_deterministic() {
         .expect("parse pdf-a3b-ua1");
     assert_eq!(w_opts.standard, PdfStandard::PdfA3bUa1);
 }
+
+#[test]
+fn webpub_propagates_chapter_meta_and_embeds_pdf_a3_attachments() {
+    use sorane_typeset::{
+        pdf::{PdfAttachment, PdfAttachmentRelationship},
+        webpub::{WebPubLink, WebPubManifest, render_webpub_chapters_to_pdf_with_metadata},
+    };
+
+    let fonts = load_fonts();
+    let manifest = WebPubManifest {
+        name: Some("Sorane Stack Core Spec".to_owned()),
+        in_language: Some("en".to_owned()),
+        reading_progression: Some("ltr".to_owned()),
+        reading_order: vec![
+            WebPubLink {
+                url: "ch01.html".to_owned(),
+                name: Some("Chapter 1".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            },
+            WebPubLink {
+                url: "ch02.html".to_owned(),
+                name: Some("Chapter 2".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            },
+        ],
+        resources: Vec::new(),
+    };
+    let chapters = vec![
+        (
+            "ch01.html".to_owned(),
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="author" content="Sorane Working Group"><meta name="keywords" content="sorane, spec, pdfa3"></head><body><h1>Chapter 1</h1><p>See <a href="ch02.html#fig:arch">Figure 2.1</a>.</p></body></html>"#.to_owned(),
+        ),
+        (
+            "ch02.html".to_owned(),
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"></head><body><h1>Chapter 2</h1><p id="fig:arch"><strong>Figure 2.1</strong>: Architecture</p></body></html>"#.to_owned(),
+        ),
+    ];
+
+    let meta = PdfMetadata::new().with_attachment(
+        PdfAttachment::new(
+            "spec-ir.json",
+            "application/json",
+            br#"{"schema_version":1,"specs":[]}"#,
+        )
+        .with_description("Extracted Specification IR")
+        .with_relationship(PdfAttachmentRelationship::Data),
+    );
+    let opts = PdfOptions {
+        standard: PdfStandard::PdfA3bUa1,
+        ..PdfOptions::default()
+    };
+
+    let (tree, pdf) = render_webpub_chapters_to_pdf_with_metadata(
+        &manifest,
+        &chapters,
+        &[],
+        &fonts,
+        &opts,
+        &meta,
+    )
+    .expect("render multi-chapter WebPub PDF/A-3b+UA-1");
+    assert!(tree.pages.len() >= 2, "expected at least 2 pages");
+
+    let pdf_str = String::from_utf8_lossy(&pdf);
+    assert!(pdf_str.contains("/EmbeddedFiles"), "missing /EmbeddedFiles");
+    assert!(
+        pdf_str.contains("spec-ir.json"),
+        "missing embedded spec-ir.json"
+    );
+    assert!(
+        pdf_str.contains("Sorane Working Group"),
+        "missing chapter <meta name=author> propagated into WebPub PDF"
+    );
+}

@@ -34,8 +34,9 @@ use sorane_typeset::{
     wasm::parse_pdf_standard,
     webpub::{
         WebPubLink, WebPubManifest, inline_local_images_in_html, parse_webpub_manifest,
-        render_webpub_chapters_to_pdf, render_webpub_manifest_file_with_transform,
-        resolve_contained_file_under, resolve_css_imports_from_file,
+        render_webpub_chapters_to_pdf_with_metadata,
+        render_webpub_manifest_file_with_transform_and_metadata, resolve_contained_file_under,
+        resolve_css_imports_from_file,
     },
 };
 
@@ -914,12 +915,13 @@ fn run_webpub_mode(
     };
     let manifest_lang = manifest.in_language.clone();
 
-    render_webpub_manifest_file_with_transform(
+    render_webpub_manifest_file_with_transform_and_metadata(
         &canon_manifest,
         &base_css_refs,
         css_refs,
         fonts,
         &cfg.pdf,
+        &cfg.pdf_metadata,
         |url, _path, raw| {
             if is_markdown_path(url) {
                 let (html, _, _) =
@@ -1183,8 +1185,22 @@ fn run_project_config_mode(
     }
     let merged_css_refs: Vec<&str> = merged_css.iter().map(String::as_str).collect();
 
-    render_webpub_chapters_to_pdf(&manifest, &chapters, &merged_css_refs, fonts, &cfg.pdf)
-        .map_err(|e| e.to_string())
+    let mut effective_meta = cfg.pdf_metadata.clone();
+    if effective_meta.authors.is_empty()
+        && let Some(author) = pub_cfg.author.clone()
+    {
+        effective_meta.authors.push(author);
+    }
+
+    render_webpub_chapters_to_pdf_with_metadata(
+        &manifest,
+        &chapters,
+        &merged_css_refs,
+        fonts,
+        &cfg.pdf,
+        &effective_meta,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn read_input_text(input: &str) -> Result<String, String> {

@@ -20,7 +20,7 @@ use crate::{
     dom::parse_html,
     font::FontBundle,
     layout::{FragmentTree, paginate_document},
-    pdf::{PdfOptions, render_pdf},
+    pdf::{PdfMetadata, PdfOptions, render_pdf_with_metadata},
     prepare_document,
 };
 
@@ -264,12 +264,14 @@ pub fn combine_webpub_chapters(
     }
 
     let mut first_lang: Option<String> = None;
+    let mut chapter_meta = PdfMetadata::default();
     let mut sections_html = String::new();
     for (idx, (url, html)) in chapters.iter().enumerate() {
         let parsed = parse_html(html);
         if first_lang.is_none() {
             first_lang = parsed.lang().map(str::to_owned);
         }
+        chapter_meta = chapter_meta.with_fallback(&PdfMetadata::from_dom(&parsed));
         for css_text in parsed.extract_style_texts() {
             push_unique_css(&mut merged_css, &css_text);
         }
@@ -332,9 +334,34 @@ pub fn combine_webpub_chapters(
         .filter(|t| !t.trim().is_empty())
         .map(|t| format!("<title>{}</title>", escape_html_attr(t)))
         .unwrap_or_default();
+    let mut meta_tags = String::new();
+    if !chapter_meta.authors.is_empty() {
+        meta_tags.push_str(&format!(
+            "<meta name=\"author\" content=\"{}\">",
+            escape_html_attr(&chapter_meta.authors.join(", "))
+        ));
+    }
+    if let Some(ref subject) = chapter_meta.subject {
+        meta_tags.push_str(&format!(
+            "<meta name=\"description\" content=\"{}\">",
+            escape_html_attr(subject)
+        ));
+    }
+    if !chapter_meta.keywords.is_empty() {
+        meta_tags.push_str(&format!(
+            "<meta name=\"keywords\" content=\"{}\">",
+            escape_html_attr(&chapter_meta.keywords.join(", "))
+        ));
+    }
+    if let Some(ref creator) = chapter_meta.creator {
+        meta_tags.push_str(&format!(
+            "<meta name=\"creator\" content=\"{}\">",
+            escape_html_attr(creator)
+        ));
+    }
 
     let combined_html = format!(
-        "<!DOCTYPE html>\n<html{lang_attr}>\n<head><meta charset=\"utf-8\">{title_tag}</head>\n<body>\n{sections_html}</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html{lang_attr}>\n<head><meta charset=\"utf-8\">{title_tag}{meta_tags}</head>\n<body>\n{sections_html}</body>\n</html>\n"
     );
     (combined_html, merged_css)
 }
@@ -346,6 +373,27 @@ pub fn render_webpub_chapters_to_pdf(
     resource_css: &[&str],
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
+    render_webpub_chapters_to_pdf_with_metadata(
+        manifest,
+        chapters,
+        resource_css,
+        fonts,
+        pdf_options,
+        &PdfMetadata::default(),
+    )
+}
+
+/// Concatenate in-memory WebPub chapters and render them into a single unified PDF with
+/// explicit [`PdfMetadata`] (including PDF/A-3 embedded attachments, falling back to chapter
+/// `<meta>` tags for unset metadata fields).
+pub fn render_webpub_chapters_to_pdf_with_metadata(
+    manifest: &WebPubManifest,
+    chapters: &[(String, String)],
+    resource_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
     if chapters.is_empty() {
         return Err(TypesetError::WebPub(
@@ -365,7 +413,11 @@ pub fn render_webpub_chapters_to_pdf(
     if effective_opts.lang.is_none() {
         effective_opts.lang = manifest.in_language.clone().or_else(|| doc.lang.clone());
     }
-    let pdf_bytes = render_pdf(&tree, &effective_fonts, &effective_opts)?;
+    let effective_meta = metadata
+        .clone()
+        .with_fallback(&PdfMetadata::from_dom(&doc.dom));
+    let pdf_bytes =
+        render_pdf_with_metadata(&tree, &effective_fonts, &effective_opts, &effective_meta)?;
     Ok((tree, pdf_bytes))
 }
 
@@ -808,6 +860,31 @@ pub fn render_webpub_manifest_file_with_transform<F>(
 where
     F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
 {
+    render_webpub_manifest_file_with_transform_and_metadata(
+        manifest_path,
+        base_css,
+        extra_css,
+        fonts,
+        pdf_options,
+        &PdfMetadata::default(),
+        transform_chapter,
+    )
+}
+
+/// Like [`render_webpub_manifest_file_with_transform`], but also applies explicit [`PdfMetadata`]
+/// (including PDF/A-3 embedded attachments).
+pub fn render_webpub_manifest_file_with_transform_and_metadata<F>(
+    manifest_path: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+    transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
     let dir = manifest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -838,6 +915,7 @@ where
         extra_css,
         fonts,
         pdf_options,
+        metadata,
         transform_chapter,
     )
 }
@@ -851,6 +929,31 @@ pub fn render_webpub_directory_with_transform<F>(
     extra_css: &[&str],
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
+    transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
+    render_webpub_directory_with_transform_and_metadata(
+        dir,
+        base_css,
+        extra_css,
+        fonts,
+        pdf_options,
+        &PdfMetadata::default(),
+        transform_chapter,
+    )
+}
+
+/// Like [`render_webpub_directory_with_transform`], but also applies explicit [`PdfMetadata`]
+/// (including PDF/A-3 embedded attachments).
+pub fn render_webpub_directory_with_transform_and_metadata<F>(
+    dir: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
     transform_chapter: F,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError>
 where
@@ -871,6 +974,7 @@ where
         extra_css,
         fonts,
         pdf_options,
+        metadata,
         transform_chapter,
     )
 }
@@ -884,6 +988,7 @@ fn load_and_render_webpub_with_transform<F>(
     extra_css: &[&str],
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
     mut transform_chapter: F,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError>
 where
@@ -931,7 +1036,14 @@ where
     }
 
     let css_refs: Vec<&str> = owned_css.iter().map(String::as_str).collect();
-    render_webpub_chapters_to_pdf(&manifest, &chapters, &css_refs, fonts, pdf_options)
+    render_webpub_chapters_to_pdf_with_metadata(
+        &manifest,
+        &chapters,
+        &css_refs,
+        fonts,
+        pdf_options,
+        metadata,
+    )
 }
 
 /// Load `publication.json`, shared CSS resources, and ordered HTML chapters from `dir`,
@@ -942,12 +1054,31 @@ pub fn render_webpub_directory_to_pdf(
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
-    render_webpub_directory_with_transform(
+    render_webpub_directory_to_pdf_with_metadata(
+        dir,
+        extra_css,
+        fonts,
+        pdf_options,
+        &PdfMetadata::default(),
+    )
+}
+
+/// Like [`render_webpub_directory_to_pdf`], but also applies explicit [`PdfMetadata`]
+/// (including PDF/A-3 embedded attachments).
+pub fn render_webpub_directory_to_pdf_with_metadata(
+    dir: &Path,
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
+    render_webpub_directory_with_transform_and_metadata(
         dir,
         &[],
         extra_css,
         fonts,
         pdf_options,
+        metadata,
         |_url, _path, raw| Ok(raw.to_owned()),
     )
 }
