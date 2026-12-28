@@ -100,12 +100,14 @@ pub fn parse_pdf_standard(raw: &str) -> Result<PdfStandard, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "default" => Ok(PdfStandard::Default),
         "pdf-a2b" | "pdf/a-2b" | "pdfa2b" => Ok(PdfStandard::PdfA2b),
+        "pdf-a3b" | "pdf/a-3b" | "pdfa3b" => Ok(PdfStandard::PdfA3b),
         "pdf-a4" | "pdf/a-4" | "pdfa4" => Ok(PdfStandard::PdfA4),
         "pdf-x4" | "pdf/x-4" | "pdfx4" => Ok(PdfStandard::PdfX4),
         "pdf-ua1" | "pdf/ua-1" | "pdfua1" => Ok(PdfStandard::PdfUa1),
         "pdf-a2b-ua1" | "pdf/a-2b+ua-1" | "pdfa2b-ua1" | "pdfa2bua1" => Ok(PdfStandard::PdfA2bUa1),
+        "pdf-a3b-ua1" | "pdf/a-3b+ua-1" | "pdfa3b-ua1" | "pdfa3bua1" => Ok(PdfStandard::PdfA3bUa1),
         other => Err(format!(
-            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a4, pdf-x4, pdf-ua1, or pdf-a2b-ua1"
+            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a3b, pdf-a4, pdf-x4, pdf-ua1, pdf-a2b-ua1, or pdf-a3b-ua1"
         )),
     }
 }

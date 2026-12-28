@@ -530,3 +530,72 @@ fn c4_pdf_metadata_dom_extraction_overrides_wasm_and_determinism() {
     assert_eq!(w_meta.creator.as_deref(), Some("sorane-web"));
     assert_eq!(w_meta.document_id.as_deref(), Some("SORANE-002"));
 }
+
+#[test]
+fn c5_pdf_a3_embedded_spec_attachments_are_deterministic() {
+    use sorane_typeset::pdf::{PdfAttachment, PdfAttachmentRelationship};
+
+    let fonts = load_fonts();
+    let html = r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Spec with Attachments</title></head>
+<body><h1>Sorane Specification</h1><p>Includes embedded machine-readable artifacts.</p></body>
+</html>"#;
+
+    let schema_bytes =
+        br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Options"}"#;
+    let abnf_bytes = b"document = 1*VCHAR\r\n";
+    let meta = PdfMetadata::new()
+        .with_author("Sorane WG")
+        .with_attachment(
+            PdfAttachment::new(
+                "options.schema.json",
+                "application/schema+json",
+                schema_bytes,
+            )
+            .with_description("Draft 2020-12 JSON Schema")
+            .with_relationship(PdfAttachmentRelationship::Data),
+        )
+        .with_attachment(
+            PdfAttachment::new("grammar.abnf", "text/plain", abnf_bytes)
+                .with_description("Normative ABNF grammar")
+                .with_relationship(PdfAttachmentRelationship::Supplement),
+        );
+
+    let opts = PdfOptions {
+        title: Some("Spec with Attachments".to_owned()),
+        lang: Some("en".to_owned()),
+        standard: PdfStandard::PdfA3bUa1,
+        ..PdfOptions::default()
+    };
+
+    let (_t1, pdf1) =
+        render_html_to_pdf_with_metadata(html, &[], &fonts, &opts, &meta).expect("PDF/A-3b+UA-1");
+    let (_t2, pdf2) = render_html_to_pdf_with_metadata(html, &[], &fonts, &opts, &meta)
+        .expect("deterministic PDF/A-3b+UA-1");
+    assert_eq!(pdf1, pdf2, "PDF/A-3 with attachments must be deterministic");
+
+    let pdf_str = String::from_utf8_lossy(&pdf1);
+    assert!(pdf_str.contains("/EmbeddedFiles"), "missing /EmbeddedFiles");
+    assert!(
+        pdf_str.contains("options.schema.json"),
+        "missing embedded schema filename"
+    );
+    assert!(
+        pdf_str.contains("grammar.abnf"),
+        "missing embedded grammar filename"
+    );
+    assert!(
+        pdf_str.contains("/AFRelationship/Data") || pdf_str.contains("/AFRelationship /Data"),
+        "missing /AFRelationship/Data"
+    );
+    assert!(
+        pdf_str.contains("/AFRelationship/Supplement")
+            || pdf_str.contains("/AFRelationship /Supplement"),
+        "missing /AFRelationship/Supplement"
+    );
+
+    let (w_opts, _) = parse_pdf_options_and_metadata_json(Some(r#"{"standard": "pdf-a3b-ua1"}"#))
+        .expect("parse pdf-a3b-ua1");
+    assert_eq!(w_opts.standard, PdfStandard::PdfA3bUa1);
+}

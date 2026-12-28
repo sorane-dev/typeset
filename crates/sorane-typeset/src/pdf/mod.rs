@@ -23,6 +23,7 @@ use krilla::{
     },
     configure::{Accessibility, Archival, Configuration, ConfigurationBuilder, PdfVersion},
     destination::{Destination, XyzDestination},
+    embed::{AssociationKind, EmbeddedFile, MimeType},
     geom::{PathBuilder, Point, Rect, Size, Transform},
     icc::ICCProfile,
     image::Image,
@@ -63,6 +64,8 @@ pub enum PdfStandard {
     Default,
     /// ISO 19005-2 PDF/A-2b archival conformance.
     PdfA2b,
+    /// ISO 19005-3 PDF/A-3b archival conformance allowing embedded associated files (`/EmbeddedFiles`).
+    PdfA3b,
     /// ISO 19005-4 PDF/A-4 archival conformance (PDF 2.0).
     PdfA4,
     /// ISO 15930-7 PDF/X-4 commercial prepress conformance with CMYK `GTS_PDFX` OutputIntent.
@@ -71,6 +74,8 @@ pub enum PdfStandard {
     PdfUa1,
     /// Dual PDF/A-2b + PDF/UA-1 archival and accessible PDF conformance.
     PdfA2bUa1,
+    /// Dual PDF/A-3b + PDF/UA-1 archival, accessible PDF conformance with embedded associated files.
+    PdfA3bUa1,
 }
 
 impl PdfStandard {
@@ -79,11 +84,93 @@ impl PdfStandard {
     }
 
     fn is_ua1(self) -> bool {
-        matches!(self, Self::PdfUa1 | Self::PdfA2bUa1)
+        matches!(self, Self::PdfUa1 | Self::PdfA2bUa1 | Self::PdfA3bUa1)
     }
 
     fn is_pdfx4(self) -> bool {
         matches!(self, Self::PdfX4)
+    }
+}
+
+/// PDF/A-3 `/AFRelationship` describing how an embedded file relates to the enclosing document.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdfAttachmentRelationship {
+    /// The PDF was created from this source file (e.g. Markdown manuscript).
+    Source,
+    /// Machine-readable data used to derive or validate the document (e.g. JSON Schema, Spec IR).
+    Data,
+    /// An alternative representation of the document (e.g. XML / Factur-X).
+    Alternative,
+    /// Supplemental resources accompanying the document (e.g. SBOM, ABNF/CDDL grammars).
+    #[default]
+    Supplement,
+    /// No specific relationship declared.
+    Unspecified,
+}
+
+impl PdfAttachmentRelationship {
+    fn to_krilla(self) -> AssociationKind {
+        match self {
+            Self::Source => AssociationKind::Source,
+            Self::Data => AssociationKind::Data,
+            Self::Alternative => AssociationKind::Alternative,
+            Self::Supplement => AssociationKind::Supplement,
+            Self::Unspecified => AssociationKind::Unspecified,
+        }
+    }
+}
+
+/// An embedded file attachment written to `/Names /EmbeddedFiles` (PDF/A-3 associated file).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PdfAttachment {
+    /// Filename stored in `/UF` and `/F` (e.g. `"options.schema.json"`).
+    pub name: String,
+    /// IANA MIME media type (e.g. `"application/schema+json"`, `"application/json"`).
+    pub mime_type: String,
+    /// Human-readable description (`/Desc`, required for PDF/A-3 conformance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// PDF/A-3 `/AFRelationship` association kind.
+    #[serde(default)]
+    pub relationship: PdfAttachmentRelationship,
+    /// Raw attachment payload bytes.
+    #[serde(default, skip_serializing)]
+    pub bytes: Vec<u8>,
+}
+
+impl PdfAttachment {
+    /// Create a new PDF attachment with the given filename, MIME type, and raw payload bytes.
+    pub fn new(
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mime_type: mime_type.into(),
+            description: None,
+            relationship: PdfAttachmentRelationship::Supplement,
+            bytes: bytes.into(),
+        }
+    }
+
+    /// Set the human-readable description (`/Desc`).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        let s = description.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.description = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Set the PDF/A-3 `/AFRelationship` association kind.
+    pub fn with_relationship(mut self, relationship: PdfAttachmentRelationship) -> Self {
+        self.relationship = relationship;
+        self
     }
 }
 
@@ -121,8 +208,8 @@ impl Default for PdfOptions {
 }
 
 /// Extended PDF document metadata embedded in `/Info` and XMP (`dc:creator`, `dc:description`,
-/// `pdf:Keywords`, `xmp:CreatorTool`, and document identifier) without changing [`PdfOptions`]'s
-/// stable v1 struct layout.
+/// `pdf:Keywords`, `xmp:CreatorTool`, document identifier, and PDF/A-3 embedded attachments)
+/// without changing [`PdfOptions`]'s stable v1 struct layout.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PdfMetadata {
@@ -141,6 +228,9 @@ pub struct PdfMetadata {
     /// Optional stable document identifier embedded in XMP/trailer metadata.
     #[serde(default)]
     pub document_id: Option<String>,
+    /// Optional embedded file attachments (`/Names /EmbeddedFiles`, supported in Default, PDF/UA-1, and PDF/A-3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PdfAttachment>,
 }
 
 impl PdfMetadata {
@@ -184,6 +274,7 @@ impl PdfMetadata {
             keywords,
             creator,
             document_id,
+            attachments: Vec::new(),
         }
     }
 
@@ -207,6 +298,9 @@ impl PdfMetadata {
             .is_none_or(|s| s.trim().is_empty())
         {
             self.document_id = fallback.document_id.clone();
+        }
+        if self.attachments.is_empty() {
+            self.attachments = fallback.attachments.clone();
         }
         self
     }
@@ -259,6 +353,12 @@ impl PdfMetadata {
         if !trimmed.is_empty() {
             self.document_id = Some(trimmed.to_owned());
         }
+        self
+    }
+
+    /// Append a PDF/A-3 embedded file attachment.
+    pub fn with_attachment(mut self, attachment: PdfAttachment) -> Self {
+        self.attachments.push(attachment);
         self
     }
 }
@@ -661,6 +761,7 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
     let builder = match standard {
         PdfStandard::Default => return Ok(Configuration::default()),
         PdfStandard::PdfA2b => ConfigurationBuilder::new().with_archival_validator(Archival::A2_B),
+        PdfStandard::PdfA3b => ConfigurationBuilder::new().with_archival_validator(Archival::A3_B),
         PdfStandard::PdfA4 => ConfigurationBuilder::new().with_archival_validator(Archival::A4),
         PdfStandard::PdfX4 => ConfigurationBuilder::new().with_version(PdfVersion::Pdf16),
         PdfStandard::PdfUa1 => {
@@ -668,6 +769,9 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
         }
         PdfStandard::PdfA2bUa1 => ConfigurationBuilder::new()
             .with_archival_validator(Archival::A2_B)
+            .with_accessibility_validator(Accessibility::UA1),
+        PdfStandard::PdfA3bUa1 => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A3_B)
             .with_accessibility_validator(Accessibility::UA1),
     };
     builder
@@ -831,6 +935,44 @@ pub fn render_pdf_with_metadata(
         meta = meta.creation_date(DateTime::new(2026).month(1).day(1));
     }
     doc.set_metadata(meta);
+
+    let deterministic_mod_date = DateTime::new(2026).month(1).day(1);
+    for att in &metadata.attachments {
+        let name = att.name.trim();
+        if name.is_empty() {
+            return Err(TypesetError::PdfEncode(
+                "embedded PDF attachment name must not be empty".to_owned(),
+            ));
+        }
+        let mime = MimeType::new(att.mime_type.trim()).ok_or_else(|| {
+            TypesetError::PdfEncode(format!(
+                "invalid MIME type {:?} for PDF attachment {name:?}",
+                att.mime_type
+            ))
+        })?;
+        let description = att
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Embedded specification artifact")
+            .to_owned();
+        let embedded = EmbeddedFile {
+            path: name.to_owned(),
+            mime_type: Some(mime),
+            description: Some(description),
+            association_kind: att.relationship.to_krilla(),
+            data: att.bytes.clone().into(),
+            modification_date: Some(deterministic_mod_date),
+            compress: None,
+            location: None,
+        };
+        if doc.embed_file(embedded).is_none() {
+            return Err(TypesetError::PdfEncode(format!(
+                "duplicate PDF attachment filename {name:?}"
+            )));
+        }
+    }
 
     let mut krilla_fonts: Vec<Font> = Vec::with_capacity(fonts.faces().len());
     let mut seen_fonts: Vec<(&[u8], u32, Font)> = Vec::new();
