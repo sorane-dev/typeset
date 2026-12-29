@@ -416,21 +416,32 @@ impl Paginator<'_> {
             } else {
                 None
             };
-            if bg.is_some() || stroke.is_some() {
-                this.current.items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: super::types::make_rect_item(
-                        RectPt {
-                            x: origin_x,
-                            y: draw_origin_y,
-                            w: container_w,
-                            h: rect_h,
-                        },
-                        b.style.border_radius_pt,
-                        bg,
-                        stroke,
-                    ),
-                });
+            if bg.is_some() || b.style.background_image.is_some() || stroke.is_some() {
+                let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+                    b.style.border_radii_pt
+                } else {
+                    [b.style.border_radius_pt; 4]
+                };
+                for item in super::types::make_box_chrome_items_with_bg(
+                    RectPt {
+                        x: origin_x,
+                        y: draw_origin_y,
+                        w: container_w,
+                        h: rect_h,
+                    },
+                    radii,
+                    bg,
+                    b.style.background_image.as_deref(),
+                    b.style.background_size(),
+                    b.style.background_position(),
+                    stroke,
+                    b.style.border_style,
+                ) {
+                    this.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item,
+                    });
+                }
             }
         };
 
@@ -439,6 +450,8 @@ impl Paginator<'_> {
             || total_h <= self.current.remaining_h()
             || keep_together
         {
+            let opacity = b.style.opacity();
+            let item_start_idx = self.current.items.len();
             if is_top_level {
                 draw_background(self, total_h);
             }
@@ -456,6 +469,12 @@ impl Paginator<'_> {
                 };
                 let child_bottom = self.render_box_in_rect(cid, rect);
                 actual_bottom_y = actual_bottom_y.max(child_bottom);
+            }
+            if opacity < 0.999 && item_start_idx < self.current.items.len() {
+                super::types::apply_opacity_to_draw_items(
+                    &mut self.current.items[item_start_idx..],
+                    opacity,
+                );
             }
             let end_y = if is_top_level {
                 (draw_origin_y + total_h).max(actual_bottom_y) + 8.0
@@ -552,9 +571,12 @@ impl Paginator<'_> {
         self.record_anchor(&b);
         self.current.cursor_y = saved_y;
 
+        let opacity = b.style.opacity();
+        let item_start_idx = self.current.items.len();
+
         let is_sorane_card = self.doc.dom.is_some_class(b.dom_node, "sorane-card");
         let has_explicit_border = b.style.border_width.block_start > 0.0;
-        let has_bg = b.style.background_color.is_some();
+        let has_bg = b.style.background_color.is_some() || b.style.background_image.is_some();
         let is_card = is_sorane_card || has_explicit_border;
 
         if has_bg || is_card {
@@ -582,17 +604,28 @@ impl Paginator<'_> {
                 None
             };
             if b.style.visibility() == crate::style::Visibility::Visible
-                && (fill.is_some() || stroke.is_some())
+                && (fill.is_some() || b.style.background_image.is_some() || stroke.is_some())
             {
-                self.current.items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: super::types::make_rect_item(
-                        rect,
-                        b.style.border_radius_pt,
-                        fill,
-                        stroke,
-                    ),
-                });
+                let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+                    b.style.border_radii_pt
+                } else {
+                    [b.style.border_radius_pt; 4]
+                };
+                for item in super::types::make_box_chrome_items_with_bg(
+                    rect,
+                    radii,
+                    fill,
+                    b.style.background_image.as_deref(),
+                    b.style.background_size(),
+                    b.style.background_position(),
+                    stroke,
+                    b.style.border_style,
+                ) {
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item,
+                    });
+                }
             }
         }
 
@@ -602,7 +635,7 @@ impl Paginator<'_> {
         let inner_w = (rect.w - pad_l - pad_r).max(16.0);
         let inner_h = (rect.h - pad_t - pad_b).max(12.0);
 
-        if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
+        let bottom = if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
             let (nested_h, nested_bottom) = self.layout_taffy_in_bounds(
                 &b,
                 inner_x,
@@ -613,14 +646,21 @@ impl Paginator<'_> {
                 false,
                 0.0,
             );
-            return (rect.y + rect.h)
+            (rect.y + rect.h)
                 .max(inner_y + nested_h + pad_b)
-                .max(nested_bottom + pad_b);
+                .max(nested_bottom + pad_b)
+        } else {
+            let mut cur_y = inner_y;
+            self.render_subtree_in_column(box_id, inner_x, inner_w, Some(inner_h), &mut cur_y);
+            (rect.y + rect.h).max(cur_y + pad_b)
+        };
+        if opacity < 0.999 && item_start_idx < self.current.items.len() {
+            super::types::apply_opacity_to_draw_items(
+                &mut self.current.items[item_start_idx..],
+                opacity,
+            );
         }
-
-        let mut cur_y = inner_y;
-        self.render_subtree_in_column(box_id, inner_x, inner_w, Some(inner_h), &mut cur_y);
-        (rect.y + rect.h).max(cur_y + pad_b)
+        bottom
     }
 
     pub(super) fn render_subtree_in_column(
@@ -653,41 +693,90 @@ impl Paginator<'_> {
             let bytes = xml.as_bytes();
             let (iw, ih) = measure_svg_intrinsic_size(bytes, &self.usvg_fontdb, (120.0, 60.0));
             let (w, h, y_off) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
+            let frame = RectPt {
+                x: x + (max_w - w) * 0.5,
+                y: *cur_y + y_off,
+                w,
+                h,
+            };
+            let radius_pt = effective_replaced_radius(&b.style);
+            let is_cover = b.style.object_fit == ObjectFit::Cover;
+            let draw_rect = if is_cover {
+                super::types::compute_cover_or_contain_rect(
+                    frame,
+                    iw,
+                    ih,
+                    true,
+                    b.style.object_position(),
+                )
+            } else {
+                frame
+            };
+            let needs_clip = is_cover || radius_pt > 0.05;
+            if needs_clip {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPush {
+                        rect: frame,
+                        radius_pt,
+                    },
+                });
+            }
             self.current.items.push(TaggedDrawItem {
                 tag: SemanticTag::Figure { alt: String::new() },
                 item: DrawItem::Svg {
-                    rect: RectPt {
-                        x: x + (max_w - w) * 0.5,
-                        y: *cur_y + y_off,
-                        w,
-                        h,
-                    },
+                    rect: draw_rect,
                     svg_bytes: bytes.to_vec(),
                 },
             });
+            if needs_clip {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPop,
+                });
+            }
             *cur_y += h + y_off + 4.0;
             return;
         }
         if let BoxKind::Replaced(ReplacedKind::Image { ref src, ref alt }) = b.kind {
             if let Some((decoded, iw, ih)) = decode_data_uri_image(src, &self.usvg_fontdb) {
                 let (w, h, y_off) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
+                let frame = RectPt {
+                    x: x + (max_w - w) * 0.5,
+                    y: *cur_y + y_off,
+                    w,
+                    h,
+                };
+                let radius_pt = effective_replaced_radius(&b.style);
+                let is_cover = b.style.object_fit == ObjectFit::Cover;
+                let draw_rect = if is_cover {
+                    super::types::compute_cover_or_contain_rect(
+                        frame,
+                        iw,
+                        ih,
+                        true,
+                        b.style.object_position(),
+                    )
+                } else {
+                    frame
+                };
+                let needs_clip = is_cover || radius_pt > 0.05;
+                if needs_clip {
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::ClipPush {
+                            rect: frame,
+                            radius_pt,
+                        },
+                    });
+                }
                 let item = match decoded {
                     DecodedDataImage::Svg(bytes) => DrawItem::Svg {
-                        rect: RectPt {
-                            x: x + (max_w - w) * 0.5,
-                            y: *cur_y + y_off,
-                            w,
-                            h,
-                        },
+                        rect: draw_rect,
                         svg_bytes: bytes,
                     },
                     DecodedDataImage::Raster(data, format) => DrawItem::RasterImage {
-                        rect: RectPt {
-                            x: x + (max_w - w) * 0.5,
-                            y: *cur_y + y_off,
-                            w,
-                            h,
-                        },
+                        rect: draw_rect,
                         data,
                         format,
                     },
@@ -696,6 +785,12 @@ impl Paginator<'_> {
                     tag: SemanticTag::Figure { alt: alt.clone() },
                     item,
                 });
+                if needs_clip {
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::ClipPop,
+                    });
+                }
                 *cur_y += h + y_off + 6.0;
                 self.current.has_content = true;
             }
@@ -940,6 +1035,18 @@ pub(super) fn resolved_inner_padding_4(b: &LayoutBox, is_card: bool) -> (f32, f3
     (pad_l, pad_r, pad_t, pad_b)
 }
 
+fn effective_replaced_radius(style: &crate::style::ComputedStyle) -> f32 {
+    if style.border_radii_pt.iter().any(|&r| r > 0.05) {
+        style
+            .border_radii_pt
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+    } else {
+        style.border_radius_pt.max(0.0)
+    }
+}
+
 fn fit_replaced_in_bounds(
     style: &crate::style::ComputedStyle,
     iw: f32,
@@ -959,12 +1066,46 @@ fn fit_replaced_in_bounds(
             None => m,
         }),
         (None, Some(h))
-            if matches!(style.object_fit, ObjectFit::Contain | ObjectFit::ScaleDown) =>
+            if matches!(
+                style.object_fit,
+                ObjectFit::Contain | ObjectFit::ScaleDown | ObjectFit::Cover
+            ) =>
         {
             Some(h)
         }
         (None, _) => None,
     };
+
+    let exp_w = style.inline_size.to_pt(fs, 12.0, Some(max_w));
+    let exp_h = style.block_size.to_pt(fs, 12.0, avail_h);
+    if let (Some(ew), Some(eh)) = (exp_w, exp_h) {
+        let mut w = ew.clamp(1.0, eff_max_w);
+        let mut h = eh.max(1.0);
+        if let Some(mh) = eff_max_h {
+            h = h.min(mh.max(1.0));
+        }
+        if matches!(style.object_fit, ObjectFit::Contain | ObjectFit::ScaleDown) {
+            let s = (w / iw.max(1.0)).min(h / ih.max(1.0));
+            let s = if style.object_fit == ObjectFit::ScaleDown {
+                s.min(1.0)
+            } else {
+                s
+            };
+            w = (iw * s).max(1.0);
+            h = (ih * s).max(1.0);
+        }
+        let y_off = match avail_h {
+            Some(ah)
+                if matches!(style.object_fit, ObjectFit::Contain | ObjectFit::ScaleDown)
+                    && ah > h =>
+            {
+                (ah - h) * 0.5
+            }
+            _ => 0.0,
+        };
+        return (w, h, y_off);
+    }
+
     let mut scale = (eff_max_w / iw.max(1.0)).min(1.0);
     if let Some(mh) = eff_max_h {
         scale = scale.min(mh.max(1.0) / ih.max(1.0));

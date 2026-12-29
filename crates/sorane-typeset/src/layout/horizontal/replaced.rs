@@ -17,8 +17,8 @@ use crate::layout::{
     Paginator,
     types::{
         DecodedImageData, DrawItem, ImageFormat, RectPt, SemanticTag, TaggedDrawItem,
-        decode_image_data_uri, detect_raster_dimensions, emit_math_box, make_rect_item,
-        measure_svg_intrinsic_size, resolve_horizontal_box_bounds,
+        compute_cover_or_contain_rect, decode_image_data_uri, detect_raster_dimensions,
+        emit_math_box, make_rect_item, measure_svg_intrinsic_size, resolve_horizontal_box_bounds,
     },
 };
 
@@ -30,7 +30,13 @@ impl Paginator<'_> {
         indent_pt: f32,
     ) {
         let max_w = (self.effective_content_w() - indent_pt).max(32.0);
-        let max_h = (self.current.content_h() * 0.6).max(32.0);
+        let has_explicit_h = !matches!(b.style.block_size, LengthPercentage::Auto)
+            || b.style.max_block_size.is_some();
+        let max_h = if has_explicit_h {
+            self.current.content_h().max(32.0)
+        } else {
+            (self.current.content_h() * 0.6).max(32.0)
+        };
 
         match kind {
             ReplacedKind::Svg { xml } => {
@@ -311,6 +317,44 @@ impl Paginator<'_> {
         (x_offset, w, h, mt, mb)
     }
 
+    fn effective_replaced_radius(style: &ComputedStyle) -> f32 {
+        if style.border_radii_pt.iter().any(|&r| r > 0.05) {
+            style
+                .border_radii_pt
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max)
+        } else {
+            style.border_radius_pt.max(0.0)
+        }
+    }
+
+    fn compute_replaced_draw_rect(
+        style: &ComputedStyle,
+        frame: RectPt,
+        iw: f32,
+        ih: f32,
+    ) -> (RectPt, bool) {
+        match style.object_fit {
+            ObjectFit::Cover => (
+                compute_cover_or_contain_rect(frame, iw, ih, true, style.object_position()),
+                true,
+            ),
+            ObjectFit::None => {
+                let (px, py) =
+                    crate::layout::types::parse_object_position_frac(style.object_position());
+                let draw = RectPt {
+                    x: frame.x + (frame.w - iw) * px,
+                    y: frame.y + (frame.h - ih) * py,
+                    w: iw.max(1.0),
+                    h: ih.max(1.0),
+                };
+                (draw, true)
+            }
+            _ => (frame, false),
+        }
+    }
+
     pub(super) fn place_svg_bytes(
         &mut self,
         bytes: &[u8],
@@ -332,15 +376,34 @@ impl Paginator<'_> {
         let x = self.current.content_x() + indent_pt + x_off;
         let y = self.current.cursor_y;
         if style.visibility() == crate::style::Visibility::Visible {
+            let frame = RectPt { x, y, w, h };
+            let radius_pt = Self::effective_replaced_radius(style);
+            let (draw_rect, fit_clips) = Self::compute_replaced_draw_rect(style, frame, iw, ih);
+            let needs_clip = fit_clips || radius_pt > 0.05;
+            if needs_clip {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPush {
+                        rect: frame,
+                        radius_pt,
+                    },
+                });
+            }
             self.current.items.push(TaggedDrawItem {
                 tag: SemanticTag::Figure {
                     alt: alt.to_owned(),
                 },
                 item: DrawItem::Svg {
-                    rect: RectPt { x, y, w, h },
+                    rect: draw_rect,
                     svg_bytes: bytes.to_vec(),
                 },
             });
+            if needs_clip {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPop,
+                });
+            }
         }
         self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
         self.current.has_content = true;
@@ -374,16 +437,35 @@ impl Paginator<'_> {
         let x = self.current.content_x() + indent_pt + x_off;
         let y = self.current.cursor_y;
         if style.visibility() == crate::style::Visibility::Visible {
+            let frame = RectPt { x, y, w, h };
+            let radius_pt = Self::effective_replaced_radius(style);
+            let (draw_rect, fit_clips) = Self::compute_replaced_draw_rect(style, frame, iw, ih);
+            let needs_clip = fit_clips || radius_pt > 0.05;
+            if needs_clip {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPush {
+                        rect: frame,
+                        radius_pt,
+                    },
+                });
+            }
             self.current.items.push(TaggedDrawItem {
                 tag: SemanticTag::Figure {
                     alt: alt.to_owned(),
                 },
                 item: DrawItem::RasterImage {
-                    rect: RectPt { x, y, w, h },
+                    rect: draw_rect,
                     data,
                     format,
                 },
             });
+            if needs_clip {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPop,
+                });
+            }
         }
         self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
         self.current.has_content = true;

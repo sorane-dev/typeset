@@ -555,7 +555,9 @@ fn read_bounded_string(path: &Path, max_bytes: usize) -> std::io::Result<String>
 /// asset at [`MAX_LOCAL_IMAGE_BYTES`] and total inlined payload at [`MAX_TOTAL_LOCAL_IMAGE_BYTES`].
 pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Path) -> String {
     let lower = html.to_ascii_lowercase();
-    if !lower.contains("<img") {
+    let has_img = lower.contains("<img");
+    let has_style_url = lower.contains("<style") && lower.contains("url(");
+    if !has_img && !has_style_url {
         return html.to_owned();
     }
     let Ok(eff_root) = std::fs::canonicalize(canon_root) else {
@@ -563,61 +565,96 @@ pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Pat
     };
 
     let mut out = String::with_capacity(html.len());
-    let mut cursor = 0usize;
-    let mut cache: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
-    let mut total_bytes = 0usize;
+    if has_img {
+        let mut cursor = 0usize;
+        let mut cache: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+        let mut total_bytes = 0usize;
 
-    while cursor < html.len() {
-        let rest_lower = &lower[cursor..];
-        let next_comment = rest_lower.find("<!--");
-        let next_img = rest_lower.find("<img");
-        match (next_comment, next_img) {
-            (Some(c_rel), Some(i_rel)) if c_rel < i_rel => {
-                let c_start = cursor + c_rel;
-                let after_open = c_start + 4;
-                if let Some(end_rel) = html[after_open..].find("-->") {
-                    let c_end = after_open + end_rel + 3;
-                    out.push_str(&html[cursor..c_end]);
-                    cursor = c_end;
-                    continue;
-                } else {
+        while cursor < html.len() {
+            let rest_lower = &lower[cursor..];
+            let next_comment = rest_lower.find("<!--");
+            let next_img = rest_lower.find("<img");
+            match (next_comment, next_img) {
+                (Some(c_rel), Some(i_rel)) if c_rel < i_rel => {
+                    let c_start = cursor + c_rel;
+                    let after_open = c_start + 4;
+                    if let Some(end_rel) = html[after_open..].find("-->") {
+                        let c_end = after_open + end_rel + 3;
+                        out.push_str(&html[cursor..c_end]);
+                        cursor = c_end;
+                        continue;
+                    } else {
+                        out.push_str(&html[cursor..]);
+                        break;
+                    }
+                }
+                (_, Some(rel_img)) => {
+                    let img_start = cursor + rel_img;
+                    let after_name = img_start + 4;
+                    let next_b = html.as_bytes().get(after_name).copied();
+                    if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+                        out.push_str(&html[cursor..after_name]);
+                        cursor = after_name;
+                        continue;
+                    }
+                    let Some(tag_end_rel) = find_html_tag_end(&html[after_name..]) else {
+                        out.push_str(&html[cursor..]);
+                        break;
+                    };
+                    let tag_end = after_name + tag_end_rel + 1;
+                    out.push_str(&html[cursor..img_start]);
+                    let rewritten_tag = rewrite_img_src_tag(
+                        &html[img_start..tag_end],
+                        base_dir,
+                        &eff_root,
+                        &mut cache,
+                        &mut total_bytes,
+                    );
+                    out.push_str(&rewritten_tag);
+                    cursor = tag_end;
+                }
+                _ => {
                     out.push_str(&html[cursor..]);
                     break;
                 }
-            }
-            (_, Some(rel_img)) => {
-                let img_start = cursor + rel_img;
-                let after_name = img_start + 4;
-                let next_b = html.as_bytes().get(after_name).copied();
-                if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-                    out.push_str(&html[cursor..after_name]);
-                    cursor = after_name;
-                    continue;
-                }
-                let Some(tag_end_rel) = find_html_tag_end(&html[after_name..]) else {
-                    out.push_str(&html[cursor..]);
-                    break;
-                };
-                let tag_end = after_name + tag_end_rel + 1;
-                out.push_str(&html[cursor..img_start]);
-                let rewritten_tag = rewrite_img_src_tag(
-                    &html[img_start..tag_end],
-                    base_dir,
-                    &eff_root,
-                    &mut cache,
-                    &mut total_bytes,
-                );
-                out.push_str(&rewritten_tag);
-                cursor = tag_end;
-            }
-            _ => {
-                out.push_str(&html[cursor..]);
-                break;
             }
         }
+    } else {
+        out.push_str(html);
     }
 
-    out
+    if !has_style_url {
+        return out;
+    }
+
+    let out_lower = out.to_ascii_lowercase();
+    let mut final_out = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let Some(rel_open) = out_lower[cursor..].find("<style") else {
+            final_out.push_str(&out[cursor..]);
+            break;
+        };
+        let open_start = cursor + rel_open;
+        let Some(gt_rel) = out[open_start..].find('>') else {
+            final_out.push_str(&out[cursor..]);
+            break;
+        };
+        let css_start = open_start + gt_rel + 1;
+        let Some(close_rel) = out_lower[css_start..].find("</style>") else {
+            final_out.push_str(&out[cursor..]);
+            break;
+        };
+        let css_end = css_start + close_rel;
+        final_out.push_str(&out[cursor..css_start]);
+        final_out.push_str(&inline_local_images_in_css(
+            &out[css_start..css_end],
+            base_dir,
+            &eff_root,
+        ));
+        cursor = css_end;
+    }
+    final_out
 }
 
 pub(crate) fn find_html_tag_end(s: &str) -> Option<usize> {
@@ -768,6 +805,119 @@ fn load_local_image_data_uri(
     Some(uri)
 }
 
+/// Safely inline relative local `url(...)` image assets inside a CSS stylesheet as base64
+/// `data:` URIs.
+///
+/// Enforces `canonicalize`-based containment under `canon_root`, skips external/data URIs and
+/// CSS comments, ignores non-image extensions, caches repeated canonical paths, and caps each
+/// asset at [`MAX_LOCAL_IMAGE_BYTES`] and total inlined payload at [`MAX_TOTAL_LOCAL_IMAGE_BYTES`].
+pub fn inline_local_images_in_css(css: &str, base_dir: &Path, canon_root: &Path) -> String {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("url(") {
+        return css.to_owned();
+    }
+    let Ok(eff_root) = std::fs::canonicalize(canon_root) else {
+        return css.to_owned();
+    };
+
+    let mut out = String::with_capacity(css.len());
+    let mut cursor = 0usize;
+    let mut cache: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    let mut total_bytes = 0usize;
+
+    while cursor < css.len() {
+        let rest_lower = &lower[cursor..];
+        let next_comment = rest_lower.find("/*");
+        let next_url = rest_lower.find("url(");
+        match (next_comment, next_url) {
+            (Some(c_rel), Some(u_rel)) if c_rel < u_rel => {
+                let c_start = cursor + c_rel;
+                let after_open = c_start + 2;
+                if let Some(end_rel) = css[after_open..].find("*/") {
+                    let c_end = after_open + end_rel + 2;
+                    out.push_str(&css[cursor..c_end]);
+                    cursor = c_end;
+                } else {
+                    out.push_str(&css[cursor..]);
+                    break;
+                }
+            }
+            (_, Some(u_rel)) => {
+                let url_start = cursor + u_rel;
+                let prev_is_ident =
+                    url_start > 0 && css.as_bytes()[url_start - 1].is_ascii_alphanumeric();
+                if prev_is_ident {
+                    out.push_str(&css[cursor..url_start + 4]);
+                    cursor = url_start + 4;
+                    continue;
+                }
+                let inner_start = url_start + 4;
+                let Some(close_rel) = find_css_url_close(&css[inner_start..]) else {
+                    out.push_str(&css[cursor..]);
+                    break;
+                };
+                let close_idx = inner_start + close_rel;
+                let raw_inner = css[inner_start..close_idx].trim();
+                let unquoted = raw_inner
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        raw_inner
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+                    .unwrap_or(raw_inner)
+                    .trim();
+
+                out.push_str(&css[cursor..url_start]);
+                if let Some(data_uri) = load_local_image_data_uri(
+                    unquoted,
+                    base_dir,
+                    &eff_root,
+                    &mut cache,
+                    &mut total_bytes,
+                ) {
+                    out.push_str("url(\"");
+                    out.push_str(&data_uri);
+                    out.push_str("\")");
+                } else {
+                    out.push_str(&css[url_start..=close_idx]);
+                }
+                cursor = close_idx + 1;
+            }
+            _ => {
+                out.push_str(&css[cursor..]);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn find_css_url_close(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b')' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Recursively resolve local CSS `@import` rules from `css_path`, confined to `canon_root`.
 pub fn resolve_css_imports_from_file(
     css_path: &Path,
@@ -822,12 +972,13 @@ fn resolve_css_imports_inner(
     depth: usize,
     visited: &mut BTreeSet<PathBuf>,
 ) -> String {
+    let inlined_self = inline_local_images_in_css(css_text, base_dir, canon_root);
     if depth >= MAX_CSS_IMPORT_DEPTH {
-        return css_text.to_owned();
+        return inlined_self;
     }
-    let imports = parse_stylesheet(css_text).imports;
+    let imports = parse_stylesheet(&inlined_self).imports;
     if imports.is_empty() {
-        return css_text.to_owned();
+        return inlined_self;
     }
     let mut expanded = String::new();
     for imp in imports {
@@ -858,7 +1009,7 @@ fn resolve_css_imports_inner(
             }
         }
     }
-    expanded.push_str(css_text);
+    expanded.push_str(&inlined_self);
     expanded
 }
 

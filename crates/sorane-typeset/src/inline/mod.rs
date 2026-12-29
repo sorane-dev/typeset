@@ -403,15 +403,9 @@ fn resolve_last_line_align(align: TextAlign, align_last: TextAlignLast) -> TextA
     }
 }
 
-fn is_space_glyph(run: &PositionedRun, glyph: &ShapedGlyph) -> bool {
-    let idx = glyph.cluster as usize;
-    run.text
-        .get(idx..)
-        .and_then(|s| s.chars().next())
-        .is_some_and(|ch| ch == ' ')
-}
-
-/// Distribute horizontal slack across ASCII word spaces (Latin) or inter-glyph gaps (CJK).
+/// Distribute horizontal slack across ASCII word spaces (Latin), inter-glyph gaps (CJK),
+/// or a weighted blend of both on mixed CJK/Latin lines so a single ASCII space never absorbs
+/// all line slack.
 fn justify_line_runs(runs: &mut [PositionedRun], max_inline_pt: f32, force_justify: bool) -> f32 {
     let width: f32 = runs.iter().map(|r| r.advance_pt).sum();
     let slack = max_inline_pt - width;
@@ -429,32 +423,78 @@ fn justify_line_runs(runs: &mut [PositionedRun], max_inline_pt: f32, force_justi
         return width;
     }
 
-    // Count non-final ASCII space glyphs (skipping atomic inline math/ruby runs).
-    let mut seen = 0usize;
+    // Collect non-final ASCII space glyphs and per-glyph characters (skipping atomic inline math/ruby).
+    let mut glyph_meta: Vec<(usize, usize, Option<char>)> = Vec::with_capacity(total_glyphs);
     let mut space_positions = Vec::new();
+    let mut fs_sum = 0.0_f32;
+    let mut fs_count = 0usize;
     for (ri, run) in runs.iter().enumerate() {
         if run.inline_math.is_some() || run.inline_ruby.is_some() {
             continue;
         }
+        fs_sum += run.font_size_pt;
+        fs_count += 1;
         for (gi, glyph) in run.glyphs.iter().enumerate() {
-            let is_last = seen + 1 == total_glyphs;
-            if !is_last && is_space_glyph(run, glyph) {
+            let ch = run
+                .text
+                .get(glyph.cluster as usize..)
+                .and_then(|s| s.chars().next());
+            let is_last = glyph_meta.len() + 1 == total_glyphs;
+            if !is_last && ch == Some(' ') {
                 space_positions.push((ri, gi));
             }
-            seen += 1;
+            glyph_meta.push((ri, gi, ch));
         }
     }
 
+    let offsets = crate::ja::justification_offsets(
+        runs.iter()
+            .filter(|r| r.inline_math.is_none() && r.inline_ruby.is_none())
+            .map(|r| (r.text.as_str(), r.glyphs.as_slice())),
+    );
+
     if !space_positions.is_empty() {
-        let extra = slack / space_positions.len() as f32;
-        for (ri, gi) in space_positions {
-            runs[ri].glyphs[gi].x_advance_pt += extra;
-            runs[ri].advance_pt += extra;
+        let mut cjk_gaps = Vec::new();
+        for idx in 0..total_glyphs.saturating_sub(1) {
+            if offsets[idx + 1] > offsets[idx] {
+                let (ri, gi, cur_ch) = glyph_meta[idx];
+                let next_ch = glyph_meta[idx + 1].2;
+                let touches_space = cur_ch == Some(' ') || next_ch == Some(' ');
+                let touches_non_ascii =
+                    cur_ch.is_some_and(|c| !c.is_ascii()) || next_ch.is_some_and(|c| !c.is_ascii());
+                if !touches_space && touches_non_ascii {
+                    cjk_gaps.push((ri, gi));
+                }
+            }
+        }
+
+        if !cjk_gaps.is_empty() {
+            let avg_fs = if fs_count > 0 {
+                fs_sum / fs_count as f32
+            } else {
+                10.0
+            };
+            let max_space_add = (avg_fs * 0.25).max(2.2);
+            let total_weight = (space_positions.len() as f32) * 2.0 + (cjk_gaps.len() as f32);
+            let space_add = ((slack * 2.0) / total_weight).min(max_space_add);
+            let rem_slack = (slack - space_add * space_positions.len() as f32).max(0.0);
+            let cjk_add = rem_slack / cjk_gaps.len() as f32;
+            for (ri, gi) in space_positions {
+                runs[ri].glyphs[gi].x_advance_pt += space_add;
+                runs[ri].advance_pt += space_add;
+            }
+            for (ri, gi) in cjk_gaps {
+                runs[ri].glyphs[gi].x_advance_pt += cjk_add;
+                runs[ri].advance_pt += cjk_add;
+            }
+        } else {
+            let extra = slack / space_positions.len() as f32;
+            for (ri, gi) in space_positions {
+                runs[ri].glyphs[gi].x_advance_pt += extra;
+                runs[ri].advance_pt += extra;
+            }
         }
     } else {
-        let offsets = crate::ja::justification_offsets(
-            runs.iter().map(|r| (r.text.as_str(), r.glyphs.as_slice())),
-        );
         let gaps = offsets[total_glyphs];
         if gaps > 0 && total_glyphs >= 3 {
             let extra = slack / gaps as f32;

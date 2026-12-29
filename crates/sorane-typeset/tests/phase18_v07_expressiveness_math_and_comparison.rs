@@ -285,23 +285,16 @@ fn v07_border_styles_per_corner_radius_and_background_images() {
         "per-corner border-radius must emit a cubic Bezier DrawItem::Path"
     );
 
-    // Linear gradient must emit interpolated filled strips.
-    let fill_rect_count = items
-        .iter()
-        .filter(|i| {
-            matches!(
-                i.item,
-                DrawItem::Rect {
-                    fill: Some(_),
-                    stroke: None,
-                    ..
-                }
-            )
-        })
-        .count();
+    // Linear gradient must emit a native PDF LinearGradient shading with >= 2 stops.
+    let has_linear_gradient = items.iter().any(|i| {
+        matches!(
+            &i.item,
+            DrawItem::LinearGradient { stops, .. } if stops.len() >= 2
+        )
+    });
     assert!(
-        fill_rect_count >= 16,
-        "linear-gradient must emit >= 16 interpolated fill strips, got {fill_rect_count}"
+        has_linear_gradient,
+        "linear-gradient must emit DrawItem::LinearGradient with >= 2 stops"
     );
 
     // Data-URI SVG background must emit a DrawItem::Svg.

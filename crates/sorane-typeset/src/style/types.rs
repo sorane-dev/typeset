@@ -1166,6 +1166,44 @@ impl ComputedStyle {
             .map(|v| v.clamp(0.01, 100.0))
     }
 
+    /// Return the resolved `background-size` declaration value, if explicitly set.
+    pub fn background_size(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-background-size")
+            .map(String::as_str)
+    }
+
+    /// Return the resolved `background-position` declaration value, if explicitly set.
+    pub fn background_position(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-background-position")
+            .map(String::as_str)
+    }
+
+    /// Return the resolved `object-position` declaration value, if explicitly set.
+    pub fn object_position(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-object-position")
+            .map(String::as_str)
+    }
+
+    /// Return the resolved element `opacity` clamped to `[0.0, 1.0]` (defaults to `1.0`).
+    pub fn opacity(&self) -> f32 {
+        self.custom_properties
+            .get("--sorane-local-opacity")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Return the resolved integer `z-index`, if explicitly set.
+    pub fn z_index(&self) -> Option<i32> {
+        self.custom_properties
+            .get("--sorane-local-z-index")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+    }
+
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
         if let Some(raw) = self.custom_properties.get("--sorane-quotes") {

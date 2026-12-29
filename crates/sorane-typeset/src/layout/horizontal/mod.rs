@@ -22,8 +22,8 @@ use super::{
     MAX_PAGES, Paginator,
     types::{
         ActiveContainerAxis, ContainerChromeSpec, DrawItem, OutlineEntry, PreparedFootnote, RectPt,
-        SemanticTag, TaggedDrawItem, collect_plain_text, make_box_chrome_items, make_rect_item,
-        push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
+        SemanticTag, TaggedDrawItem, collect_plain_text, make_box_chrome_items_with_bg,
+        make_rect_item, push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
         resolve_line_height_mult,
     },
 };
@@ -37,6 +37,65 @@ impl Paginator<'_> {
         self.current.cursor_y += line.line_height_pt;
         self.current.has_content = true;
         self.current.mark_col_progress();
+    }
+
+    /// Estimate the vertical height (`pt`) required to keep a heading or `break-after: avoid`
+    /// block visually attached to its next visible sibling (chained headings, tables, figures,
+    /// code blocks, or body paragraphs honoring `orphans`).
+    pub(super) fn estimate_following_keep_height(&self, box_id: BoxId, depth: usize) -> f32 {
+        let cap = (self.current.content_h() * 0.45).max(36.0);
+        if depth >= 3 {
+            return 28.0_f32.min(cap);
+        }
+        let next_id = self.tree.boxes.iter().find_map(|parent| {
+            let pos = parent.children.iter().position(|&cid| cid == box_id)?;
+            parent.children[pos + 1..].iter().copied().find(|&cid| {
+                let c = self.tree.get(cid);
+                match &c.kind {
+                    BoxKind::Text(t) => !t.trim().is_empty(),
+                    BoxKind::Footnote | BoxKind::Sidenote => false,
+                    _ => true,
+                }
+            })
+        });
+        let Some(next_id) = next_id else {
+            return 28.0_f32.min(cap);
+        };
+        let next = self.tree.get(next_id);
+        let next_fs = next.style.font_size_pt.clamp(6.0, 48.0);
+        let next_lh = resolve_line_height_mult(next.style.line_height.as_deref(), next_fs, 1.5);
+        let next_mt = next
+            .style
+            .margin
+            .block_start
+            .to_pt(next_fs, 12.0, None)
+            .unwrap_or(0.0)
+            .clamp(0.0, 48.0);
+        let next_mb = next
+            .style
+            .margin
+            .block_end
+            .to_pt(next_fs, 12.0, None)
+            .unwrap_or(4.0)
+            .clamp(0.0, 36.0);
+        let next_tag = next.tag.as_deref().unwrap_or("");
+
+        let est = if matches!(next_tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            || next.style.break_after == crate::style::BreakValue::Avoid
+        {
+            let h_self = next_mt + next_fs * 1.45 + next_mb;
+            h_self + self.estimate_following_keep_height(next_id, depth + 1)
+        } else if matches!(next.kind, BoxKind::Table) {
+            next_mt + 76.0
+        } else if matches!(next.kind, BoxKind::Replaced(_)) || next_tag == "figure" {
+            next_mt + 96.0
+        } else if next_tag == "pre" {
+            next_mt + 56.0
+        } else {
+            let orphan_lines = f32::from(next.style.orphans.clamp(2, 4));
+            next_mt + (orphan_lines * next_fs * next_lh).max(28.0)
+        };
+        est.clamp(28.0, cap)
     }
 
     pub(super) fn layout_heading(&mut self, b: &LayoutBox, level: u8, indent_pt: f32) {
@@ -164,8 +223,19 @@ impl Paginator<'_> {
         } else {
             0.0
         };
-        // Keep heading with at least ~28pt of following body text.
-        if self.current.has_content && self.current.remaining_h() < top_gap + block_h + 28.0 {
+        let default_bottom: f32 = if level == 1 { 6.0 } else { 3.0 };
+        let est_bottom_gap = b
+            .style
+            .margin
+            .block_end
+            .to_pt(font_size, 12.0, None)
+            .map(|m| m.min(default_bottom.max(m * 0.5)))
+            .unwrap_or(default_bottom)
+            .clamp(0.0, 48.0);
+        let follow_h = self.estimate_following_keep_height(b.id, 0);
+        let needed_h =
+            (top_gap + block_h + est_bottom_gap + follow_h).min(self.current.content_h() * 0.85);
+        if self.current.has_content && self.current.remaining_h() < needed_h {
             self.advance_column_or_page();
         } else {
             self.current.cursor_y += top_gap;
@@ -196,7 +266,7 @@ impl Paginator<'_> {
             } else {
                 [b.style.border_radius_pt; 4]
             };
-            for item in make_box_chrome_items(
+            for item in make_box_chrome_items_with_bg(
                 RectPt {
                     x: box_x,
                     y: box_top_y,
@@ -206,6 +276,8 @@ impl Paginator<'_> {
                 radii,
                 bg_fill,
                 b.style.background_image.as_deref(),
+                b.style.background_size(),
+                b.style.background_position(),
                 None,
                 b.style.border_style,
             ) {
@@ -537,12 +609,12 @@ impl Paginator<'_> {
             self.current.cursor_y += mt;
         }
         let total_h: f32 = lines.iter().map(|l| l.line_height_pt).sum();
-        let min_follow_h = mb + 38.0;
-        if keep_with_next
-            && self.current.has_content
-            && self.current.remaining_h() < total_h + min_follow_h
-        {
-            self.advance_column_or_page();
+        if keep_with_next && self.current.has_content {
+            let follow_h = self.estimate_following_keep_height(b.id, 0);
+            let needed_h = (total_h + mb + follow_h).min(self.current.content_h() * 0.85);
+            if self.current.remaining_h() < needed_h {
+                self.advance_column_or_page();
+            }
         }
         self.update_anchor(b);
         if let Some(fill) = bg_fill {
@@ -1017,6 +1089,8 @@ impl Paginator<'_> {
             ContainerChromeSpec {
                 fill: Some(fill),
                 background_image: b.style.background_image.clone(),
+                background_size: b.style.background_size().map(str::to_owned),
+                background_position: b.style.background_position().map(str::to_owned),
                 stroke: Some((stroke_color, stroke_w)),
                 border_style: b.style.border_style,
                 accent_bar: None,
@@ -1171,6 +1245,8 @@ impl Paginator<'_> {
                 ContainerChromeSpec {
                     fill: Some(bg_fill),
                     background_image: b.style.background_image.clone(),
+                    background_size: b.style.background_size().map(str::to_owned),
+                    background_position: b.style.background_position().map(str::to_owned),
                     stroke: outer_stroke,
                     border_style: b.style.border_style,
                     accent_bar: Some((bar_color, bar_w)),
@@ -1294,6 +1370,9 @@ impl Paginator<'_> {
         });
 
         let draw_start_y = self.current.cursor_y;
+        let opacity = b.style.opacity();
+        let item_start_idx = self.current.items.len();
+        let start_page_count = self.completed.len();
         let saved_right = self.right_inset_pt;
         self.right_inset_pt = saved_right.max(box_right_offset + pad_right);
         let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
@@ -1302,6 +1381,8 @@ impl Paginator<'_> {
                 ContainerChromeSpec {
                     fill,
                     background_image: b.style.background_image.clone(),
+                    background_size: b.style.background_size().map(str::to_owned),
+                    background_position: b.style.background_position().map(str::to_owned),
                     stroke,
                     border_style: b.style.border_style,
                     accent_bar,
@@ -1324,10 +1405,26 @@ impl Paginator<'_> {
             self.layout_box(cid, inner_indent);
         }
         self.current.cursor_y += pad_bot;
-        if let Some(ar) = b.style.aspect_ratio()
+        let content_h = self.current.content_h();
+        let explicit_or_min_h = b
+            .style
+            .block_size
+            .to_pt(fs, 12.0, Some(content_h))
+            .or_else(|| {
+                b.style
+                    .min_block_size
+                    .and_then(|m| m.to_pt(fs, 12.0, Some(content_h)))
+            });
+        if let Some(target_h) = explicit_or_min_h.filter(|h| h.is_finite() && *h > 0.0) {
+            let target_y = draw_start_y + target_h.clamp(1.0, content_h);
+            if self.current.cursor_y < target_y {
+                self.current.cursor_y = target_y;
+                self.current.has_content = true;
+            }
+        } else if let Some(ar) = b.style.aspect_ratio()
             && b.style.block_size == crate::css::values::LengthPercentage::Auto
         {
-            let min_h = (box_w / ar).clamp(1.0, self.current.content_h());
+            let min_h = (box_w / ar).clamp(1.0, content_h);
             let target_y = draw_start_y + min_h;
             if self.current.cursor_y < target_y {
                 self.current.cursor_y = target_y;
@@ -1336,6 +1433,15 @@ impl Paginator<'_> {
         }
         if is_visible {
             self.pop_container_frame();
+        }
+        if opacity < 0.999
+            && self.completed.len() == start_page_count
+            && item_start_idx < self.current.items.len()
+        {
+            super::types::apply_opacity_to_draw_items(
+                &mut self.current.items[item_start_idx..],
+                opacity,
+            );
         }
         self.right_inset_pt = saved_right;
 

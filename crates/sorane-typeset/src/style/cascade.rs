@@ -1193,6 +1193,36 @@ fn apply_property(
                 _ => ObjectFit::Fill,
             };
         }
+        "object-position" => {
+            if !trimmed.is_empty() {
+                style.custom_properties.insert(
+                    "--sorane-local-object-position".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
+        }
+        "opacity" => {
+            let parsed = if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f32>().ok().map(|p| p / 100.0)
+            } else {
+                trimmed.parse::<f32>().ok()
+            };
+            if let Some(v) = parsed.filter(|v| v.is_finite()) {
+                let clamped = v.clamp(0.0, 1.0);
+                style
+                    .custom_properties
+                    .insert("--sorane-local-opacity".to_owned(), format!("{clamped:.4}"));
+            }
+        }
+        "z-index" => {
+            if trimmed.eq_ignore_ascii_case("auto") {
+                style.custom_properties.remove("--sorane-local-z-index");
+            } else if let Ok(z) = trimmed.parse::<i32>() {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-z-index".to_owned(), z.to_string());
+            }
+        }
         "color" => style.color = Some(trimmed.to_owned()),
 
         // Logical & physical sizing normalized to logical axes using resolved `wm`
@@ -1596,6 +1626,22 @@ fn apply_property(
             let lower = trimmed.to_ascii_lowercase();
             style.background_image =
                 (!matches!(lower.as_str(), "none" | "")).then(|| trimmed.to_owned());
+        }
+        "background-size" => {
+            if !trimmed.is_empty() {
+                style.custom_properties.insert(
+                    "--sorane-local-background-size".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
+        }
+        "background-position" => {
+            if !trimmed.is_empty() {
+                style.custom_properties.insert(
+                    "--sorane-local-background-position".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
         }
         "background" => {
             let lower = trimmed.to_ascii_lowercase();

@@ -348,6 +348,8 @@ impl Paginator<'_> {
             super::types::ContainerChromeSpec {
                 fill: Some(bg_fill),
                 background_image: b.style.background_image.clone(),
+                background_size: b.style.background_size().map(str::to_owned),
+                background_position: b.style.background_position().map(str::to_owned),
                 stroke: None,
                 border_style: b.style.border_style,
                 accent_bar: Some((bar_color, bar_w)),

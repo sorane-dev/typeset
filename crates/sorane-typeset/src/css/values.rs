@@ -30,6 +30,10 @@ pub enum LengthPercentage {
     Ch(f32),
     /// Percentage relative to the containing block axis or font-size.
     Percent(f32),
+    /// Viewport / page width percentage (`1vw = 1%` of page/containing width).
+    Vw(f32),
+    /// Viewport / page height percentage (`1vh = 1%` of page/containing height).
+    Vh(f32),
     /// Unitless zero (`0`).
     Zero,
     /// Keyword `auto`.
@@ -54,7 +58,9 @@ impl LengthPercentage {
             Self::Em(v) => Some(v * font_size_pt),
             Self::Rem(v) => Some(v * root_font_size_pt),
             Self::Ch(v) => Some(v * font_size_pt * 0.5),
-            Self::Percent(v) => percent_basis_pt.map(|basis| basis * (v / 100.0)),
+            Self::Percent(v) | Self::Vw(v) | Self::Vh(v) => {
+                percent_basis_pt.map(|basis| basis * (v / 100.0))
+            }
             Self::Zero => Some(0.0),
             Self::Auto => None,
         }
@@ -97,6 +103,8 @@ fn parse_length_token(parser: &mut Parser<'_>) -> Option<LengthPercentage> {
                 "em" => Some(LengthPercentage::Em(v)),
                 "rem" => Some(LengthPercentage::Rem(v)),
                 "ch" => Some(LengthPercentage::Ch(v)),
+                "vw" => Some(LengthPercentage::Vw(v)),
+                "vh" => Some(LengthPercentage::Vh(v)),
                 _ => None,
             }
         }

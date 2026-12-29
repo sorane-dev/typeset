@@ -31,7 +31,7 @@ use krilla::{
     num::NormalizedF32,
     outline::{Outline, OutlineNode},
     page::PageSettings,
-    paint::{Fill, FillRule, LineCap, LineJoin, Stroke},
+    paint::{Fill, FillRule, LineCap, LineJoin, LinearGradient, SpreadMethod, Stop, Stroke},
     surface::Surface,
     tagging::{
         Artifact, ArtifactType, ContentTag, Identifier, ListNumbering, TableHeaderScope, Tag,
@@ -1119,12 +1119,38 @@ pub fn render_pdf_with_metadata(
         let mut page = doc.start_page_with(page_settings);
         let mut surface = page.surface();
         let mut page_links: Vec<(Rect, Target, String)> = Vec::new();
+        let mut clip_stack: Vec<bool> = Vec::new();
 
         if offset > 0.0 {
             surface.push_transform(&Transform::from_translate(offset, offset));
         }
 
         for tagged in &page_frag.items {
+            // Handle graphics-state clipping outside Tagged PDF marked-content sequences so
+            // `q`/`Q` never cross `BDC`/`EMC` boundaries.
+            match &tagged.item {
+                DrawItem::ClipPush { rect, radius_pt } => {
+                    let mut pushed = false;
+                    if rect.w > 0.0 && rect.h > 0.0 {
+                        let mut pb = PathBuilder::new();
+                        push_rounded_rect_path(&mut pb, *rect, *radius_pt);
+                        if let Some(path) = pb.finish() {
+                            surface.push_clip_path(&path, &FillRule::NonZero);
+                            pushed = true;
+                        }
+                    }
+                    clip_stack.push(pushed);
+                    continue;
+                }
+                DrawItem::ClipPop => {
+                    if clip_stack.pop() == Some(true) {
+                        surface.pop();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
             if let SemanticTag::TableFooterBackground { table, row } = tagged.tag {
                 table_footer_rows.insert((table, row));
                 if matches!(tagged.item, DrawItem::Rect { rect, .. } if rect.w <= 0.0 || rect.h <= 0.0)
@@ -1407,6 +1433,57 @@ pub fn render_pdf_with_metadata(
                         surface.pop();
                     }
                 }
+                DrawItem::LinearGradient {
+                    rect,
+                    radius_pt,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    stops,
+                } => {
+                    if rect.w > 0.0
+                        && rect.h > 0.0
+                        && stops.len() >= 2
+                        && x1.is_finite()
+                        && y1.is_finite()
+                        && x2.is_finite()
+                        && y2.is_finite()
+                    {
+                        let mut pb = PathBuilder::new();
+                        push_rounded_rect_path(&mut pb, *rect, *radius_pt);
+                        if let Some(path) = pb.finish() {
+                            let krilla_stops: Vec<Stop> = stops
+                                .iter()
+                                .map(|s| Stop {
+                                    offset: NormalizedF32::new(s.offset.clamp(0.0, 1.0))
+                                        .unwrap_or(NormalizedF32::ZERO),
+                                    color: rgb::Color::new(s.color.r, s.color.g, s.color.b).into(),
+                                    opacity: NormalizedF32::new(f32::from(s.color.a) / 255.0)
+                                        .unwrap_or(NormalizedF32::ONE),
+                                })
+                                .collect();
+                            let grad = LinearGradient {
+                                x1: *x1,
+                                y1: *y1,
+                                x2: *x2,
+                                y2: *y2,
+                                transform: Transform::identity(),
+                                spread_method: SpreadMethod::Pad,
+                                stops: krilla_stops,
+                                anti_alias: true,
+                            };
+                            surface.set_fill(Some(Fill {
+                                paint: grad.into(),
+                                opacity: NormalizedF32::ONE,
+                                rule: FillRule::NonZero,
+                            }));
+                            surface.set_stroke(None);
+                            surface.draw_path(&path);
+                        }
+                    }
+                }
+                DrawItem::ClipPush { .. } | DrawItem::ClipPop => {}
             }
 
             if effective_tagged {
@@ -1480,6 +1557,12 @@ pub fn render_pdf_with_metadata(
                         doc_group.push(group);
                     }
                 }
+            }
+        }
+
+        while let Some(pushed) = clip_stack.pop() {
+            if pushed {
+                surface.pop();
             }
         }
 

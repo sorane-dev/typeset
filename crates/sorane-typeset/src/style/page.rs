@@ -169,8 +169,17 @@ pub struct ResolvedPageMaster {
     pub bleed_pt: f32,
     /// Commercial print crop/registration mark flags.
     pub marks: PageMarks,
-    /// Optional `@page` background image (e.g. Base64 SVG watermark URI).
+    /// Optional `@page` background image (e.g. Base64 SVG watermark URI, raster image, or `linear-gradient(...)`).
     pub background_image: Option<String>,
+    /// Optional `@page` solid background color (`background-color` or `background` shorthand).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    /// Optional `@page` `background-size` (e.g. `cover`, `contain`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_size: Option<String>,
+    /// Optional `@page` `background-position` (e.g. `center`, `top left`, `50% 30%`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_position: Option<String>,
     /// Active margin boxes keyed deterministically by [`MarginBoxType`].
     pub margin_boxes: BTreeMap<MarginBoxType, ResolvedMarginBox>,
     /// Resolved `@footnote` area declarations, if any rule declared one.
@@ -346,6 +355,9 @@ impl PageMasterSet {
             left: default_h,
         };
         let mut background_image = None;
+        let mut background_color = None;
+        let mut background_size = None;
+        let mut background_position = None;
         let mut bleed_pt = 0.0_f32;
         let mut bleed_auto = false;
         let mut marks = PageMarks::default();
@@ -453,12 +465,62 @@ impl PageMasterSet {
                         }
                         marks = next;
                     }
+                    "background-color" => {
+                        let v = val.trim();
+                        if v.is_empty()
+                            || v.eq_ignore_ascii_case("none")
+                            || v.eq_ignore_ascii_case("transparent")
+                        {
+                            background_color = None;
+                        } else {
+                            background_color = Some(v.to_owned());
+                        }
+                    }
                     "background-image" => {
                         let v = val.trim();
-                        if v.eq_ignore_ascii_case("none") {
+                        if v.is_empty() || v.eq_ignore_ascii_case("none") {
                             background_image = None;
                         } else {
                             background_image = Some(v.to_owned());
+                        }
+                    }
+                    "background-size" => {
+                        let v = val.trim();
+                        if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+                            background_size = None;
+                        } else {
+                            background_size = Some(v.to_owned());
+                        }
+                    }
+                    "background-position" => {
+                        let v = val.trim();
+                        if v.is_empty() {
+                            background_position = None;
+                        } else {
+                            background_position = Some(v.to_owned());
+                        }
+                    }
+                    "background" => {
+                        let v = val.trim();
+                        let lower = v.to_ascii_lowercase();
+                        if v.is_empty() || matches!(lower.as_str(), "none" | "transparent") {
+                            background_color = None;
+                            background_image = None;
+                        } else {
+                            let has_img =
+                                lower.contains("linear-gradient(") || lower.contains("url(");
+                            if has_img {
+                                background_image = Some(v.to_owned());
+                            } else {
+                                background_image = None;
+                            }
+                            if !lower.starts_with("linear-gradient(")
+                                && let Some(col) = extract_color_token(v)
+                            {
+                                background_color = Some(col);
+                            } else if !has_img {
+                                background_color = Some(v.to_owned());
+                            }
                         }
                     }
                     _ => {}
@@ -519,6 +581,9 @@ impl PageMasterSet {
             bleed_pt,
             marks,
             background_image,
+            background_color,
+            background_size,
+            background_position,
             margin_boxes,
             footnote_area,
         }

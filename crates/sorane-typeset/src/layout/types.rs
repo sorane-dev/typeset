@@ -263,6 +263,41 @@ pub enum DrawItem {
         /// Source bitmap format.
         format: ImageFormat,
     },
+    /// Smooth PDF native linear gradient shading filling a (possibly rounded) rectangle.
+    LinearGradient {
+        /// Target bounding box (`pt`).
+        rect: RectPt,
+        /// Uniform corner radius (`pt`), clamped to `min(w, h) / 2`.
+        radius_pt: f32,
+        /// Gradient line start X (`pt`).
+        x1: f32,
+        /// Gradient line start Y (`pt`).
+        y1: f32,
+        /// Gradient line end X (`pt`).
+        x2: f32,
+        /// Gradient line end Y (`pt`).
+        y2: f32,
+        /// Ordered normalized color stops (`offset` in `0.0..=1.0`).
+        stops: Vec<GradientStop>,
+    },
+    /// Push a rectangular (or rounded-rectangle) clipping path onto the PDF graphics state stack.
+    ClipPush {
+        /// Clipping rectangle bounds (`pt`).
+        rect: RectPt,
+        /// Uniform corner radius (`pt`), clamped to `min(w, h) / 2`.
+        radius_pt: f32,
+    },
+    /// Pop the most recently pushed [`DrawItem::ClipPush`] clipping path.
+    ClipPop,
+}
+
+/// A single color stop in a [`DrawItem::LinearGradient`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct GradientStop {
+    /// Normalized position along the gradient line (`0.0..=1.0`).
+    pub offset: f32,
+    /// Stop color in sRGBA.
+    pub color: ColorRgba,
 }
 
 /// A [`DrawItem`] paired with its PDF [`SemanticTag`].
@@ -521,6 +556,8 @@ pub(super) struct PreparedPageFloat {
 pub(super) struct ContainerChromeSpec {
     pub(super) fill: Option<PaintColor>,
     pub(super) background_image: Option<String>,
+    pub(super) background_size: Option<String>,
+    pub(super) background_position: Option<String>,
     pub(super) stroke: Option<(PaintColor, f32)>,
     pub(super) border_style: crate::style::BorderStyle,
     pub(super) accent_bar: Option<(PaintColor, f32)>,
@@ -632,10 +669,27 @@ pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32
             DrawItem::Rect { rect, .. }
             | DrawItem::RoundedRect { rect, .. }
             | DrawItem::Svg { rect, .. }
-            | DrawItem::RasterImage { rect, .. } => {
+            | DrawItem::RasterImage { rect, .. }
+            | DrawItem::ClipPush { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
+            DrawItem::LinearGradient {
+                rect,
+                x1,
+                y1,
+                x2,
+                y2,
+                ..
+            } => {
+                rect.x += dx;
+                rect.y += dy;
+                *x1 += dx;
+                *y1 += dy;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            DrawItem::ClipPop => {}
             DrawItem::Line { x1, y1, x2, y2, .. } => {
                 *x1 += dx;
                 *y1 += dy;
@@ -672,6 +726,54 @@ pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32
                 *x += dx;
                 *baseline_y += dy;
             }
+        }
+    }
+}
+
+fn scale_paint_alpha(paint: &mut PaintColor, opacity: f32) {
+    match paint {
+        PaintColor::Rgba(c) => {
+            c.a = (f32::from(c.a) * opacity).round().clamp(0.0, 255.0) as u8;
+        }
+        PaintColor::Cmyk { a, .. } => {
+            *a = (f32::from(*a) * opacity).round().clamp(0.0, 255.0) as u8;
+        }
+        PaintColor::Spot { fallback, .. } => {
+            fallback.a = (f32::from(fallback.a) * opacity).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Multiply alpha channels across all emitted vector/text primitives by `opacity` (`0.0..=1.0`).
+pub(super) fn apply_opacity_to_draw_items(items: &mut [TaggedDrawItem], opacity: f32) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op >= 0.999 {
+        return;
+    }
+    for ti in items {
+        match &mut ti.item {
+            DrawItem::Rect { fill, stroke, .. }
+            | DrawItem::RoundedRect { fill, stroke, .. }
+            | DrawItem::Path { fill, stroke, .. } => {
+                if let Some(f) = fill {
+                    scale_paint_alpha(f, op);
+                }
+                if let Some((s, _)) = stroke {
+                    scale_paint_alpha(s, op);
+                }
+            }
+            DrawItem::Line { color, .. } | DrawItem::TextRun { color, .. } => {
+                scale_paint_alpha(color, op);
+            }
+            DrawItem::LinearGradient { stops, .. } => {
+                for stop in stops {
+                    stop.color.a = (f32::from(stop.color.a) * op).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            DrawItem::Svg { .. }
+            | DrawItem::RasterImage { .. }
+            | DrawItem::ClipPush { .. }
+            | DrawItem::ClipPop => {}
         }
     }
 }
@@ -1341,13 +1443,37 @@ fn make_per_corner_rounded_path(
     }
 }
 
-/// Emit deterministic box background, `background-image` (`linear-gradient(...)` or `url(data:...)`),
-/// per-corner rounded rectangles, and styled (`solid`/`dashed`/`dotted`/`double`) borders.
+/// Emit deterministic box background, `background-image` (multi-layer `linear-gradient(...)` and/or
+/// `url(data:...)`), per-corner rounded rectangles, and styled (`solid`/`dashed`/`dotted`/`double`) borders.
 pub(super) fn make_box_chrome_items(
     rect: RectPt,
     radii_pt: [f32; 4],
     fill: Option<PaintColor>,
     background_image: Option<&str>,
+    stroke: Option<(PaintColor, f32)>,
+    border_style: crate::style::BorderStyle,
+) -> Vec<DrawItem> {
+    make_box_chrome_items_with_bg(
+        rect,
+        radii_pt,
+        fill,
+        background_image,
+        None,
+        None,
+        stroke,
+        border_style,
+    )
+}
+
+/// Extended box chrome emitter supporting `background-size` and `background-position`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_box_chrome_items_with_bg(
+    rect: RectPt,
+    radii_pt: [f32; 4],
+    fill: Option<PaintColor>,
+    background_image: Option<&str>,
+    background_size: Option<&str>,
+    background_position: Option<&str>,
     stroke: Option<(PaintColor, f32)>,
     border_style: crate::style::BorderStyle,
 ) -> Vec<DrawItem> {
@@ -1358,6 +1484,11 @@ pub(super) fn make_box_chrome_items(
         && (radii_pt[1] - radii_pt[2]).abs() < 0.05
         && (radii_pt[2] - radii_pt[3]).abs() < 0.05;
     let has_any_radius = radii_pt.iter().any(|&r| r > 0.05);
+    let uniform_radius = if uniform {
+        radii_pt[0]
+    } else {
+        radii_pt.iter().copied().fold(0.0_f32, f32::max)
+    };
 
     let inline_stroke = if border_style == BorderStyle::Solid {
         stroke.clone()
@@ -1365,7 +1496,50 @@ pub(super) fn make_box_chrome_items(
         None
     };
 
-    if fill.is_some() || inline_stroke.is_some() {
+    if background_image.is_some() {
+        // CSS painting order: background-color -> background-image -> border.
+        if fill.is_some() {
+            if uniform {
+                out.push(make_rect_item(rect, radii_pt[0], fill, None));
+            } else if has_any_radius {
+                out.push(make_per_corner_rounded_path(rect, radii_pt, fill, None));
+            } else {
+                out.push(DrawItem::Rect {
+                    rect,
+                    fill,
+                    stroke: None,
+                });
+            }
+        }
+        if let Some(bg_img) = background_image {
+            emit_css_background_image_in_box(
+                &mut out,
+                rect,
+                uniform_radius,
+                bg_img,
+                background_size,
+                background_position,
+            );
+        }
+        if inline_stroke.is_some() {
+            if uniform {
+                out.push(make_rect_item(rect, radii_pt[0], None, inline_stroke));
+            } else if has_any_radius {
+                out.push(make_per_corner_rounded_path(
+                    rect,
+                    radii_pt,
+                    None,
+                    inline_stroke,
+                ));
+            } else {
+                out.push(DrawItem::Rect {
+                    rect,
+                    fill: None,
+                    stroke: inline_stroke,
+                });
+            }
+        }
+    } else if fill.is_some() || inline_stroke.is_some() {
         if uniform {
             out.push(make_rect_item(rect, radii_pt[0], fill, inline_stroke));
         } else if has_any_radius {
@@ -1382,10 +1556,6 @@ pub(super) fn make_box_chrome_items(
                 stroke: inline_stroke,
             });
         }
-    }
-
-    if let Some(bg_img) = background_image {
-        emit_css_background_image(&mut out, rect, bg_img);
     }
 
     if let Some((ref sc, sw)) = stroke
@@ -1408,152 +1578,472 @@ pub(super) fn make_box_chrome_items(
     out
 }
 
-fn emit_css_background_image(out: &mut Vec<DrawItem>, rect: RectPt, raw: &str) {
-    if rect.w <= 0.5 || rect.h <= 0.5 {
-        return;
-    }
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(start) = lower.find("linear-gradient(")
-        && let Some(end_rel) = trimmed[start..].rfind(')')
-    {
-        let inner = &trimmed[start + "linear-gradient(".len()..start + end_rel];
-        emit_linear_gradient(out, rect, inner);
-        return;
-    }
-    if let Some(start) = lower.find("url(")
-        && let Some(end_rel) = trimmed[start..].find(')')
-    {
-        let uri = trimmed[start + 4..start + end_rel]
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'');
-        match decode_image_data_uri(uri) {
-            Some(DecodedImageData::Svg(svg_bytes)) => {
-                out.push(DrawItem::Svg { rect, svg_bytes });
-            }
-            Some(DecodedImageData::Raster(data, format)) => {
-                out.push(DrawItem::RasterImage { rect, data, format });
-            }
-            None => {}
-        }
-    }
-}
-
-fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, inner: &str) {
-    // Split top-level comma arguments (respecting parentheses inside `rgb(...)`).
+/// Split a CSS value on top-level commas (outside `(...)` and quoted strings).
+pub(super) fn split_top_level_commas(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
+    let mut quote: Option<char> = None;
     let mut start = 0usize;
-    for (i, ch) in inner.char_indices() {
+    for (i, ch) in input.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' => quote = Some(ch),
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
-                parts.push(inner[start..i].trim());
+                let slice = input[start..i].trim();
+                if !slice.is_empty() {
+                    parts.push(slice);
+                }
                 start = i + 1;
             }
             _ => {}
         }
     }
-    parts.push(inner[start..].trim());
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Parse a CSS `object-position` / `background-position` value into normalized `(px, py)` fractions
+/// in `[0.0, 1.0]` (defaulting to centered `(0.5, 0.5)`).
+pub(super) fn parse_object_position_frac(raw: Option<&str>) -> (f32, f32) {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0.5, 0.5);
+    };
+    let tokens: Vec<String> = s
+        .split_ascii_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let parse_pct = |tok: &str| -> Option<f32> {
+        tok.strip_suffix('%')
+            .and_then(|n| n.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| (v / 100.0).clamp(0.0, 1.0))
+    };
+    let mut px: Option<f32> = None;
+    let mut py: Option<f32> = None;
+    let mut positional: Vec<f32> = Vec::new();
+    for tok in &tokens {
+        match tok.as_str() {
+            "left" => px = Some(0.0),
+            "right" => px = Some(1.0),
+            "top" => py = Some(0.0),
+            "bottom" => py = Some(1.0),
+            "center" => positional.push(0.5),
+            _ => {
+                if let Some(p) = parse_pct(tok) {
+                    positional.push(p);
+                }
+            }
+        }
+    }
+    for p in positional {
+        if px.is_none() {
+            px = Some(p);
+        } else if py.is_none() {
+            py = Some(p);
+        }
+    }
+    (px.unwrap_or(0.5), py.unwrap_or(0.5))
+}
+
+/// Compute the aspect-preserving draw rectangle for `cover` (`fit_cover = true`) or `contain`
+/// (`fit_cover = false`) inside `frame` using CSS position alignment `pos_raw`.
+pub(super) fn compute_cover_or_contain_rect(
+    frame: RectPt,
+    iw: f32,
+    ih: f32,
+    fit_cover: bool,
+    pos_raw: Option<&str>,
+) -> RectPt {
+    let safe_iw = iw.max(1.0);
+    let safe_ih = ih.max(1.0);
+    let scale = if fit_cover {
+        (frame.w / safe_iw).max(frame.h / safe_ih)
+    } else {
+        (frame.w / safe_iw).min(frame.h / safe_ih)
+    };
+    let draw_w = (safe_iw * scale).max(1.0);
+    let draw_h = (safe_ih * scale).max(1.0);
+    let (px, py) = parse_object_position_frac(pos_raw);
+    RectPt {
+        x: frame.x + (frame.w - draw_w) * px,
+        y: frame.y + (frame.h - draw_h) * py,
+        w: draw_w,
+        h: draw_h,
+    }
+}
+
+fn find_matching_paren(s: &str, open_paren_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (rel, ch) in s[open_paren_idx..].char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_paren_idx + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Emit one or more comma-separated CSS `background-image` layers (painted back-to-front per CSS
+/// Backgrounds & Borders) clipped to `(rect, radius_pt)` when needed.
+pub(super) fn emit_css_background_image_in_box(
+    out: &mut Vec<DrawItem>,
+    rect: RectPt,
+    radius_pt: f32,
+    raw: &str,
+    background_size: Option<&str>,
+    background_position: Option<&str>,
+) {
+    if rect.w <= 0.5 || rect.h <= 0.5 {
+        return;
+    }
+    let layers = split_top_level_commas(raw.trim());
+    let size_layers: Vec<&str> = background_size
+        .map(split_top_level_commas)
+        .unwrap_or_default();
+    let pos_layers: Vec<&str> = background_position
+        .map(split_top_level_commas)
+        .unwrap_or_default();
+
+    // CSS paints background layers from last (bottom-most) to first (top-most).
+    for (idx, layer) in layers.iter().enumerate().rev() {
+        let layer_size = if size_layers.is_empty() {
+            None
+        } else {
+            Some(size_layers[idx % size_layers.len()])
+        };
+        let layer_pos = if pos_layers.is_empty() {
+            None
+        } else {
+            Some(pos_layers[idx % pos_layers.len()])
+        };
+        emit_single_background_layer(out, rect, radius_pt, layer, layer_size, layer_pos);
+    }
+}
+
+fn emit_single_background_layer(
+    out: &mut Vec<DrawItem>,
+    rect: RectPt,
+    radius_pt: f32,
+    layer: &str,
+    background_size: Option<&str>,
+    background_position: Option<&str>,
+) {
+    let trimmed = layer.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(start) = lower.find("linear-gradient(") {
+        let open_paren = start + "linear-gradient".len();
+        if let Some(close_paren) = find_matching_paren(trimmed, open_paren) {
+            let inner = &trimmed[open_paren + 1..close_paren];
+            emit_linear_gradient(out, rect, radius_pt, inner);
+            return;
+        }
+    }
+    if let Some(start) = lower.find("url(") {
+        let open_paren = start + "url".len();
+        if let Some(close_paren) = find_matching_paren(trimmed, open_paren) {
+            let uri = trimmed[open_paren + 1..close_paren]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let bg_size_low = background_size.map(|s| s.trim().to_ascii_lowercase());
+            let is_cover = bg_size_low.as_deref() == Some("cover");
+            let is_contain = bg_size_low.as_deref() == Some("contain");
+            match decode_image_data_uri(uri) {
+                Some(DecodedImageData::Svg(svg_bytes)) => {
+                    let draw_rect = if is_cover || is_contain {
+                        if let Some((iw, ih)) = parse_svg_viewbox_or_dims(&svg_bytes) {
+                            compute_cover_or_contain_rect(
+                                rect,
+                                iw,
+                                ih,
+                                is_cover,
+                                background_position,
+                            )
+                        } else {
+                            rect
+                        }
+                    } else {
+                        rect
+                    };
+                    let needs_clip = radius_pt > 0.05 || is_cover;
+                    if needs_clip {
+                        out.push(DrawItem::ClipPush { rect, radius_pt });
+                    }
+                    out.push(DrawItem::Svg {
+                        rect: draw_rect,
+                        svg_bytes,
+                    });
+                    if needs_clip {
+                        out.push(DrawItem::ClipPop);
+                    }
+                }
+                Some(DecodedImageData::Raster(data, format)) => {
+                    let draw_rect = if is_cover || is_contain {
+                        if let Some((pw, ph)) = detect_raster_dimensions(&data, format) {
+                            compute_cover_or_contain_rect(
+                                rect,
+                                pw as f32,
+                                ph as f32,
+                                is_cover,
+                                background_position,
+                            )
+                        } else {
+                            rect
+                        }
+                    } else {
+                        rect
+                    };
+                    let needs_clip = radius_pt > 0.05 || is_cover;
+                    if needs_clip {
+                        out.push(DrawItem::ClipPush { rect, radius_pt });
+                    }
+                    out.push(DrawItem::RasterImage {
+                        rect: draw_rect,
+                        data,
+                        format,
+                    });
+                    if needs_clip {
+                        out.push(DrawItem::ClipPop);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn parse_svg_viewbox_or_dims(svg_bytes: &[u8]) -> Option<(f32, f32)> {
+    let text = std::str::from_utf8(svg_bytes).ok()?;
+    if let Some(pos) = text.find("viewBox") {
+        let rest = &text[pos..];
+        let q_idx = rest.find(['"', '\''])?;
+        let quote = rest.as_bytes()[q_idx] as char;
+        let inner = &rest[q_idx + 1..];
+        let end = inner.find(quote)?;
+        let nums: Vec<f32> = inner[..end]
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            return Some((nums[2], nums[3]));
+        }
+    }
+    None
+}
+
+fn parse_gradient_angle_rad(token: &str, w: f32, h: f32) -> Option<f32> {
+    let low = token.trim().to_ascii_lowercase();
+    if let Some(dir) = low.strip_prefix("to ") {
+        let mut dx = 0.0_f32;
+        let mut dy = 0.0_f32;
+        for word in dir.split_ascii_whitespace() {
+            match word {
+                "top" => dy = -1.0,
+                "bottom" => dy = 1.0,
+                "left" => dx = -1.0,
+                "right" => dx = 1.0,
+                _ => return None,
+            }
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return None;
+        }
+        // CSS Images 3: corner-to-corner gradient line is perpendicular to the opposite diagonal.
+        let vx = dx * h.max(1.0);
+        let vy = dy * w.max(1.0);
+        return Some(vx.atan2(-vy));
+    }
+    if let Some(deg_s) = low.strip_suffix("deg")
+        && let Ok(deg) = deg_s.trim().parse::<f32>()
+        && deg.is_finite()
+    {
+        return Some(deg.to_radians());
+    }
+    if let Some(rad_s) = low.strip_suffix("rad")
+        && let Ok(rad) = rad_s.trim().parse::<f32>()
+        && rad.is_finite()
+    {
+        return Some(rad);
+    }
+    if let Some(turn_s) = low.strip_suffix("turn")
+        && let Ok(turns) = turn_s.trim().parse::<f32>()
+        && turns.is_finite()
+    {
+        return Some(turns * std::f32::consts::TAU);
+    }
+    if let Some(grad_s) = low.strip_suffix("grad")
+        && let Ok(grad) = grad_s.trim().parse::<f32>()
+        && grad.is_finite()
+    {
+        return Some(grad * (std::f32::consts::PI / 200.0));
+    }
+    None
+}
+
+fn parse_gradient_stop_offset(tok: &str, grad_len: f32) -> Option<f32> {
+    let t = tok.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v / 100.0);
+    }
+    if grad_len > 0.0
+        && let Some(lp) = parse_length_percentage(t)
+        && let Some(pt) = lp.to_pt(12.0, 12.0, Some(grad_len))
+    {
+        return Some(pt / grad_len);
+    }
+    None
+}
+
+fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, radius_pt: f32, inner: &str) {
+    let parts = split_top_level_commas(inner);
     if parts.len() < 2 {
         return;
     }
 
-    let mut horizontal = false;
-    let mut reverse = false;
-    let mut color_start_idx = 0usize;
-    let first_low = parts[0].to_ascii_lowercase();
-    if first_low.starts_with("to ") {
-        color_start_idx = 1;
-        if first_low.contains("right") {
-            horizontal = true;
-        } else if first_low.contains("left") {
-            horizontal = true;
-            reverse = true;
-        } else if first_low.contains("top") {
-            reverse = true;
-        }
-    } else if let Some(deg_str) = first_low.strip_suffix("deg")
-        && let Ok(deg) = deg_str.trim().parse::<f32>()
-    {
-        color_start_idx = 1;
-        let norm = deg.rem_euclid(360.0);
-        if (45.0..135.0).contains(&norm) {
-            horizontal = true;
-        } else if (225.0..315.0).contains(&norm) {
-            horizontal = true;
-            reverse = true;
-        } else if !(45.0..315.0).contains(&norm) {
-            reverse = true;
+    let (angle_rad, color_start_idx) =
+        if let Some(rad) = parse_gradient_angle_rad(parts[0], rect.w, rect.h) {
+            (rad, 1usize)
+        } else {
+            // Default CSS `linear-gradient(...)` direction is `to bottom` (`180deg`).
+            (std::f32::consts::PI, 0usize)
+        };
+
+    // CSS gradient vector: 0deg points up `(0, -1)`, 90deg right `(1, 0)`, 180deg down `(0, 1)`.
+    let ux = angle_rad.sin();
+    let uy = -angle_rad.cos();
+    let half_len = 0.5 * (rect.w * ux.abs() + rect.h * uy.abs());
+    let grad_len = (half_len * 2.0).max(1.0);
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let x1 = cx - ux * half_len;
+    let y1 = cy - uy * half_len;
+    let x2 = cx + ux * half_len;
+    let y2 = cy + uy * half_len;
+
+    let mut raw_stops: Vec<(ColorRgba, Option<f32>)> = Vec::new();
+    for p in &parts[color_start_idx..] {
+        let p = p.trim();
+        let (color_tok, rest) = if let Some(open) = p.find('(')
+            && let Some(close) = find_matching_paren(p, open)
+        {
+            (&p[..=close], p[close + 1..].trim())
+        } else {
+            match p.split_once(char::is_whitespace) {
+                Some((head, tail)) => (head.trim(), tail.trim()),
+                None => (p, ""),
+            }
+        };
+        let Some(color) = parse_css_paint_color(color_tok).map(|pc| pc.to_rgba_fallback()) else {
+            continue;
+        };
+        let offsets: Vec<f32> = rest
+            .split_ascii_whitespace()
+            .filter_map(|t| parse_gradient_stop_offset(t, grad_len))
+            .collect();
+        if offsets.is_empty() {
+            raw_stops.push((color, None));
+        } else {
+            for off in offsets {
+                raw_stops.push((color, Some(off)));
+            }
         }
     }
-
-    let mut stops: Vec<ColorRgba> = parts[color_start_idx..]
-        .iter()
-        .filter_map(|p| {
-            // Strip optional trailing percentage stop (`#fff 50%` -> `#fff`).
-            let tok = if p.contains('(') {
-                p.rsplit_once(')')
-                    .map(|(head, _)| format!("{head})"))
-                    .unwrap_or_else(|| (*p).to_owned())
-            } else {
-                p.split_ascii_whitespace().next().unwrap_or("").to_owned()
-            };
-            crate::inline::parse_css_color(&tok)
-        })
-        .collect();
-    if stops.len() < 2 {
+    if raw_stops.len() < 2 {
         return;
     }
-    if reverse {
-        stops.reverse();
+
+    // CSS Images 3 color-stop position fixup.
+    if raw_stops[0].1.is_none() {
+        raw_stops[0].1 = Some(0.0);
+    }
+    let last_idx = raw_stops.len() - 1;
+    if raw_stops[last_idx].1.is_none() {
+        raw_stops[last_idx].1 = Some(1.0);
+    }
+    let mut max_seen = f32::NEG_INFINITY;
+    for (_, off) in &mut raw_stops {
+        if let Some(v) = off {
+            let clamped = v.clamp(0.0, 1.0);
+            if clamped < max_seen {
+                *v = max_seen;
+            } else {
+                *v = clamped;
+                max_seen = clamped;
+            }
+        }
+    }
+    let mut i = 0usize;
+    while i < raw_stops.len() {
+        if raw_stops[i].1.is_none() {
+            let prev_idx = i.saturating_sub(1);
+            let prev_off = raw_stops[prev_idx].1.unwrap_or(0.0);
+            let mut next_idx = i + 1;
+            while next_idx < raw_stops.len() && raw_stops[next_idx].1.is_none() {
+                next_idx += 1;
+            }
+            let next_off = raw_stops
+                .get(next_idx)
+                .and_then(|s| s.1)
+                .unwrap_or(1.0)
+                .max(prev_off);
+            let span = (next_idx - prev_idx) as f32;
+            for (k, stop) in raw_stops[prev_idx + 1..next_idx].iter_mut().enumerate() {
+                let frac = (k + 1) as f32 / span;
+                stop.1 = Some((prev_off + (next_off - prev_off) * frac).clamp(0.0, 1.0));
+            }
+            i = next_idx;
+        } else {
+            i += 1;
+        }
     }
 
-    const STEPS: usize = 24;
-    let n_segs = (stops.len() - 1) as f32;
-    for i in 0..STEPS {
-        let t = (i as f32 + 0.5) / STEPS as f32;
-        let pos = (t * n_segs).clamp(0.0, n_segs);
-        let idx = (pos.floor() as usize).min(stops.len() - 2);
-        let local_t = pos - idx as f32;
-        let c0 = stops[idx];
-        let c1 = stops[idx + 1];
-        let lerp = |a: u8, b: u8| -> u8 {
-            ((a as f32) + (b as f32 - a as f32) * local_t)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
-        let c = ColorRgba {
-            r: lerp(c0.r, c1.r),
-            g: lerp(c0.g, c1.g),
-            b: lerp(c0.b, c1.b),
-            a: lerp(c0.a, c1.a),
-        };
-        let strip = if horizontal {
-            let sw = rect.w / STEPS as f32;
-            RectPt {
-                x: rect.x + sw * i as f32,
-                y: rect.y,
-                w: sw + 0.15,
-                h: rect.h,
-            }
-        } else {
-            let sh = rect.h / STEPS as f32;
-            RectPt {
-                x: rect.x,
-                y: rect.y + sh * i as f32,
-                w: rect.w,
-                h: sh + 0.15,
-            }
-        };
-        out.push(DrawItem::Rect {
-            rect: strip,
-            fill: Some(PaintColor::Rgba(c)),
-            stroke: None,
-        });
-    }
+    let stops: Vec<GradientStop> = raw_stops
+        .into_iter()
+        .map(|(color, off)| GradientStop {
+            offset: off.unwrap_or(0.0).clamp(0.0, 1.0),
+            color,
+        })
+        .collect();
+
+    out.push(DrawItem::LinearGradient {
+        rect,
+        radius_pt,
+        x1,
+        y1,
+        x2,
+        y2,
+        stops,
+    });
 }
 
 /// Maximum decoded byte size accepted for an inline `data:` URI image (16 MiB).

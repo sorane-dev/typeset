@@ -37,14 +37,16 @@ use taffy_bridge::can_delegate_to_taffy;
 use types::{
     ActiveContainerAxis, ActiveContainerFrame, ActiveInlineFloat, AnchorText, ContainerChromeSpec,
     CounterState, PreparedFootnote, PreparedPageFloat, RunningElementData, RunningEntry,
-    SavedColumnState, SvgFontDb, contains_replaced, eval_margin_box_spans, make_box_chrome_items,
-    make_rect_item, parse_column_rule, push_decorated_run, push_styled_line,
-    resolve_horizontal_box_bounds, resolve_target_id, shift_draw_items_xy, shift_draw_items_y,
+    SavedColumnState, SvgFontDb, apply_opacity_to_draw_items, contains_replaced,
+    emit_css_background_image_in_box, eval_margin_box_spans, make_box_chrome_items,
+    make_box_chrome_items_with_bg, make_rect_item, parse_column_rule, push_decorated_run,
+    push_styled_line, resolve_horizontal_box_bounds, resolve_target_id, shift_draw_items_xy,
+    shift_draw_items_y, split_top_level_commas,
 };
 pub use types::{
-    AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, HeaderScope, ImageFormat, IndexEntry,
-    LayoutDiagnostic, MissingGlyphEntry, OutlineEntry, PageFragment, PathCommand, RectPt,
-    SemanticTag, TableCellTag, TaggedDrawItem, compress_page_ranges,
+    AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, GradientStop, HeaderScope, ImageFormat,
+    IndexEntry, LayoutDiagnostic, MissingGlyphEntry, OutlineEntry, PageFragment, PathCommand,
+    RectPt, SemanticTag, TableCellTag, TaggedDrawItem, compress_page_ranges,
 };
 
 /// Body-wide vertical composition. Columns flow right-to-left in each band,
@@ -920,7 +922,7 @@ impl<'a> Paginator<'a> {
                     || frame.spec.stroke.is_some()
                 {
                     let idx = frame.bg_insert_idx.min(self.current.items.len());
-                    let chrome_items = make_box_chrome_items(
+                    let chrome_items = make_box_chrome_items_with_bg(
                         RectPt {
                             x,
                             y: *start_y,
@@ -930,6 +932,8 @@ impl<'a> Paginator<'a> {
                         radii,
                         frame.spec.fill.clone(),
                         frame.spec.background_image.as_deref(),
+                        frame.spec.background_size.as_deref(),
+                        frame.spec.background_position.as_deref(),
                         frame.spec.stroke.clone(),
                         frame.spec.border_style,
                     );
@@ -1000,11 +1004,13 @@ impl<'a> Paginator<'a> {
                     || frame.spec.stroke.is_some()
                 {
                     let idx = frame.bg_insert_idx.min(self.current.items.len());
-                    let chrome_items = make_box_chrome_items(
+                    let chrome_items = make_box_chrome_items_with_bg(
                         RectPt { x, y, w, h },
                         radii,
                         frame.spec.fill.clone(),
                         frame.spec.background_image.as_deref(),
+                        frame.spec.background_size.as_deref(),
+                        frame.spec.background_position.as_deref(),
                         frame.spec.stroke.clone(),
                         frame.spec.border_style,
                     );
@@ -2743,22 +2749,64 @@ impl<'a> Paginator<'a> {
     /// page content area using `top`/`right`/`bottom`/`left` offsets.
     fn layout_positioned_absolute(&mut self, b: &LayoutBox) {
         let fs = b.style.font_size_pt.clamp(6.0, 48.0);
-        let cb_x = self.current.page_content_x();
-        let cb_y = self.current.content_y();
-        let cb_w = self.current.page_content_w();
-        let cb_h = self.current.content_h();
+        let (cb_x, cb_y, cb_w, cb_h) = if b.style.position == PositionValue::Fixed {
+            (
+                0.0,
+                0.0,
+                self.current.master.size.width_pt,
+                self.current.master.size.height_pt,
+            )
+        } else {
+            (
+                self.current.page_content_x(),
+                self.current.content_y(),
+                self.current.page_content_w(),
+                self.current.content_h(),
+            )
+        };
+
+        let left_inset = b
+            .style
+            .inset_left
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_w)));
+        let right_inset = b
+            .style
+            .inset_right
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_w)));
+        let top_inset = b
+            .style
+            .inset_top
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_h)));
+        let bottom_inset = b
+            .style
+            .inset_bottom
+            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_h)));
 
         let box_w = b
             .style
             .inline_size
             .to_pt(fs, 12.0, Some(cb_w))
+            .or_else(|| match (left_inset, right_inset) {
+                (Some(l), Some(r)) => Some((cb_w - l - r).max(16.0)),
+                _ => None,
+            })
             .or_else(|| {
                 b.style
                     .max_inline_size
                     .and_then(|m| m.to_pt(fs, 12.0, Some(cb_w)))
             })
             .unwrap_or_else(|| (cb_w * 0.45).clamp(48.0, cb_w))
-            .clamp(24.0, cb_w);
+            .clamp(16.0, cb_w);
+
+        let inset_h = match (top_inset, bottom_inset) {
+            (Some(t), Some(bt)) => Some((cb_h - t - bt).max(12.0)),
+            _ => None,
+        };
+        let explicit_h = b.style.block_size.to_pt(fs, 12.0, Some(cb_h)).or(inset_h);
+        let min_h = b
+            .style
+            .min_block_size
+            .and_then(|m| m.to_pt(fs, 12.0, Some(cb_h)));
 
         let saved_items = std::mem::take(&mut self.current.items);
         let saved_has_content = self.current.has_content;
@@ -2800,26 +2848,31 @@ impl<'a> Paginator<'a> {
             .unwrap_or(0.0)
             .max(0.0);
 
+        let inner_avail_h = explicit_h
+            .or(min_h)
+            .map(|h| (h - pad_top - pad_bot).max(12.0));
         let mut cur_y = pad_top;
         self.render_subtree_in_column(
             b.id,
             pad_h,
             (box_w - pad_h * 2.0).max(16.0),
-            None,
+            inner_avail_h,
             &mut cur_y,
         );
         let mut items = std::mem::replace(&mut self.current.items, saved_items);
         self.current.has_content = saved_has_content;
 
-        let explicit_h = b.style.block_size.to_pt(fs, 12.0, Some(cb_h));
-        let box_h = explicit_h.unwrap_or(cur_y + pad_bot).max(12.0);
+        let mut box_h = explicit_h.unwrap_or(cur_y + pad_bot).max(12.0);
+        if let Some(mh) = min_h {
+            box_h = box_h.max(mh);
+        }
         if fill.is_some() || b.style.background_image.is_some() || stroke.is_some() {
             let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
                 b.style.border_radii_pt
             } else {
                 [b.style.border_radius_pt; 4]
             };
-            let chrome = make_box_chrome_items(
+            let chrome = make_box_chrome_items_with_bg(
                 RectPt {
                     x: 0.0,
                     y: 0.0,
@@ -2829,6 +2882,8 @@ impl<'a> Paginator<'a> {
                 radii,
                 fill,
                 b.style.background_image.as_deref(),
+                b.style.background_size(),
+                b.style.background_position(),
                 stroke,
                 b.style.border_style,
             );
@@ -2843,38 +2898,28 @@ impl<'a> Paginator<'a> {
             }
         }
 
-        let abs_x = if let Some(l) = b
-            .style
-            .inset_left
-            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_w)))
-        {
+        let abs_x = if let Some(l) = left_inset {
             cb_x + l
-        } else if let Some(r) = b
-            .style
-            .inset_right
-            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_w)))
-        {
+        } else if let Some(r) = right_inset {
             cb_x + cb_w - r - box_w
         } else {
             self.current.content_x()
         };
-        let abs_y = if let Some(t) = b
-            .style
-            .inset_top
-            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_h)))
-        {
+        let abs_y = if let Some(t) = top_inset {
             cb_y + t
-        } else if let Some(bt) = b
-            .style
-            .inset_bottom
-            .and_then(|v| v.to_pt(fs, 12.0, Some(cb_h)))
-        {
+        } else if let Some(bt) = bottom_inset {
             cb_y + cb_h - bt - box_h
         } else {
             self.current.cursor_y
         };
+        apply_opacity_to_draw_items(&mut items, b.style.opacity());
         shift_draw_items_xy(&mut items, abs_x, abs_y);
-        self.current.items.extend(items);
+        if b.style.z_index().is_some_and(|z| z < 0) {
+            items.extend(std::mem::take(&mut self.current.items));
+            self.current.items = items;
+        } else {
+            self.current.items.extend(items);
+        }
         self.current.has_content = true;
     }
 
@@ -2965,28 +3010,74 @@ impl<'a> Paginator<'a> {
         } in self.completed
         {
             let mut prefix_items = Vec::new();
-            // 1. Watermark SVG behind page content.
-            if let Some(bg) = master.background_image.as_deref()
-                && let Some(uri_start) = bg.find("data:image/svg+xml")
+            let bleed = page.bleed_pt.max(0.0);
+            let page_bg_rect = RectPt {
+                x: -bleed,
+                y: -bleed,
+                w: page.size.width_pt + 2.0 * bleed,
+                h: page.size.height_pt + 2.0 * bleed,
+            };
+
+            // 1a. Full-bleed `@page` solid background color.
+            if let Some(bg_col_raw) = master.background_color.as_deref()
+                && let Some(bg_col) = parse_css_paint_color(bg_col_raw)
+                && bg_col.alpha() > 0
             {
-                let rest = &bg[uri_start..];
-                let end = rest.find(['"', '\'', ')']).unwrap_or(rest.len());
-                if let Some(DecodedImageData::Svg(svg_bytes)) = decode_image_data_uri(&rest[..end])
-                {
-                    let wm_size = page.size.width_pt.min(page.size.height_pt) * 0.72;
-                    let wm_rect = RectPt {
-                        x: (page.size.width_pt - wm_size) * 0.5,
-                        y: (page.size.height_pt - wm_size) * 0.5,
-                        w: wm_size,
-                        h: wm_size,
-                    };
-                    prefix_items.push(TaggedDrawItem {
-                        tag: SemanticTag::Artifact,
-                        item: DrawItem::Svg {
-                            rect: wm_rect,
-                            svg_bytes,
-                        },
-                    });
+                prefix_items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Rect {
+                        rect: page_bg_rect,
+                        fill: Some(bg_col),
+                        stroke: None,
+                    },
+                });
+            }
+
+            // 1b. `@page` `background-image` (gradients, multi-layer backgrounds, full-bleed raster/SVG,
+            // or legacy centered 72% SVG watermark when `background-size` is unspecified).
+            if let Some(bg) = master.background_image.as_deref() {
+                let bg_layers = split_top_level_commas(bg.trim());
+                let is_legacy_svg_watermark = master.background_size.is_none()
+                    && bg_layers.len() == 1
+                    && !bg.to_ascii_lowercase().contains("linear-gradient(")
+                    && bg.contains("data:image/svg+xml");
+                if is_legacy_svg_watermark && let Some(uri_start) = bg.find("data:image/svg+xml") {
+                    let rest = &bg[uri_start..];
+                    let end = rest.find(['"', '\'', ')']).unwrap_or(rest.len());
+                    if let Some(DecodedImageData::Svg(svg_bytes)) =
+                        decode_image_data_uri(&rest[..end])
+                    {
+                        let wm_size = page.size.width_pt.min(page.size.height_pt) * 0.72;
+                        let wm_rect = RectPt {
+                            x: (page.size.width_pt - wm_size) * 0.5,
+                            y: (page.size.height_pt - wm_size) * 0.5,
+                            w: wm_size,
+                            h: wm_size,
+                        };
+                        prefix_items.push(TaggedDrawItem {
+                            tag: SemanticTag::Artifact,
+                            item: DrawItem::Svg {
+                                rect: wm_rect,
+                                svg_bytes,
+                            },
+                        });
+                    }
+                } else {
+                    let mut bg_draw_items = Vec::new();
+                    emit_css_background_image_in_box(
+                        &mut bg_draw_items,
+                        page_bg_rect,
+                        0.0,
+                        bg,
+                        master.background_size.as_deref(),
+                        master.background_position.as_deref(),
+                    );
+                    for item in bg_draw_items {
+                        prefix_items.push(TaggedDrawItem {
+                            tag: SemanticTag::Artifact,
+                            item,
+                        });
+                    }
                 }
             }
             if !prefix_items.is_empty() {
