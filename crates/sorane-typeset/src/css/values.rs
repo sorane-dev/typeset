@@ -527,6 +527,17 @@ pub enum ContentItem {
         /// Optional counter style keyword.
         style: Option<String>,
     },
+    /// `target-counters(target, counter, separator [, style])` cross-reference.
+    TargetCounters {
+        /// Raw target expression (typically `attr(href url)`).
+        target: String,
+        /// Target counter identifier.
+        counter: String,
+        /// Separator string between nested counter values.
+        separator: String,
+        /// Optional counter style keyword.
+        style: Option<String>,
+    },
     /// `target-text(target [, content])` cross-reference.
     TargetText {
         /// Raw target expression.
@@ -718,6 +729,22 @@ fn parse_content_fn(name: &str, nested: &mut Parser<'_>) -> Option<ContentItem> 
             Some(ContentItem::TargetCounter {
                 target,
                 counter,
+                style,
+            })
+        }
+        "target-counters" => {
+            let args = split_top_level_commas(&inner);
+            let target = args.first()?.trim().to_owned();
+            let counter = args.get(1)?.trim().to_owned();
+            let separator = args.get(2).map(|s| unquote_css_str(s)).unwrap_or_default();
+            let style = args
+                .get(3)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Some(ContentItem::TargetCounters {
+                target,
+                counter,
+                separator,
                 style,
             })
         }

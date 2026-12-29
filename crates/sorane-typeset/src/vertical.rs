@@ -186,6 +186,17 @@ pub enum VerticalInlineItem {
         /// Link target.
         href: Option<String>,
     },
+    /// CSS `leader(pattern)` filler marker along the vertical inline axis.
+    Leader {
+        /// Repeating leader pattern string (rendered verbatim as specified).
+        pattern: String,
+        /// Font size in points (`pt`).
+        font_size_pt: f32,
+        /// Foreground color.
+        color: ColorRgba,
+        /// Optional CSS `font-family` priority list override.
+        font_family: Option<String>,
+    },
     /// Explicit line break (`<br>`).
     LineBreak,
 }
@@ -534,6 +545,29 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
     } else {
         max_inline_pt.max(24.0)
     };
+    if let Some(leader_idx) = items
+        .iter()
+        .position(|it| matches!(it, VerticalInlineItem::Leader { .. }))
+    {
+        let bottom_clean: Vec<VerticalInlineItem> = items[leader_idx + 1..]
+            .iter()
+            .filter(|it| !matches!(it, VerticalInlineItem::Leader { .. }))
+            .cloned()
+            .collect();
+        let lines = layout_vertical_leader_items(
+            &items[..leader_idx],
+            &items[leader_idx],
+            &bottom_clean,
+            max_inline_pt.max(24.0),
+            spacing,
+            hanging,
+            line_height_mult,
+            opts,
+            fonts,
+        );
+        let line_langs = lines.iter().map(|l| vec![None; l.runs.len()]).collect();
+        return (lines, line_langs);
+    }
     let indent = opts
         .first_line_indent_pt
         .clamp(-max_inline_pt.max(24.0), max_inline_pt.max(24.0) * 0.5);
@@ -1013,6 +1047,148 @@ pub(crate) fn combined_baseline(cell: f32, font_size: f32) -> f32 {
     cell * 0.5 + font_size * 0.35
 }
 
+#[allow(clippy::too_many_arguments)]
+fn layout_vertical_leader_items(
+    top_items: &[VerticalInlineItem],
+    leader_item: &VerticalInlineItem,
+    bottom_items: &[VerticalInlineItem],
+    max_h: f32,
+    spacing: VerticalSpacing,
+    hanging: HangingPunctuation,
+    line_height_mult: f32,
+    opts: VerticalLayoutOptions,
+    fonts: &FontBundle,
+) -> Vec<VerticalShapedLine> {
+    let VerticalInlineItem::Leader {
+        pattern,
+        font_size_pt,
+        color,
+        font_family,
+    } = leader_item
+    else {
+        return Vec::new();
+    };
+
+    let mut top_lines = layout_vertical_with_spacing(
+        top_items,
+        max_h,
+        spacing,
+        hanging,
+        line_height_mult,
+        opts,
+        fonts,
+    );
+    let bottom_lines = layout_vertical_with_spacing(
+        bottom_items,
+        max_h,
+        spacing,
+        hanging,
+        line_height_mult,
+        VerticalLayoutOptions::default(),
+        fonts,
+    );
+    let Some(bottom_line) = bottom_lines.into_iter().next() else {
+        return top_lines;
+    };
+    let bottom_h = bottom_line.inline_size_pt;
+
+    if top_lines.is_empty() {
+        top_lines.push(VerticalShapedLine {
+            runs: Vec::new(),
+            inline_size_pt: 0.0,
+            line_pitch_pt: bottom_line.line_pitch_pt,
+            has_ruby: false,
+            footnote_calls: Vec::new(),
+        });
+    }
+
+    let gap = max_h - top_lines.last().unwrap().inline_size_pt - bottom_h;
+    if gap < 10.0 {
+        top_lines.push(VerticalShapedLine {
+            runs: Vec::new(),
+            inline_size_pt: 0.0,
+            line_pitch_pt: bottom_line.line_pitch_pt,
+            has_ruby: false,
+            footnote_calls: Vec::new(),
+        });
+    }
+
+    let last = top_lines.last_mut().unwrap();
+    let pad = 4.0_f32;
+    let top_used = last.inline_size_pt;
+    let avail_leader = (max_h - top_used - bottom_h - pad * 2.0).max(0.0);
+
+    let unit_str = if pattern.is_empty() {
+        "."
+    } else {
+        pattern.as_str()
+    };
+    let unit_item = VerticalInlineItem::Text {
+        text: unit_str.to_owned(),
+        font_size_pt: *font_size_pt,
+        bold: false,
+        mono: false,
+        font_family: font_family.clone(),
+        color: *color,
+        orientation: TextOrientation::Mixed,
+        emphasis: None,
+        href: None,
+        footnote_call: None,
+        underline: false,
+        line_through: false,
+        inline_bg: None,
+        letter_spacing_pt: 0.0,
+    };
+    let unit_lines = layout_vertical_with_spacing(
+        &[unit_item],
+        max_h.max(24.0),
+        VerticalSpacing {
+            line_break: LineBreak::Strict,
+            spacing_trim: TextSpacingTrim::Normal,
+            autospace: TextAutospace::Normal,
+            text_wrap: TextWrap::Wrap,
+        },
+        HangingPunctuation::None,
+        line_height_mult,
+        VerticalLayoutOptions::default(),
+        fonts,
+    );
+    if let Some(unit_line) = unit_lines.into_iter().next() {
+        let unit_h = unit_line.inline_size_pt;
+        let repeat_count =
+            if avail_leader.is_finite() && avail_leader > 0.0 && unit_h.is_finite() && unit_h > 0.0
+            {
+                ((avail_leader / unit_h.max(1.0)).floor() as usize).min(4096)
+            } else {
+                0
+            };
+        if repeat_count > 0 {
+            let mut cursor_y = top_used + pad;
+            for _ in 0..repeat_count {
+                for run in &unit_line.runs {
+                    let mut r = run.clone();
+                    r.inline_offset_pt = cursor_y + run.inline_offset_pt;
+                    last.runs.push(r);
+                }
+                cursor_y += unit_h.max(1.0);
+            }
+            last.line_pitch_pt = last.line_pitch_pt.max(unit_line.line_pitch_pt);
+        }
+    }
+
+    let bottom_start = (max_h - bottom_h).max(top_used + pad);
+    for mut run in bottom_line.runs {
+        run.inline_offset_pt += bottom_start;
+        last.runs.push(run);
+    }
+    last.footnote_calls.extend(bottom_line.footnote_calls);
+    last.inline_size_pt = max_h.max(bottom_start + bottom_h);
+    last.line_pitch_pt = last.line_pitch_pt.max(bottom_line.line_pitch_pt);
+    last.has_ruby |= bottom_line.has_ruby;
+
+    top_lines
+}
+
 fn atomize_items(
     items: &[VerticalInlineItem],
     item_langs: &[Option<String>],
@@ -1089,6 +1265,9 @@ fn atomize_items(
                     });
                     start = end;
                 }
+            }
+            VerticalInlineItem::Leader { .. } => {
+                // Handled by `layout_vertical_leader_items` before atomization.
             }
             VerticalInlineItem::LineBreak => {
                 out.push(VAtom {

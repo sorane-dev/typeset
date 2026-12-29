@@ -20,7 +20,7 @@ use crate::{
 
 use crate::layout::{
     Paginator,
-    types::{PreparedFootnote, collect_plain_text, resolve_target_id},
+    types::{PreparedFootnote, collect_plain_text},
 };
 
 #[derive(Clone)]
@@ -953,24 +953,45 @@ impl Paginator<'_> {
                     counter,
                     style,
                 } => {
-                    self.used_forward_refs = true;
-                    if counter.eq_ignore_ascii_case("page") {
-                        let page_num =
-                            resolve_target_id(target, b.dom_node, href.as_deref(), &self.doc.dom)
-                                .and_then(|id| self.anchor_pages.get(&id).copied())
-                                .unwrap_or(0);
-                        let text = self
-                            .counter_styles
-                            .format_representation(page_num as i32, style.as_deref());
-                        if !text.is_empty() {
-                            out.push(InlineSpan {
-                                font_family: b.style.font_family.clone(),
-                                font_features: gen_features.clone(),
-                                href: href.clone(),
-                                superscript,
-                                ..InlineSpan::plain_paint(text, fs, gen_bold, false, paint.clone())
-                            });
-                        }
+                    let text = self.resolve_target_counter(
+                        target,
+                        counter,
+                        style.as_deref(),
+                        b,
+                        href.as_deref(),
+                    );
+                    if !text.is_empty() {
+                        out.push(InlineSpan {
+                            font_family: b.style.font_family.clone(),
+                            font_features: gen_features.clone(),
+                            href: href.clone(),
+                            superscript,
+                            ..InlineSpan::plain_paint(text, fs, gen_bold, false, paint.clone())
+                        });
+                    }
+                }
+                ContentItem::TargetCounters {
+                    target,
+                    counter,
+                    separator,
+                    style,
+                } => {
+                    let text = self.resolve_target_counters(
+                        target,
+                        counter,
+                        separator,
+                        style.as_deref(),
+                        b,
+                        href.as_deref(),
+                    );
+                    if !text.is_empty() {
+                        out.push(InlineSpan {
+                            font_family: b.style.font_family.clone(),
+                            font_features: gen_features.clone(),
+                            href: href.clone(),
+                            superscript,
+                            ..InlineSpan::plain_paint(text, fs, gen_bold, false, paint.clone())
+                        });
                     }
                 }
                 ContentItem::Counter { name, style } => {

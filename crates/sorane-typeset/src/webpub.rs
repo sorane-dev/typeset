@@ -152,40 +152,232 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn rewrite_chapter_hrefs(
-    body: &str,
-    chapter_url: &str,
-    url_to_anchor: &BTreeMap<String, String>,
-) -> String {
-    if url_to_anchor.is_empty() || !body.contains("href=") {
-        return body.to_owned();
+#[derive(Default)]
+struct ChapterMeta {
+    matter: Option<String>,
+    numbered: Option<String>,
+    toc: Option<String>,
+}
+
+fn sanitize_matter(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "front" => Some("front".to_owned()),
+        "main" => Some("main".to_owned()),
+        "appendix" => Some("appendix".to_owned()),
+        "back" => Some("back".to_owned()),
+        _ => None,
     }
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(pos) = rest.find("href=") {
-        let after_eq = &rest[pos + "href=".len()..];
-        let Some(quote @ ('"' | '\'')) = after_eq.chars().next() else {
-            out.push_str(&rest[..pos + "href=".len()]);
-            rest = after_eq;
+}
+
+fn sanitize_bool_str(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Some("true".to_owned()),
+        "false" => Some("false".to_owned()),
+        _ => None,
+    }
+}
+
+fn extract_chapter_meta(dom: &crate::dom::Dom) -> ChapterMeta {
+    let mut meta = ChapterMeta::default();
+    for node in &dom.nodes {
+        let crate::dom::NodeKind::Element(ref el) = node.kind else {
             continue;
         };
-        out.push_str(&rest[..pos + "href=".len() + 1]);
-        let after_quote = &after_eq[1..];
-        let Some(end_quote) = after_quote.find(quote) else {
-            out.push_str(after_quote);
-            return out;
-        };
-        let raw_href = &after_quote[..end_quote];
-        let rewritten = rewrite_single_href(raw_href, chapter_url, url_to_anchor);
-        if rewritten == raw_href {
-            out.push_str(raw_href);
-        } else {
-            out.push_str(&escape_html_attr(&rewritten));
+        if el.tag == "meta"
+            && let (Some(name), Some(content)) = (el.attr("name"), el.attr("content"))
+        {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "sorane.matter" if meta.matter.is_none() => meta.matter = sanitize_matter(content),
+                "sorane.numbered" if meta.numbered.is_none() => {
+                    meta.numbered = sanitize_bool_str(content);
+                }
+                "sorane.toc" if meta.toc.is_none() => meta.toc = sanitize_bool_str(content),
+                _ => {}
+            }
         }
-        out.push(quote);
-        rest = &after_quote[end_quote + 1..];
     }
-    out.push_str(rest);
+    if let Some(body_id) = dom.body_element() {
+        if meta.matter.is_none()
+            && let Some(raw) = dom.attr(body_id, "data-matter")
+        {
+            meta.matter = sanitize_matter(raw);
+        }
+        if meta.numbered.is_none()
+            && let Some(raw) = dom.attr(body_id, "data-numbered")
+        {
+            meta.numbered = sanitize_bool_str(raw);
+        }
+        if meta.toc.is_none()
+            && let Some(raw) = dom.attr(body_id, "data-toc")
+        {
+            meta.toc = sanitize_bool_str(raw);
+        }
+    }
+    meta
+}
+
+fn collect_chapter_ids(dom: &crate::dom::Dom) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for node in &dom.nodes {
+        if let crate::dom::NodeKind::Element(ref el) = node.kind
+            && let Some(id) = el.attr("id")
+        {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+fn scoped_dup_id(chapter_idx: usize, id: &str) -> String {
+    format!("wp-c{chapter_idx}-{id}")
+}
+
+fn find_start_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_start_tag_attrs(
+    tag_src: &str,
+    chapter_idx: usize,
+    chapter_url: &str,
+    url_to_chapter_idx: &BTreeMap<String, usize>,
+    chapter_ids: &[BTreeSet<String>],
+    duplicated_ids: &BTreeSet<String>,
+) -> String {
+    let bytes = tag_src.as_bytes();
+    let mut out = String::with_capacity(tag_src.len());
+    let mut i = 0;
+
+    // Copy `<tagName`.
+    if bytes.first() != Some(&b'<') {
+        return tag_src.to_owned();
+    }
+    out.push('<');
+    i += 1;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':')
+    {
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' || b == b'/' {
+            out.push_str(&tag_src[i..]);
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        // Attribute name.
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let attr_name = &tag_src[name_start..i];
+        out.push_str(attr_name);
+
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            out.push_str(&tag_src[ws_start..i]);
+            continue;
+        }
+        out.push_str(&tag_src[ws_start..i]);
+        out.push('=');
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote_byte = bytes[i];
+        if quote_byte == b'"' || quote_byte == b'\'' {
+            let quote = quote_byte as char;
+            out.push(quote);
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote_byte {
+                i += 1;
+            }
+            let raw_val = &tag_src[val_start..i];
+            let rewritten = if attr_name.eq_ignore_ascii_case("href") {
+                rewrite_single_href_scoped(
+                    raw_val,
+                    chapter_idx,
+                    chapter_url,
+                    url_to_chapter_idx,
+                    chapter_ids,
+                    duplicated_ids,
+                )
+            } else if attr_name.eq_ignore_ascii_case("id")
+                && !duplicated_ids.is_empty()
+                && duplicated_ids.contains(raw_val.trim())
+            {
+                scoped_dup_id(chapter_idx, raw_val.trim())
+            } else if attr_name.eq_ignore_ascii_case("aria-labelledby")
+                && !duplicated_ids.is_empty()
+            {
+                let cur_ids = &chapter_ids[chapter_idx];
+                raw_val
+                    .split_whitespace()
+                    .map(|tok| {
+                        if duplicated_ids.contains(tok) && cur_ids.contains(tok) {
+                            scoped_dup_id(chapter_idx, tok)
+                        } else {
+                            tok.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                raw_val.to_owned()
+            };
+            if rewritten == raw_val {
+                out.push_str(raw_val);
+            } else {
+                out.push_str(&escape_html_attr(&rewritten));
+            }
+            if i < bytes.len() {
+                out.push(quote);
+                i += 1;
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            out.push_str(&tag_src[val_start..i]);
+        }
+    }
     out
 }
 
@@ -210,10 +402,93 @@ fn resolve_relative_chapter_url(chapter_url: &str, rel_target: &str) -> String {
     parts.join("/")
 }
 
-fn rewrite_single_href(
-    raw_href: &str,
+fn rewrite_chapter_html_attrs(
+    body: &str,
+    chapter_idx: usize,
     chapter_url: &str,
-    url_to_anchor: &BTreeMap<String, String>,
+    url_to_chapter_idx: &BTreeMap<String, usize>,
+    chapter_ids: &[BTreeSet<String>],
+    duplicated_ids: &BTreeSet<String>,
+) -> String {
+    if (url_to_chapter_idx.is_empty() && duplicated_ids.is_empty())
+        || (duplicated_ids.is_empty() && !body.contains("href=") && !body.contains("HREF="))
+    {
+        return body.to_owned();
+    }
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let Some(lt_rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            out.push_str(&body[i..]);
+            break;
+        };
+        let lt = i + lt_rel;
+        out.push_str(&body[i..lt]);
+        let rest = &body[lt..];
+
+        // Skip HTML comments verbatim.
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map(|p| lt + p + 3).unwrap_or(body.len());
+            out.push_str(&body[lt..end]);
+            i = end;
+            continue;
+        }
+
+        // Only inspect start tags (`<alpha...`).
+        let Some(&next) = bytes.get(lt + 1) else {
+            out.push_str(rest);
+            break;
+        };
+        if !next.is_ascii_alphabetic() {
+            out.push('<');
+            i = lt + 1;
+            continue;
+        }
+        let Some(tag_end) = find_start_tag_end(bytes, lt) else {
+            out.push_str(rest);
+            break;
+        };
+        let tag_src = &body[lt..tag_end];
+        let name_end = tag_src[1..]
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != ':')
+            .map(|p| 1 + p)
+            .unwrap_or(tag_src.len());
+        let tag_name_lower = tag_src[1..name_end].to_ascii_lowercase();
+
+        out.push_str(&rewrite_start_tag_attrs(
+            tag_src,
+            chapter_idx,
+            chapter_url,
+            url_to_chapter_idx,
+            chapter_ids,
+            duplicated_ids,
+        ));
+        i = tag_end;
+
+        // Skip raw text bodies (`<script>`, `<style>`, `<textarea>`).
+        if matches!(tag_name_lower.as_str(), "script" | "style" | "textarea") {
+            let close_pat = format!("</{tag_name_lower}");
+            let lower_tail = body[i..].to_ascii_lowercase();
+            let raw_end = lower_tail
+                .find(&close_pat)
+                .map(|p| i + p)
+                .unwrap_or(body.len());
+            out.push_str(&body[i..raw_end]);
+            i = raw_end;
+        }
+    }
+    out
+}
+
+fn rewrite_single_href_scoped(
+    raw_href: &str,
+    chapter_idx: usize,
+    chapter_url: &str,
+    url_to_chapter_idx: &BTreeMap<String, usize>,
+    chapter_ids: &[BTreeSet<String>],
+    duplicated_ids: &BTreeSet<String>,
 ) -> String {
     if raw_href.starts_with("http://")
         || raw_href.starts_with("https://")
@@ -223,24 +498,32 @@ fn rewrite_single_href(
         return raw_href.to_owned();
     }
     if let Some(frag) = raw_href.strip_prefix('#') {
-        return format!("#{}", percent_decode_utf8(frag));
+        let decoded = percent_decode_utf8(frag);
+        if duplicated_ids.contains(&decoded) && chapter_ids[chapter_idx].contains(&decoded) {
+            return format!("#{}", scoped_dup_id(chapter_idx, &decoded));
+        }
+        return format!("#{decoded}");
     }
     let trimmed = raw_href.strip_prefix("./").unwrap_or(raw_href);
     let (file_part, frag_part) = match trimmed.split_once('#') {
         Some((f, frag)) => (f, Some(frag)),
         None => (trimmed, None),
     };
-    let anchor = url_to_anchor.get(file_part).or_else(|| {
+    let target_idx_opt = url_to_chapter_idx.get(file_part).copied().or_else(|| {
         let resolved = resolve_relative_chapter_url(chapter_url, file_part);
-        url_to_anchor.get(&resolved)
+        url_to_chapter_idx.get(&resolved).copied()
     });
-    if let Some(chapter_anchor) = anchor {
+    if let Some(target_idx) = target_idx_opt {
         if let Some(frag) = frag_part
             && !frag.is_empty()
         {
-            return format!("#{}", percent_decode_utf8(frag));
+            let decoded = percent_decode_utf8(frag);
+            if duplicated_ids.contains(&decoded) && chapter_ids[target_idx].contains(&decoded) {
+                return format!("#{}", scoped_dup_id(target_idx, &decoded));
+            }
+            return format!("#{decoded}");
         }
-        return format!("#{chapter_anchor}");
+        return format!("#webpub-chapter-{target_idx}");
     }
     raw_href.to_owned()
 }
@@ -260,36 +543,54 @@ fn push_unique_css(out: &mut Vec<String>, css: &str) {
 /// Each chapter is wrapped in `<section class="sorane-webpub-chapter" id="webpub-chapter-{idx}">`
 /// with `style="break-before: page;"` starting from chapter `1`. Deduplicated chapter `<style>`
 /// blocks follow `resource_css`. Cross-chapter `href` links targeting entries in `chapters` are
-/// rewritten to internal `#fragment` or `#webpub-chapter-{idx}` anchors.
+/// rewritten to internal `#fragment` or `#webpub-chapter-{idx}` anchors. Element IDs duplicated
+/// across multiple chapters are scoped per chapter (`wp-c{idx}-{id}`), and chapter matter metadata
+/// (`sorane.matter`, `sorane.numbered`, `sorane.toc` / `body[data-*]`) is propagated to the
+/// section wrapper.
 pub fn combine_webpub_chapters(
     manifest: &WebPubManifest,
     chapters: &[(String, String)],
     resource_css: &[&str],
 ) -> (String, Vec<String>) {
-    let mut url_to_anchor: BTreeMap<String, String> = BTreeMap::new();
+    let mut url_to_chapter_idx: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, (url, _)) in chapters.iter().enumerate() {
         let normalized = url.strip_prefix("./").unwrap_or(url.as_str()).to_owned();
-        let anchor = format!("webpub-chapter-{idx}");
-        url_to_anchor.insert(normalized.clone(), anchor.clone());
+        url_to_chapter_idx.insert(normalized.clone(), idx);
         let lower = normalized.to_ascii_lowercase();
         if let Some(stem_len) = lower
             .strip_suffix(".markdown")
             .or_else(|| lower.strip_suffix(".md"))
             .map(str::len)
         {
-            url_to_anchor
+            url_to_chapter_idx
                 .entry(format!("{}.html", &normalized[..stem_len]))
-                .or_insert(anchor);
+                .or_insert(idx);
         } else if let Some(stem_len) = lower
             .strip_suffix(".html")
             .or_else(|| lower.strip_suffix(".htm"))
             .map(str::len)
         {
-            url_to_anchor
+            url_to_chapter_idx
                 .entry(format!("{}.md", &normalized[..stem_len]))
-                .or_insert(anchor);
+                .or_insert(idx);
         }
     }
+
+    let parsed_chapters: Vec<crate::dom::Dom> =
+        chapters.iter().map(|(_, html)| parse_html(html)).collect();
+    let chapter_ids: Vec<BTreeSet<String>> =
+        parsed_chapters.iter().map(collect_chapter_ids).collect();
+    let mut id_chapter_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for ids in &chapter_ids {
+        for id in ids {
+            *id_chapter_counts.entry(id.clone()).or_insert(0) += 1;
+        }
+    }
+    let duplicated_ids: BTreeSet<String> = id_chapter_counts
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .map(|(id, _)| id)
+        .collect();
 
     let mut merged_css: Vec<String> = Vec::new();
     for css in resource_css {
@@ -298,18 +599,25 @@ pub fn combine_webpub_chapters(
 
     let mut first_lang: Option<String> = None;
     let mut chapter_meta = PdfMetadata::default();
+    let mut prev_matter: Option<String> = None;
     let mut sections_html = String::new();
-    for (idx, (url, html)) in chapters.iter().enumerate() {
-        let parsed = parse_html(html);
+    for (idx, ((url, html), parsed)) in chapters.iter().zip(parsed_chapters.iter()).enumerate() {
         if first_lang.is_none() {
             first_lang = parsed.lang().map(str::to_owned);
         }
-        chapter_meta = chapter_meta.with_fallback(&PdfMetadata::from_dom(&parsed));
+        chapter_meta = chapter_meta.with_fallback(&PdfMetadata::from_dom(parsed));
         for css_text in parsed.extract_style_texts() {
             push_unique_css(&mut merged_css, &css_text);
         }
         let body = extract_body_inner_html(html);
-        let rewritten = rewrite_chapter_hrefs(body, url, &url_to_anchor);
+        let rewritten = rewrite_chapter_html_attrs(
+            body,
+            idx,
+            url,
+            &url_to_chapter_idx,
+            &chapter_ids,
+            &duplicated_ids,
+        );
         let escaped_url = escape_html_attr(url);
         let title_attr = parsed
             .title()
@@ -323,6 +631,21 @@ pub fn combine_webpub_chapters(
             })
             .map(|t| format!(" data-chapter-title=\"{}\"", escape_html_attr(t.trim())))
             .unwrap_or_default();
+        let meta = extract_chapter_meta(parsed);
+        let mut meta_attrs = String::new();
+        if let Some(ref matter) = meta.matter {
+            meta_attrs.push_str(&format!(" data-matter=\"{matter}\""));
+            if prev_matter.as_deref() != Some(matter.as_str()) {
+                meta_attrs.push_str(&format!(" data-matter-start=\"{matter}\""));
+                prev_matter = Some(matter.clone());
+            }
+        }
+        if let Some(ref numbered) = meta.numbered {
+            meta_attrs.push_str(&format!(" data-numbered=\"{numbered}\""));
+        }
+        if let Some(ref toc) = meta.toc {
+            meta_attrs.push_str(&format!(" data-toc=\"{toc}\""));
+        }
         let break_hint = manifest
             .reading_order
             .get(idx)
@@ -337,7 +660,7 @@ pub fn combine_webpub_chapters(
             _ => "",
         };
         sections_html.push_str(&format!(
-            "<section class=\"sorane-webpub-chapter\" id=\"webpub-chapter-{idx}\" data-chapter-url=\"{escaped_url}\"{title_attr}{break_attr}>\n{rewritten}\n</section>\n"
+            "<section class=\"sorane-webpub-chapter\" id=\"webpub-chapter-{idx}\" data-chapter-url=\"{escaped_url}\"{title_attr}{meta_attrs}{break_attr}>\n{rewritten}\n</section>\n"
         ));
     }
 

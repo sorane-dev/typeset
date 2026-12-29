@@ -6,7 +6,10 @@ mod comparison;
 
 use crate::{
     box_tree::{BoxId, BoxKind, LayoutBox, ReplacedKind},
-    css::{selector::PseudoElement, values::ContentValue},
+    css::{
+        selector::PseudoElement,
+        values::{ContentItem, ContentValue},
+    },
     font::OpenTypeFeature,
     inline::{ColorRgba, PaintColor, layout_inline_spans, parse_css_color},
     ja::parse_emphasis_mark,
@@ -452,6 +455,7 @@ impl Paginator<'_> {
             self.advance_vertical_column();
         }
         self.update_anchor(b);
+        self.record_toc_heading(b, level, &prefix, &plain_title);
 
         self.apply_string_set(b, Some(&plain_title));
         self.outlines.push(OutlineEntry {
@@ -757,31 +761,59 @@ impl Paginator<'_> {
         } = b.kind
         {
             if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
-                let text = if b
-                    .style
+                let gen_fs = b.style.font_size_pt.clamp(6.0, 36.0);
+                if b.style
                     .custom_properties
                     .contains_key("--sorane-content-raw")
                 {
                     let mut depth = self.quote_depth;
                     let res = self.resolve_generated_quote_text(b, &mut depth);
                     self.quote_depth = depth;
-                    res
+                    if let Some(t) = res
+                        && !t.is_empty()
+                    {
+                        next_ctx.push_text(&t, b, gen_fs, color, out, item_langs);
+                    }
                 } else if let ContentValue::Items(ref items) = *content {
-                    Some(self.eval_content_items_text(b, items, None))
-                } else {
-                    None
-                };
-                if let Some(t) = text
-                    && !t.is_empty()
-                {
-                    next_ctx.push_text(
-                        &t,
-                        b,
-                        b.style.font_size_pt.clamp(6.0, 36.0),
-                        color,
-                        out,
-                        item_langs,
-                    );
+                    let mut buf_items: Vec<ContentItem> = Vec::new();
+                    for item in items {
+                        if let ContentItem::Leader { pattern } = item {
+                            if !buf_items.is_empty() {
+                                let text = self.eval_content_items_text_with_href(
+                                    b,
+                                    &buf_items,
+                                    None,
+                                    next_ctx.href.as_deref(),
+                                );
+                                next_ctx.push_text(&text, b, gen_fs, color, out, item_langs);
+                                buf_items.clear();
+                            }
+                            let leader_color = b
+                                .style
+                                .color
+                                .as_deref()
+                                .and_then(parse_css_color)
+                                .unwrap_or_else(|| ColorRgba::rgb(120, 120, 120));
+                            out.push(VerticalInlineItem::Leader {
+                                pattern: pattern.clone(),
+                                font_size_pt: gen_fs,
+                                color: leader_color,
+                                font_family: b.style.font_family.clone(),
+                            });
+                            item_langs.push(next_ctx.lang.clone());
+                        } else {
+                            buf_items.push(item.clone());
+                        }
+                    }
+                    if !buf_items.is_empty() {
+                        let text = self.eval_content_items_text_with_href(
+                            b,
+                            &buf_items,
+                            None,
+                            next_ctx.href.as_deref(),
+                        );
+                        next_ctx.push_text(&text, b, gen_fs, color, out, item_langs);
+                    }
                 }
             }
             return;

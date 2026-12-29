@@ -35,7 +35,7 @@ pub(crate) fn ua_print_stylesheet_cached() -> &'static Stylesheet {
     UA_SHEET.get_or_init(|| {
         parse_stylesheet(
             "\
-head, style, script, meta, link, title, rp, template { display: none; }
+head, style, script, meta, link, title, rp, template, [hidden] { display: none; }
 html, body, main, section, article, aside, nav, header, footer, div, p, blockquote, figure, figcaption, pre, hr, ul, ol, dl, dt, dd, details, summary, address { display: block; }
 li { display: list-item; }
 table { display: table; }

@@ -241,6 +241,7 @@ impl Paginator<'_> {
             self.current.cursor_y += top_gap;
         }
         self.update_anchor(b);
+        self.record_toc_heading(b, level, &prefix, &plain_title);
 
         // Update running strings (e.g. `h1 { string-set: doc-title content(text); }`).
         self.apply_string_set(b, Some(&plain_title));

@@ -505,6 +505,21 @@ pub struct IndexEntry {
     pub anchor_id: String,
 }
 
+/// Collected heading entry for engine-built-in `<nav role="doc-toc" data-toc-auto>` expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::layout) struct TocEntry {
+    /// Heading outline level (`1..=6`).
+    pub level: u8,
+    /// Evaluated `::before` generated prefix (e.g. `"第1章 "`).
+    pub prefix: String,
+    /// Plain heading text without generated prefixes/suffixes.
+    pub title: String,
+    /// Resolved or synthesized anchor ID (`#id`) for clickable internal links.
+    pub anchor_id: String,
+    /// Display page number where this heading occurred.
+    pub display_page_number: usize,
+}
+
 /// Deduplicate and compress sorted or unsorted page numbers into inclusive `(start, end)` ranges.
 ///
 /// For example, `[5, 2, 1, 2, 3, 7, 8, 9]` becomes `[(1, 3), (5, 5), (7, 9)]`.
