@@ -85,6 +85,12 @@ impl ExtractedImagePool {
             return None;
         };
 
+        let decoded = if mime == "image/svg+xml" {
+            crate::svg_compat::preprocess_svg_foreign_objects(&decoded).into_owned()
+        } else {
+            decoded
+        };
+
         if decoded.is_empty() || decoded.len() > MAX_LOCAL_IMAGE_BYTES {
             return None;
         }
@@ -340,6 +346,17 @@ impl SerializeCtx<'_> {
         let mut seen_attrs: BTreeSet<String> = BTreeSet::new();
         let mut has_epub_type = false;
         let mut has_role = false;
+        let is_table_align_el =
+            el.namespace == NamespaceKind::Html && is_html_table_align_tag(&el.tag);
+        let migrated_align_css: Option<&'static str> = if is_table_align_el {
+            el.attrs
+                .iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("align"))
+                .and_then(|(_, v)| table_align_css_decl(&el.tag, v))
+        } else {
+            None
+        };
+        let mut merged_align_into_style = false;
 
         for (raw_k, raw_v) in &el.attrs {
             let key = raw_k.trim();
@@ -348,6 +365,10 @@ impl SerializeCtx<'_> {
             }
             // Skip `xmlns` on HTML descendants to avoid invalid re-declarations.
             if el.namespace == NamespaceKind::Html && key == "xmlns" {
+                continue;
+            }
+            // Replace obsolete HTML4 `align` attributes on table elements with inline CSS.
+            if is_table_align_el && key.eq_ignore_ascii_case("align") {
                 continue;
             }
             let dedup_key = if el.namespace == NamespaceKind::Html {
@@ -384,6 +405,17 @@ impl SerializeCtx<'_> {
                 val_owned =
                     rewrite_epub_href(raw_v.trim(), self.source_chapter_url, self.chapter_url_map);
                 &val_owned
+            } else if el.namespace == NamespaceKind::Html
+                && key.eq_ignore_ascii_case("style")
+                && let Some(decl) = migrated_align_css
+            {
+                merged_align_into_style = true;
+                val_owned = if raw_v.trim().is_empty() {
+                    decl.to_owned()
+                } else {
+                    format!("{decl}; {}", raw_v.trim())
+                };
+                &val_owned
             } else {
                 raw_v
             };
@@ -392,6 +424,15 @@ impl SerializeCtx<'_> {
             out.push_str(key);
             out.push_str("=\"");
             push_xml_escaped(val, out);
+            out.push('"');
+        }
+
+        if let Some(decl) = migrated_align_css
+            && !merged_align_into_style
+            && seen_attrs.insert("style".to_owned())
+        {
+            out.push_str(" style=\"");
+            out.push_str(decl);
             out.push('"');
         }
 
@@ -479,6 +520,33 @@ fn is_html_void_tag(tag: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+fn is_html_table_align_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table" | "th" | "td" | "tr" | "thead" | "tbody" | "tfoot" | "col" | "colgroup"
+    )
+}
+
+fn table_align_css_decl(tag: &str, raw_val: &str) -> Option<&'static str> {
+    let val = raw_val.trim().to_ascii_lowercase();
+    if tag == "table" {
+        match val.as_str() {
+            "center" => Some("margin-left: auto; margin-right: auto"),
+            "left" => Some("float: left"),
+            "right" => Some("float: right"),
+            _ => None,
+        }
+    } else {
+        match val.as_str() {
+            "left" => Some("text-align: left"),
+            "center" => Some("text-align: center"),
+            "right" => Some("text-align: right"),
+            "justify" => Some("text-align: justify"),
+            _ => None,
+        }
+    }
 }
 
 fn canonical_tag_name(el: &ElementData) -> &str {

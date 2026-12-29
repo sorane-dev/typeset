@@ -31,7 +31,6 @@ pub mod linebreak;
 pub mod math;
 pub mod pdf;
 pub mod style;
-#[cfg(feature = "svg")]
 pub(crate) mod svg_compat;
 pub mod vertical;
 pub mod wasm;

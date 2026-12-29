@@ -564,3 +564,66 @@ entries = ["ch01.md", "ch02.md"]
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn epub_migrates_table_align_and_converts_svg_foreign_objects() {
+    use base64::Engine as _;
+
+    let svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80">"#,
+        r#"<g><foreignObject width="120" height="42">"#,
+        r#"<div xmlns="http://www.w3.org/1999/xhtml" style="text-align: center;">"#,
+        r#"<span class="nodeLabel"><p>Unicode 符号列<br/>(IVS / lang 含む)</p></span>"#,
+        r#"</div></foreignObject></g></svg>"#
+    );
+    let svg_b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+    let html = format!(
+        concat!(
+            "<!DOCTYPE html><html lang=\"ja\"><head><title>Table &amp; SVG</title></head><body>",
+            "<h1>テスト</h1>",
+            "<table align=\"center\"><thead><tr><th align=\"right\">値</th><th align=\"LEFT\">名</th></tr></thead>",
+            "<tbody><tr><td align=\"center\" style=\"color: red;\">42</td><td align=\"justify\">説明</td></tr></tbody></table>",
+            "<figure><img src=\"data:image/svg+xml;base64,{svg_b64}\" alt=\"flow\"/></figure>",
+            "</body></html>"
+        ),
+        svg_b64 = svg_b64
+    );
+
+    let epub_bytes = render_html_to_epub(&html, &[], &EpubOptions::default()).unwrap();
+    let files = unpack_and_validate_epub_zip(&epub_bytes);
+
+    let ch1 = std::str::from_utf8(&files["OEBPS/text/ch001.xhtml"]).unwrap();
+    assert!(
+        !ch1.contains(" align="),
+        "obsolete align attribute leaked: {ch1}"
+    );
+    assert!(
+        ch1.contains("style=\"margin-left: auto; margin-right: auto\""),
+        "{ch1}"
+    );
+    assert!(ch1.contains("style=\"text-align: right\""), "{ch1}");
+    assert!(ch1.contains("style=\"text-align: left\""), "{ch1}");
+    assert!(
+        ch1.contains("style=\"text-align: center; color: red;\""),
+        "{ch1}"
+    );
+    assert!(ch1.contains("style=\"text-align: justify\""), "{ch1}");
+
+    let (svg_name, svg_bytes) = files
+        .iter()
+        .find(|(k, _)| k.starts_with("OEBPS/images/img-") && k.ends_with(".svg"))
+        .expect("SVG data URI should be extracted to OEBPS/images/");
+    let svg_out = std::str::from_utf8(svg_bytes).unwrap();
+    assert!(
+        !svg_out.contains("<foreignObject") && !svg_out.contains("<foreignobject"),
+        "{svg_name} still contains foreignObject: {svg_out}"
+    );
+    assert!(
+        !svg_out.contains("<p>") && !svg_out.contains("</p>"),
+        "{svg_name} still contains <p>: {svg_out}"
+    );
+    assert!(svg_out.contains("<text "), "{svg_out}");
+    assert!(svg_out.contains("<tspan "), "{svg_out}");
+    assert!(svg_out.contains("Unicode 符号列"), "{svg_out}");
+    assert!(svg_out.contains("(IVS / lang 含む)"), "{svg_out}");
+}
