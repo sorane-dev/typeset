@@ -79,20 +79,48 @@ fn find_text_rect_in_cell(
             } = &ti.item
                 && text.contains(needle)
             {
-                // Find the enclosing cell rect drawn around the text run.
+                // Find the enclosing cell bounds drawn around the text run, either as a
+                // filled/stroked `DrawItem::Rect` or as matching top/bottom explicit border
+                // `DrawItem::Line` edges (cells with explicit borders and no fill skip
+                // emitting an unpainted `Rect`).
                 let mut best: Option<(f32, f32)> = None;
+                let mut h_lines: Vec<(f32, f32, f32)> = Vec::new();
                 for ri in &page.items {
-                    if let DrawItem::Rect { rect, .. } = &ri.item
-                        && rect.w > 0.0
-                        && rect.h > 0.0
-                        && *x >= rect.x
-                        && *x < rect.x + rect.w
-                        && *baseline_y >= rect.y
-                        && *baseline_y <= rect.y + rect.h
-                    {
+                    match &ri.item {
+                        DrawItem::Rect { rect, .. }
+                            if rect.w > 0.0
+                                && rect.h > 0.0
+                                && *x >= rect.x
+                                && *x < rect.x + rect.w
+                                && *baseline_y >= rect.y
+                                && *baseline_y <= rect.y + rect.h =>
+                        {
+                            match best {
+                                Some((_, bw)) if bw <= rect.w => {}
+                                _ => best = Some((rect.x, rect.w)),
+                            }
+                        }
+                        DrawItem::Line { x1, y1, x2, y2, .. } if (y1 - y2).abs() < 0.01 => {
+                            let lx = x1.min(*x2);
+                            let lw = (x2 - x1).abs();
+                            if lw > 0.0 && *x >= lx && *x < lx + lw {
+                                h_lines.push((lx, lw, *y1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for &(tx, tw, ty) in &h_lines {
+                    if ty > *baseline_y {
+                        continue;
+                    }
+                    let has_bottom = h_lines.iter().any(|&(bx, bw, by)| {
+                        by >= *baseline_y && (bx - tx).abs() < 0.5 && (bw - tw).abs() < 0.5
+                    });
+                    if has_bottom {
                         match best {
-                            Some((_, bw)) if bw <= rect.w => {}
-                            _ => best = Some((rect.x, rect.w)),
+                            Some((_, bw)) if bw <= tw => {}
+                            _ => best = Some((tx, tw)),
                         }
                     }
                 }
