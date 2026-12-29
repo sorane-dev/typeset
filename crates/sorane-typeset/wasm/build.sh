@@ -33,8 +33,8 @@ version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$repo/crates/sorane-typeset/Ca
 cat > "$scratch/package.json" <<EOF
 {
   "name": "@sorane/typeset",
-  "version": "${version:-1.2.0}",
-  "description": "Pure Rust CSS Paged Media typesetting and PDF engine compiled to WebAssembly",
+  "version": "${version:-1.3.0}",
+  "description": "Pure Rust CSS Paged Media typesetting, PDF, and EPUB 3.3 engine compiled to WebAssembly",
   "homepage": "https://sorane.dev",
   "repository": {
     "type": "git",
@@ -44,6 +44,7 @@ cat > "$scratch/package.json" <<EOF
     "css-paged-media",
     "typesetting",
     "pdf",
+    "epub",
     "wasm",
     "japanese",
     "vertical-rl",

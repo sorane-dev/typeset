@@ -248,3 +248,54 @@ jobs:
           cargo build --locked -p sorane-typeset --features cli --bin sorane-typeset
           VERAPDF_BIN="$HOME/.local/verapdf/verapdf" scripts/verify-pdf-standards.sh --require-verapdf
 
+  epub-standards-audit:
+    name: EPUB 3.3 standards audit (W3C EPUBCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Use Ubuntu archives for Java
+        run: |
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo tee /etc/apt/apt.conf.d/99-sorane-archives >/dev/null <<'EOF'
+          Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";
+          Dir::Etc::sourceparts "-";
+          EOF
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Java runtime and unzip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip
+          if ! command -v java >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends openjdk-21-jre-headless
+          fi
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "epub-standards"
+      - name: Cache W3C EPUBCheck
+        id: cache-epubcheck
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/epubcheck-5.4.0
+          key: epubcheck-5.4.0-${{ runner.os }}-v1
+      - name: Install W3C EPUBCheck
+        if: steps.cache-epubcheck.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/epubcheck.zip" \
+            https://github.com/w3c/epubcheck/releases/download/v5.4.0/epubcheck-5.4.0.zip
+          mkdir -p "$HOME/.local"
+          unzip -q "$tmp/epubcheck.zip" -d "$HOME/.local"
+      - name: Build CLI and verify EPUB 3.3 technical and Japanese vertical outputs
+        run: |
+          cargo build --locked -p sorane-typeset --features cli --bin sorane-typeset
+          EPUBCHECK_JAR="$HOME/.local/epubcheck-5.4.0/epubcheck.jar" \
+            scripts/verify-epub-standards.sh --require-epubcheck
+
+

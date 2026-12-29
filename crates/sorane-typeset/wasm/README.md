@@ -47,6 +47,35 @@ const pdf = await renderHtmlToPdf("<!doctype html><html lang='ja'><body><p>組�
 ]);
 ```
 
+### EPUB 3.3 (no fonts required)
+
+```js
+import { renderHtmlToEpub, renderWebPubToEpub } from "@sorane/typeset";
+
+// Single HTML document (e.g. Japanese vertical-rl book)
+const epub = await renderHtmlToEpub(
+  "<!doctype html><html lang='ja'><body><h1>第一章</h1><p><ruby>縦組<rt>たてぐみ</rt></ruby></p></body></html>",
+  {
+    title: "縦書きサンプル",
+    lang: "ja",
+    author: "Sorane Team",
+    writingMode: "vertical-rl",
+    variant: "compact",
+  },
+);
+
+// Multi-chapter WebPub technical book
+const techEpub = await renderWebPubToEpub(
+  {
+    name: "Tech Handbook",
+    inLanguage: "en",
+    readingProgression: "ltr",
+    readingOrder: [{ url: "ch1.html", name: "Chapter 1" }],
+  },
+  { "ch1.html": "<!doctype html><h1>Chapter 1</h1><pre><code>fn main() {}</code></pre>" },
+);
+```
+
 ### Cloudflare Workers (`wasmBytes` precompiled module)
 
 ```js

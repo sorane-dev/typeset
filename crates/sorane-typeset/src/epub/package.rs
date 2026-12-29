@@ -305,11 +305,13 @@ pub(crate) fn build_nav_xhtml(
     out.push_str("  </nav>\n");
 
     // Landmarks navigation (hidden in spine flow, used by Kindle / Apple Books "Go to Beginning").
+    // Per EPUB 3.3 / EPUBCheck RSC-011, every landmark target must reference a spine item.
+    let toc_spine_chapter = chapters.iter().find(|c| c.is_toc_chapter);
     let first_body = chapters
         .iter()
         .find(|c| !c.is_toc_chapter)
         .or_else(|| chapters.first());
-    if has_cover || first_body.is_some() {
+    if has_cover || toc_spine_chapter.is_some() || first_body.is_some() {
         out.push_str("  <nav epub:type=\"landmarks\" id=\"landmarks\" hidden=\"\">\n");
         out.push_str("    <h2>Landmarks</h2>\n");
         out.push_str("    <ol>\n");
@@ -318,9 +320,13 @@ pub(crate) fn build_nav_xhtml(
                 "      <li><a epub:type=\"cover\" href=\"text/cover.xhtml\">Cover</a></li>\n",
             );
         }
-        out.push_str("      <li><a epub:type=\"toc\" href=\"nav.xhtml\">");
-        push_xml_escaped(&meta.toc_title, &mut out);
-        out.push_str("</a></li>\n");
+        if let Some(toc_ch) = toc_spine_chapter {
+            out.push_str("      <li><a epub:type=\"toc\" href=\"");
+            push_xml_escaped(&toc_ch.opf_href, &mut out);
+            out.push_str("\">");
+            push_xml_escaped(&meta.toc_title, &mut out);
+            out.push_str("</a></li>\n");
+        }
         if let Some(body) = first_body {
             out.push_str("      <li><a epub:type=\"bodymatter\" href=\"");
             push_xml_escaped(&body.opf_href, &mut out);

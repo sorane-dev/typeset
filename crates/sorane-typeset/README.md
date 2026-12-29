@@ -1,14 +1,14 @@
 # sorane-typeset
 
-A browser-independent, deterministic, Pure Rust CSS Paged Media typesetting engine (`MIT OR Apache-2.0`).
+A browser-independent, deterministic, Pure Rust CSS Paged Media typesetting, PDF, and EPUB 3.3 engine (`MIT OR Apache-2.0`).
 
-`sorane-typeset` parses HTML5, CSS Paged Media / GCPM, Presentation MathML, and W3C / Vivliostyle Web Publications (`publication.json`) directly into PDF bytes — with zero MPL dependencies, zero C++ toolchains, zero network access, and zero hidden host-font scanning.
+`sorane-typeset` parses HTML5, CSS Paged Media / GCPM, Presentation MathML, and W3C / Vivliostyle Web Publications (`publication.json`) directly into deterministic PDF or reflowable EPUB 3.3 bytes — with zero MPL dependencies, zero C++ toolchains, zero network access, and zero hidden host-font scanning.
 
 ## Design Guarantees
 
 - **Permissive license (`MIT OR Apache-2.0`)**: safe for embedding in CLIs, libraries, desktop apps, and WebAssembly bundles.
-- **Byte-identical determinism**: identical inputs, stylesheets, and explicit font bytes produce byte-identical `FragmentTree` JSON and PDF output across native and `wasm32-unknown-unknown`.
-- **No implicit system font scanning**: fonts are supplied explicitly via `FontBundle`, inline `@font-face` (`data:` base64 URIs / `local(...)`), or CLI `--auto-fonts` at the binary boundary only.
+- **Byte-identical determinism**: identical inputs, stylesheets, and explicit font bytes produce byte-identical `FragmentTree` JSON, PDF, and EPUB 3.3 output across native and `wasm32-unknown-unknown`.
+- **No implicit system font scanning**: fonts are supplied explicitly via `FontBundle`, inline `@font-face` (`data:` base64 URIs / `local(...)`), or CLI `--auto-fonts` at the binary boundary only (EPUB output requires no fonts).
 - **Hardened offline parsing**: embedded SVGs block local filesystem reads via `<image href>` and nested SVG/SVGZ data URIs (allowing bounded inline raster images up to 8 MiB), WebPub manifest file resolution enforces `canonicalize`-based directory containment against symlink escapes, font registration validates OpenType `head`/`maxp`/shaper integrity up front, and DOM/CSS/MathML/box-tree/layout traversals enforce bounded recursion depth, table-span clamping, and page-count caps.
 - **Long-book scalability & stable IR**: indexed CSS selector bucketing, `OnceLock`-cached UA styles, 32k shaping cache, and $O(1)$ speculative snapshot undo scale cleanly to 300–1,000+ page books with a versioned `FragmentTree` schema (`IR_SCHEMA_VERSION = 1`).
 - **WASM-first**: ships both `full` (default features: `svg` + `hyphenation`) and `compact` (`--no-default-features --features wasm`) builds with a TypeScript/JS wrapper in [`wasm/`](wasm/README.md).
@@ -21,17 +21,19 @@ A browser-independent, deterministic, Pure Rust CSS Paged Media typesetting engi
 | **Pagination & Containers** | Fragmentation-first pagination, `break-before`/`after`/`inside: avoid` (snapshot-and-retry), `orphans`/`widows`, `box-decoration-break: slice \| clone`, multi-page container chrome (horizontal & vertical), `column-count`/`column-gap`/`column-rule`/`column-span: all`/`column-fill: balance \| auto`, page floats (`top`/`bottom`/`block-start`/`block-end`), inline floats (`float: left \| right` wraparound + `clear`), local positioning (`position: relative \| absolute`) |
 | **Sizing & Expressiveness** | `var()` custom properties (case-insensitive), `border-style` (`solid`/`dashed`/`dotted`/`double`), per-corner `border-radius` (1–4 values & individual corners), `background-image` (`linear-gradient(...)` & `url(data:...)`), per-side accent borders, CSS-faithful headings (`font-size`, `font-weight`, `border-bottom`, inline styled spans), `width`/`min-width`/`max-width`/`margin: auto` centering for blocks, images, and tables, `aspect-ratio` (replaced images, auto-height blocks, `taffy` flex/grid items), `visibility: hidden` (space reservation with `visibility: visible` child override), `text-transform` (`uppercase`/`lowercase`/`capitalize`/`full-width`), `white-space: pre-line`, `quotes` / `<q>` nesting (`open-quote`/`close-quote`), `line-height`/`text-indent`/`letter-spacing`, `text-align: justify` (Latin & CJK), deterministic fixed-point Knuth-Plass & balanced paragraph breaking (`text-wrap: pretty \| balance \| nowrap`), Pure Rust Liang automatic hyphenation (`hyphens: auto \| manual \| none` + `&shy;`, `hyphenation` feature), horizontal optical margin alignment (`hanging-punctuation: first \| allow-end \| force-end \| last`), inline chips & `text-decoration` (`text-underline-offset`, `text-decoration-thickness`, `margin-trim`) |
 | **Tables, Flex/Grid, Footnotes & Sidenotes** | `table-layout: fixed \| auto`, `border-collapse: collapse \| separate`, `border-spacing`, cell `vertical-align: top \| middle \| bottom`, content-driven column widths, `<colgroup>`/`<col>` & single-column cell width hints, `<caption>` / `caption-side: top \| bottom`, `colspan`/`rowspan`, repeating `<thead>` and `<tfoot>` (non-final `<tfoot>` copies tagged as PDF/UA-1 `Artifact`), shared horizontal-island table layout in vertical mode, `taffy` sub-layout with row-band pagination for tall Flex/Grid containers, `float: footnote` & multiple named footnote streams (`float: footnote(<name>)`, `data-footnote-stream`, independent numbering & grouped page-bottom sections) with `@footnote` area shrinking, `footnote-display: block \| inline \| compact` horizontal packing, and `footnote-policy: auto \| line`, outer-margin sidenotes (`float: sidenote`, plus vertical-mode top-margin headnotes / 頭注 with X-axis collision avoidance and narrow-margin bottom-footnote fallback), back-of-book index generation (`data-index` / `data-index-sub` / `data-index-sort`, `role="doc-index"`, deduplication, page-range compression, clickable internal links, multi-pass convergence) |
-| **Fonts, Variable Fonts, BiDi & Code Highlighting** | Role fonts (`Regular`/`Bold`/`Italic`/`BoldItalic`/`Mono`/`CjkFallback`), named font families (`add_named_font`, `add_family_alias`, OpenType `name` lookup), WOFF/WOFF2 decoding (`wuff`), inline `@font-face` with `unicode-range` composite families, Variable Fonts (`fvar` axis parsing, `font-variation-settings`, `font-optical-sizing: auto \| none`, continuous `wght` mapping, `krilla` variable font instancing), OpenType `font-feature-settings` & `font-variant-*` (`liga`/`tnum`/`pnum`/`jp04`/`palt`/`vpal`/`ruby`/etc.), Pure Rust UAX #9 BiDi (`dir="rtl"`, `direction`, `unicode-bidi`, bracket mirroring, RTL shaping, L2 visual reordering), lock-free ASCII coverage bitmask, reusable document-wide `ShapingSession`, zero-allocation run measurement & deterministic shaping cache, syntax-highlighted `<pre><code>` preserving `.hl-*` colors, styles, and diff backgrounds |
+| **Fonts, Variable Fonts, BiDi & Code Highlighting** | Role fonts (`Regular`/`Bold`/`Italic`/`BoldItalic`/`Mono`/`CjkFallback`), OTC/TTC collection loading (`add_font_collection`, `--font-collection`, `PATH:*`), named font families (`add_named_font`, `add_family_alias`, OpenType `name` lookup), WOFF/WOFF2 decoding (`wuff`), inline `@font-face` with `unicode-range` composite families, Variable Fonts (`fvar` axis parsing, `font-variation-settings`, `font-optical-sizing: auto \| none`, continuous `wght` mapping, bold family matching, `krilla` variable font instancing), OpenType `locl` language-tag shaping, `font-feature-settings` & `font-variant-*` (`liga`/`tnum`/`pnum`/`jp04`/`palt`/`vpal`/`ruby`/etc.), missing-glyph auditing (`FragmentTree::audit_missing_glyphs`, `--audit-glyphs`, `--fail-on-missing-glyphs`), Pure Rust UAX #9 BiDi (`dir="rtl"`, `direction`, `unicode-bidi`, bracket mirroring, RTL shaping, L2 visual reordering), lock-free ASCII coverage bitmask, reusable document-wide `ShapingSession`, zero-allocation run measurement & deterministic shaping cache, syntax-highlighted `<pre><code>` preserving `.hl-*` colors, styles, and diff backgrounds |
 | **Pure Rust 2D MathML** | OpenType `MATH` v1.0 table parser (`MathConstants`, `italicsCorrection`, `topAccentAttachment`, `MathKern` 4-corner staircase script kerning, `MathVariants` with safe geometric fallbacks), `<mfrac>` (incl. `linethickness="0"` binomials), `<msup>`/`<msub>`/`<msubsup>`/`<mmultiscripts>`, `<msqrt>`/`<mroot>`, `<munder>`/`<mover>`/`<munderover>` (`movablelimits`), `<mtable>`/`<mtr>`/`<mlabeledtr>` (flush-right/left equation numbering)/`<mtd>`, automatic multi-line display math operator breaking, `<mfenced>`, `<mspace>`, `<mphantom>`, `<merror>`, `<menclose>`, `<semantics>`, stretchy vector delimiters, large-operator axis centering, Plane-1 Mathematical Alphanumeric fallback (`U+1D400..=U+1D7FF`) |
 | [Japanese legislation](../../examples/legislation/README.md) | Vertical columns with rules, hanging article labels, repeating comparison headers (supporting embedded images/SVG, nested tables, and cell footnotes without horizontal fallback) and a CLI for five legislative papers from one `.law.json` manuscript |
 | **Japanese Vertical & Horizontal Ruby** | `vertical-rl` RTL spread parity (`:left`/`:right`) & `vertical-lr` left-to-right vertical progression, OpenType `vert` & `ruby` GSUB, Format 14 IVS preservation, UAX #50 rotation, tate-chu-yoko (`text-combine-upright: all \| digits`), emphasis marks (圏点), JLREQ kinsoku & hanging punctuation (`first`/`last`/`allow-end`/`force-end`), double-prime quotes (`U+301D`–`U+301F`) & iteration marks (`U+303B`, `U+3033`/`U+3034`+`U+3035`), vertical per-run `lang` propagation to PDF/UA-1 `/Lang`, vertical `float: sidenote` top-margin headnotes (頭注) with X-axis collision avoidance and narrow-margin fallback, consecutive punctuation compression with residual advance normalization (約物詰め, §3.1.4), line-start opening bracket half-width kerning (行頭始め括弧半角起こし, §3.1.5), CSS Text 4 `text-spacing-trim` (`normal`/`space-all`/`space-first`/`trim-start`) & `text-autospace` (`normal`/`no-autospace`/`ideograph-alpha`/`ideograph-numeric`), vertical & horizontal 2-tier & dual-sided `<rtc>` ruby (`ruby-position: over \| under`, `ruby-align: start \| center \| space-around \| space-between`, `<rp>` suppression, mono-ruby pairs, group/jukugo ruby line-splitting §3.3.5) & jukugo ruby overhang (§3.3), vertical `text-align: justify` & `text-wrap: pretty \| balance`, horizontal islands (`<pre>`, `<table>`, `<svg>`, `<math display="block">`) |
-| **Commercial Print & Standards** | `bleed` & `marks` (`/TrimBox`/`/BleedBox`, crop & registration marks), `DeviceCMYK` & PDF `Separation` spot colors, Tagged PDF (`/StructTreeRoot` with `Table` → `Caption` (first child, PDF/UA-1 Clause 7.5) / `THead` / `TBody` / `TFoot`, `L`/`LI`/`Lbl`/`LBody` lists, `Formula`, monotonic PDF/UA-1 heading levels, `Artifact`-tagged decorative accent bars, and per-element `/Lang`), outlines, clickable links, `PDF/A-2b`, `PDF/A-4` (PDF 2.0), `PDF/X-4` (CMYK `GTS_PDFX` `/OutputIntents` + `/GTS_PDFXVersion`, unconditional `/TrimBox`, XMP metadata stream), `PDF/UA-1` validation, and automated `veraPDF` + ISO 15930-7 audit (`scripts/verify-pdf-standards.sh`) |
-| **Multi-chapter WebPub** | `publication.json` manifest loading and concatenation via `render_webpub_directory_to_pdf` |
+| **Commercial Print & PDF Standards** | `bleed` & `marks` (`/TrimBox`/`/BleedBox`, crop & registration marks), `DeviceCMYK` & PDF `Separation` spot colors, Tagged PDF (`/StructTreeRoot` with `Table` → `Caption` (first child, PDF/UA-1 Clause 7.5) / `THead` / `TBody` / `TFoot`, `L`/`LI`/`Lbl`/`LBody` lists, `Formula`, monotonic PDF/UA-1 heading levels, `Artifact`-tagged decorative accent bars, and per-element `/Lang`), outlines, clickable links, `PDF/A-2b`, `PDF/A-3b` (`--attach` associated files), `PDF/A-4` (PDF 2.0), `PDF/X-4` (CMYK `GTS_PDFX` `/OutputIntents` + `/GTS_PDFXVersion`, unconditional `/TrimBox`, XMP metadata stream), `PDF/UA-1` validation, and automated `veraPDF` + ISO 15930-7 audit (`scripts/verify-pdf-standards.sh`) |
+| **EPUB 3.3 Publishing** | Pure Rust deterministic OCF ZIP writer, strict XHTML5 serializer with deduplicated binary image extraction, cross-chapter link rewriting, SVG & MathML `xmlns`/manifest `properties`, popup footnotes (`epub:type="noteref"`/`"footnote"`), OPF 3.3 + `nav.xhtml` + EPUB 2 `toc.ncx` + cover page, reflowable stylesheets for general technical books (wrapping `<pre><code>`, tables, figures) and Japanese vertical writing (`vertical-rl`/`vertical-lr`, `page-progression-direction="rtl"`, `-epub-*`/`-webkit-*` prefixes, `.tcy`, `.bouten`, ruby, horizontal `<pre>` islands, IVS preservation), audited with W3C `EPUBCheck` (`scripts/verify-epub-standards.sh`) |
+| **Multi-chapter WebPub** | `publication.json` manifest loading, chapter metadata propagation, and rendering to both PDF (`render_webpub_directory_to_pdf`) and EPUB 3.3 (`render_webpub_directory_to_epub`) |
 
 ## Rust Library Usage
 
 ```rust
 use sorane_typeset::{
+    epub::{EpubOptions, EpubWritingMode, render_html_to_epub},
     font::{FontBundle, FontRole},
     pdf::PdfOptions,
     render_html_to_pdf,
@@ -44,6 +46,12 @@ fonts.add_font(FontRole::CjkFallback, std::fs::read("ipag.ttf")?, 0)?;
 let html = r#"<!doctype html><html lang="ja"><body><h1>Hello</h1><p>組版テスト</p></body></html>"#;
 let (_fragment_tree, pdf_bytes) = render_html_to_pdf(html, &[], &fonts, &PdfOptions::default())?;
 std::fs::write("out.pdf", pdf_bytes)?;
+
+// Publish the same source to deterministic EPUB 3.3 (no fonts required)
+let mut epub_opts = EpubOptions::default();
+epub_opts.writing_mode = EpubWritingMode::VerticalRl;
+let epub_bytes = render_html_to_epub(html, &[], &epub_opts)?;
+std::fs::write("out.epub", epub_bytes)?;
 ```
 
 ## CLI Usage (`--features cli`)
@@ -68,6 +76,12 @@ cargo run --locked -p sorane-typeset --features cli -- --webpub --auto-fonts -o 
 # Render a sorane-mark project directly from sorane-mark.toml ([publication] + Mermaid SVGs)
 cargo run --locked -p sorane-typeset --features cli -- --auto-fonts --allow-safe-html -o book.pdf path/to/sorane-mark.toml
 
+# Publish a general technical book (Markdown, WebPub, or sorane-mark.toml) to EPUB 3.3 (no fonts needed)
+sorane-typeset book/ --highlight --cover cover.png --publisher "Sorane Press" -o tech-book.epub
+
+# Publish a Japanese vertical-rl book to EPUB 3.3
+sorane-typeset novel.md --writing-mode vertical-rl --lang ja --allow-safe-html -o novel.epub
+
 # Stream standalone HTML from stdin to PDF on stdout
 cat page.html | sorane-typeset --from html --auto-fonts - -o - > page.pdf
 
@@ -79,7 +93,7 @@ sorane-typeset --auto-fonts \
   -o prepress.pdf doc.html
 ```
 
-Run `scripts/verify-pdf-standards.sh` to validate generated `PDF/A-2b`, `PDF/A-4`, `PDF/UA-1` (via `veraPDF`), and `PDF/X-4` (ISO 15930-7 structural audit) outputs, and `cargo run --release -p sorane-typeset --example bench_corpus -- --json` to record release benchmark timings.
+Run `scripts/verify-pdf-standards.sh` to validate generated `PDF/A-2b`, `PDF/A-4`, `PDF/UA-1` (via `veraPDF`), and `PDF/X-4` (ISO 15930-7 structural audit) outputs, `scripts/verify-epub-standards.sh` to validate generated technical and Japanese vertical EPUB 3.3 outputs (via W3C `EPUBCheck`), and `cargo run --release -p sorane-typeset --example bench_corpus -- --json` to record release benchmark timings.
 
 ## WebAssembly (`@sorane/typeset`)
 
@@ -90,7 +104,7 @@ node scripts/test-typeset-wasm.mjs <wasm-out-dir> target/debug/sorane-typeset
 node scripts/test-typeset-wasm.mjs <wasm-out-dir> target/debug/sorane-typeset --compact
 ```
 
-See [`wasm/README.md`](wasm/README.md) for the JavaScript/TypeScript API (`addFont`, `addNamedFont`, `renderHtmlToPdf`, `renderWebPubToPdf`).
+See [`wasm/README.md`](wasm/README.md) for the JavaScript/TypeScript API (`addFont`, `addNamedFont`, `renderHtmlToPdf`, `renderWebPubToPdf`, `renderHtmlToEpub`, `renderWebPubToEpub`).
 
 ## `sorane-preview` Integration
 

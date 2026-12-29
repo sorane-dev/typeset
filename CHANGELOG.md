@@ -2,6 +2,38 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-29
+
+### Added
+- **Pure Rust EPUB 3.3 Publishing for Technical Books & Japanese Vertical Writing (PR #19)**:
+  - Added `sorane_typeset::epub` (`EpubOptions`, `EpubWritingMode`, `EpubChapter`, `EpubAsset`, `render_html_to_epub`, `render_chapters_to_epub`, `render_webpub_chapters_to_epub`, `render_webpub_manifest_file_to_epub_with_transform`, `render_webpub_directory_to_epub`) and `TypesetError::EpubEncode`.
+  - Built a deterministic, zero-`unsafe` OCF ZIP container writer (`epub/zip.rs`) using `miniz_oxide` (reusing the version already in `Cargo.lock`), strict HTML5-to-XHTML5 serializer (`epub/xhtml.rs`) with deduplicated binary extraction of `data:` URI images, cross-chapter link rewriting, SVG mixed-case tag & SVG/MathML `xmlns` preservation, popup footnote tagging (`epub:type="noteref"`/`"footnote"`, DPUB-ARIA `role`), and heading outline extraction preserving Japanese full-width spaces (`U+3000`).
+  - Built reflowable EPUB 3.3 stylesheets (`epub/css.rs`) for both general technical books (wrapping `<pre><code>`, responsive tables, figures, footnotes) and Japanese vertical writing (`vertical-rl`/`vertical-lr`, `page-progression-direction="rtl"`, `primary-writing-mode`, `-epub-*`/`-webkit-*` prefixes, `.tcy` tate-chu-yoko, `.bouten`/`.kenten` emphasis marks, ruby, horizontal `<pre>` islands, IVS preservation), with `@page` / `@media print` / Shadow DOM `:host` CSS sanitization and real CSS-cascade writing-mode detection.
+  - Wired CLI EPUB output (`--format epub` or automatic `-o *.epub` detection without requiring font files, plus `--cover`, `--publisher`, `--rights`, `--epub-modified`, `--no-ncx`, `--no-epub-base-css`, and `--writing-mode vertical-rl|vertical-lr`) across Markdown, HTML, WebPub (`publication.json`), `sorane-mark.toml`, and legislation inputs.
+  - Exposed `renderHtmlToEpub` and `renderWebPubToEpub` (plus `parse_epub_options_json` / `parse_epub_writing_mode`) in `@sorane/typeset` WebAssembly bindings (`src/wasm.rs`, `wasm/loader.mjs`, `wasm/loader.d.mts`).
+- **W3C EPUBCheck CI Audit**:
+  - Added `scripts/verify-epub-standards.sh` validating representative technical book and Japanese vertical (`vertical-rl` / `vertical-lr`) EPUB 3.3 fixtures for determinism, OCF ZIP/XML structure, and W3C `EPUBCheck v5.4.0` (`--failonwarnings`, 0 errors / 0 warnings), wired into the `epub-standards-audit` CI job.
+- **OTC/TTC Collections, OpenType `locl`, Missing-Glyph Audit & Markdown Figures (PR #14)**:
+  - Added `FontBundle::add_font_collection` / `add_named_font_collection` (sharing one `Arc<Vec<u8>>` across all faces), CLI `--font-collection` and `PATH:*` wildcard specs, and raised the explicit font container limit to 256 MiB for pan-CJK VF OTCs while preserving the 32 MiB cap for inline CSS data URIs.
+  - Propagated BCP 47 `lang` tags to `rustybuzz::UnicodeBuffer::set_language` (`shape_run_full_lang` / `shape_run_vertical_full_lang`) for OpenType `locl` regional glyph variants.
+  - Added `FragmentTree::audit_missing_glyphs` and CLI `--audit-glyphs` / `--fail-on-missing-glyphs` flags.
+  - Promoted standalone captioned Markdown images to `<figure>`/`<figcaption>` and applied `{width=...}` / `{height=...}` image attribute blocks in the CLI.
+- **WebPub Metadata & PDF/A-3 Attachment Propagation (PR #16)**:
+  - Propagated chapter `<meta>` tags and explicit `PdfMetadata` / `--attach` associated files through WebPub PDF rendering (`render_webpub_chapters_to_pdf_with_metadata`, `render_webpub_manifest_file_with_transform_and_metadata`, `render_webpub_directory_to_pdf_with_metadata`).
+
+### Fixed
+- **Unpainted PDF Paths & Table Cell Rendering (PR #17, PR #18)**:
+  - Skipped unpainted `DrawItem::Rect` / `RoundedRect` / `Path` items (`fill.is_none() && stroke.is_none()`) in `pdf/mod.rs` and stopped emitting no-op artifact rectangles for content-bearing table cells with explicit borders and no background fill in `layout/table.rs`, preventing `krilla::surface::Surface::draw_path` from defaulting to a solid black fill.
+- **Fonts & Layout Fixes (PR #14)**:
+  - Fixed Variable Font bold/regular family matching via `FontFaceEntry::supports_bold_style`.
+  - Resolved chapter-relative cross-chapter links in `combine_webpub_chapters`.
+  - Fixed named-page scope leak when `break-before: page` and `page: <name>` co-occur, prevented `TableCell` borders from leaking as inline rounded pills, and improved `keep_with_next` headroom.
+- **EPUB 3.3 Conformance**:
+  - Restricted `nav.xhtml` landmarks to spine items only (resolving EPUBCheck `RSC-011`) and stripped Shadow DOM `:host` / `:host(...)` selectors during EPUB CSS sanitization (resolving EPUBCheck `CSS-008`).
+
+### Documentation
+- Updated `README.md`, `crates/sorane-typeset/README.md`, and `crates/sorane-typeset/wasm/README.md` with EPUB 3.3 library, CLI, WASM, and `verify-epub-standards.sh` documentation as well as v1.3.0 font/WebPub features.
+
 ## [1.2.0] - 2026-12-28
 
 ### Added

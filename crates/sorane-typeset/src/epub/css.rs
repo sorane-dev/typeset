@@ -449,7 +449,100 @@ pub(crate) fn sanitize_css_for_epub(css: &str) -> String {
         i += ch.len_utf8();
     }
 
+    strip_shadow_host_selectors(out.trim())
+}
+
+/// Remove Shadow DOM `:host` / `:host(...)` selectors (e.g. from web-component stylesheets
+/// such as `sorane-mark`'s standalone highlight CSS) which EPUBCheck rejects with `CSS-008`.
+fn strip_shadow_host_selectors(css: &str) -> String {
+    if !css.to_ascii_lowercase().contains(":host") {
+        return css.to_owned();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&css[start..i]);
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let end = skip_css_string(bytes, i);
+            out.push_str(&css[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b':' && css[i..].len() >= 5 && css[i..i + 5].eq_ignore_ascii_case(":host") {
+            let next = bytes.get(i + 5).copied();
+            let end = if next == Some(b'(') {
+                Some(skip_balanced_parens(bytes, i + 5))
+            } else if next.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_') {
+                Some(i + 5)
+            } else {
+                None
+            };
+            if let Some(host_end) = end {
+                // Case 1: preceded by a comma in a selector list -> drop `, ... :host(...)`.
+                let trimmed_len = out.trim_end().len();
+                if trimmed_len > 0 && out.as_bytes()[trimmed_len - 1] == b',' {
+                    out.truncate(trimmed_len - 1);
+                    i = host_end;
+                    continue;
+                }
+                // Case 2: followed by a comma in a selector list -> drop `:host(...) ,`.
+                let mut after = host_end;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after < bytes.len() && bytes[after] == b',' {
+                    after += 1;
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    i = after;
+                    continue;
+                }
+                // Case 3: standalone selector -> fall back to `:root`.
+                out.push_str(":root");
+                i = host_end;
+                continue;
+            }
+        }
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
     out.trim().to_owned()
+}
+
+fn skip_balanced_parens(bytes: &[u8], open_idx: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_css_string(bytes, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
 }
 
 /// Detect whether the document's root (`<html>` or `<body>`) resolves to vertical writing mode
@@ -627,6 +720,25 @@ pre { background: #f6f8fa; }
         assert_eq!(
             detect_writing_mode_from_css(&dom, "body { color: black; }"),
             None
+        );
+    }
+
+    #[test]
+    fn sanitize_css_strips_shadow_dom_host_selectors() {
+        let input = r#"
+:host,
+:root { --accent: #0969da; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]),
+  :host(:not([data-theme="light"])) { --accent: #58a6ff; }
+}
+"#;
+        let out = sanitize_css_for_epub(input);
+        assert!(!out.contains(":host"), "got: {out}");
+        assert!(out.contains(":root { --accent: #0969da; }"), "got: {out}");
+        assert!(
+            out.contains(":root:not([data-theme=\"light\"]) { --accent: #58a6ff; }"),
+            "got: {out}"
         );
     }
 }
