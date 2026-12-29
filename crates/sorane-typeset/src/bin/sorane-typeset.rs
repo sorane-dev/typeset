@@ -25,13 +25,17 @@ use sorane_mark::{
     generate_toc_html,
 };
 use sorane_typeset::{
+    epub::{
+        EpubAsset, EpubOptions, EpubWritingMode, render_html_to_epub,
+        render_webpub_chapters_to_epub, render_webpub_manifest_file_to_epub_with_transform,
+    },
     font::{FontBundle, FontRole},
     layout::{DrawItem, FragmentTree, PageFragment, SemanticTag, TableCellTag, paginate_document},
     pdf::{
         PdfAttachment, PdfAttachmentRelationship, PdfMetadata, PdfOptions, render_pdf_with_metadata,
     },
     prepare_document,
-    wasm::parse_pdf_standard,
+    wasm::{parse_epub_writing_mode, parse_pdf_standard},
     webpub::{
         WebPubLink, WebPubManifest, inline_local_images_in_html, parse_webpub_manifest,
         render_webpub_chapters_to_pdf_with_metadata,
@@ -51,9 +55,10 @@ or '-' for stdin (default: '-').
 Mode & Output:
       --from markdown|html|webpub|project|legislation
                                     Override input format detection
+      --format pdf|epub             Output format (auto-detects epub when -o ends with .epub)
       --part NAME                   Legislative paper: outline, bill, reason, comparison, references
       --webpub                      Alias for --from webpub
-  -o, --out FILE                    Write PDF to FILE (or '-' for stdout; default: '-')
+  -o, --out FILE                    Write PDF/EPUB to FILE (or '-' for stdout; default: '-')
       --profile NAME                Japanese typesetting profile (jp-general, jp-government,
                                     jp-diet-bill, jp-amendment, jp-gazette, jp-book, jp-report)
       check                         JSON report instead of PDF, fail on layout errors
@@ -63,7 +68,7 @@ Mode & Output:
       --fail-on-missing-glyphs      Audit glyphs and exit non-zero if any .notdef glyph is found
       --dump-ir FILE                Write paginated FragmentTree JSON to FILE
 
-Fonts (explicit by default for deterministic output):
+Fonts (explicit by default for deterministic PDF output; not required for EPUB):
       --font-regular PATH[:INDEX|:*]
       --font-bold PATH[:INDEX|:*]
       --font-italic PATH[:INDEX|:*]
@@ -78,7 +83,7 @@ Fonts (explicit by default for deterministic output):
 Markdown / Standalone options:
       --page-size SIZE              CSS @page size (e.g. A4, A5, B5)
       --page-margin MARGIN          CSS @page margin (e.g. '18mm 16mm')
-      --writing-mode horizontal|vertical
+      --writing-mode horizontal|vertical|vertical-rl|vertical-lr
       --spread                      Enable left/right spread CSS
       --title-page                  Generate a title page from front matter / H1
       --inline-footnotes            Render paged footnotes inline
@@ -88,21 +93,27 @@ Markdown / Standalone options:
       --allow-safe-html             Allow strict XSS-safe raw HTML & heading classes in Markdown
       --no-print-styles             Omit print stylesheets in standalone HTML
 
-CSS & PDF options:
+CSS, PDF & EPUB options:
       --extra-css FILE              Append extra stylesheet (repeatable)
-      --title TEXT                  PDF metadata title
-      --lang LANG                   PDF metadata RFC 3066 language tag
-      --author TEXT                 PDF metadata author (repeatable)
-      --subject TEXT                PDF metadata subject / description
-      --keywords LIST               PDF metadata keywords (comma-separated, repeatable)
+      --title TEXT                  Document metadata title
+      --lang LANG                   Document metadata BCP 47 / RFC 3066 language tag
+      --author TEXT                 Document metadata author (repeatable)
+      --subject TEXT                Document metadata subject / description
+      --keywords LIST               Document metadata keywords (comma-separated, repeatable)
       --creator TEXT                PDF metadata creator tool name
-      --document-id ID              PDF metadata document identifier
+      --document-id ID              Document unique identifier (PDF / EPUB dc:identifier)
       --attach PATH[:MIME[:DESC]]   Embed associated file in PDF/A-3 / PDF (repeatable, max 16 MiB)
       --no-tagged                   Disable Tagged PDF (/StructTreeRoot)
       --no-links                    Disable clickable PDF link annotations
       --pdf-standard default|pdf-a2b|pdf-a3b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1|pdf-a3b-ua1
       --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4)
       --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4 /OutputIntents
+      --cover PATH                  EPUB cover image file (PNG, JPEG, WebP, SVG; max 16 MiB)
+      --publisher TEXT              EPUB dc:publisher metadata
+      --rights TEXT                 EPUB dc:rights copyright/license statement
+      --epub-modified TIMESTAMP     EPUB dcterms:modified UTC timestamp (YYYY-MM-DDThh:mm:ssZ)
+      --no-ncx                      Omit EPUB 2 compatibility toc.ncx
+      --no-epub-base-css            Omit built-in EPUB base stylesheet
   -h, --help                        Print this help message
   -V, --version                     Print version
 ";
@@ -114,6 +125,12 @@ enum InputMode {
     Html,
     WebPub,
     ProjectConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Pdf,
+    Epub,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +151,7 @@ struct NamedFontArg {
 struct CliConfig {
     input: String,
     mode: Option<InputMode>,
+    output_format: Option<OutputFormat>,
     part: Option<String>,
     out: String,
     dump_ir: Option<PathBuf>,
@@ -148,6 +166,7 @@ struct CliConfig {
     page_size: Option<String>,
     page_margin: Option<String>,
     writing_mode: Option<WritingMode>,
+    epub_writing_mode: Option<EpubWritingMode>,
     profile: Option<Profile>,
     check: bool,
     spread: bool,
@@ -160,6 +179,12 @@ struct CliConfig {
     no_print_styles: bool,
     pdf: PdfOptions,
     pdf_metadata: PdfMetadata,
+    epub_cover: Option<PathBuf>,
+    epub_publisher: Option<String>,
+    epub_rights: Option<String>,
+    epub_modified: Option<String>,
+    epub_no_ncx: bool,
+    epub_no_base_css: bool,
 }
 
 impl Default for CliConfig {
@@ -167,6 +192,7 @@ impl Default for CliConfig {
         Self {
             input: "-".to_owned(),
             mode: None,
+            output_format: None,
             part: None,
             out: "-".to_owned(),
             dump_ir: None,
@@ -181,6 +207,7 @@ impl Default for CliConfig {
             page_size: None,
             page_margin: None,
             writing_mode: None,
+            epub_writing_mode: None,
             profile: None,
             check: false,
             spread: false,
@@ -193,6 +220,12 @@ impl Default for CliConfig {
             no_print_styles: false,
             pdf: PdfOptions::default(),
             pdf_metadata: PdfMetadata::default(),
+            epub_cover: None,
+            epub_publisher: None,
+            epub_rights: None,
+            epub_modified: None,
+            epub_no_ncx: false,
+            epub_no_base_css: false,
         }
     }
 }
@@ -299,14 +332,38 @@ fn parse_mode(raw: &str) -> Result<InputMode, String> {
     }
 }
 
-fn parse_writing_mode(raw: &str) -> Result<WritingMode, String> {
+fn parse_output_format(raw: &str) -> Result<OutputFormat, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "horizontal" | "horizontal-tb" => Ok(WritingMode::Horizontal),
-        "vertical" | "vertical-rl" => Ok(WritingMode::Vertical),
-        other => Err(format!(
-            "unknown --writing-mode {other:?}; expected horizontal or vertical"
-        )),
+        "pdf" => Ok(OutputFormat::Pdf),
+        "epub" | "epub3" => Ok(OutputFormat::Epub),
+        other => Err(format!("unknown --format {other:?}; expected pdf or epub")),
     }
+}
+
+fn detect_output_format(cfg: &CliConfig) -> OutputFormat {
+    if let Some(fmt) = cfg.output_format {
+        return fmt;
+    }
+    if cfg.out != "-"
+        && Path::new(&cfg.out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("epub"))
+    {
+        return OutputFormat::Epub;
+    }
+    OutputFormat::Pdf
+}
+
+fn parse_writing_mode(raw: &str) -> Result<(WritingMode, EpubWritingMode), String> {
+    let epub_wm = parse_epub_writing_mode(raw)?;
+    let mark_wm = match epub_wm {
+        EpubWritingMode::VerticalRl | EpubWritingMode::VerticalLr => WritingMode::Vertical,
+        EpubWritingMode::HorizontalLtr | EpubWritingMode::HorizontalRtl | EpubWritingMode::Auto => {
+            WritingMode::Horizontal
+        }
+    };
+    Ok((mark_wm, epub_wm))
 }
 
 fn parse_args<I>(iter: I) -> Result<Option<CliConfig>, String>
@@ -350,6 +407,10 @@ where
             "--from" => {
                 let val = next_value(&mut args, "--from")?;
                 cfg.mode = Some(parse_mode(&val)?);
+            }
+            "--format" => {
+                let val = next_value(&mut args, "--format")?;
+                cfg.output_format = Some(parse_output_format(&val)?);
             }
             "--part" => cfg.part = Some(next_value(&mut args, s)?),
             "--webpub" => cfg.mode = Some(InputMode::WebPub),
@@ -412,7 +473,9 @@ where
             "--page-margin" => cfg.page_margin = Some(next_value(&mut args, "--page-margin")?),
             "--writing-mode" => {
                 let val = next_value(&mut args, "--writing-mode")?;
-                cfg.writing_mode = Some(parse_writing_mode(&val)?);
+                let (mark_wm, epub_wm) = parse_writing_mode(&val)?;
+                cfg.writing_mode = Some(mark_wm);
+                cfg.epub_writing_mode = Some(epub_wm);
             }
             "--spread" => cfg.spread = true,
             "--title-page" => cfg.title_page = true,
@@ -493,6 +556,20 @@ where
                 let attachment = parse_attach_arg(&spec)?;
                 cfg.pdf_metadata = cfg.pdf_metadata.with_attachment(attachment);
             }
+            "--cover" => {
+                cfg.epub_cover = Some(PathBuf::from(next_value(&mut args, "--cover")?));
+            }
+            "--publisher" => {
+                cfg.epub_publisher = Some(next_value(&mut args, "--publisher")?);
+            }
+            "--rights" => {
+                cfg.epub_rights = Some(next_value(&mut args, "--rights")?);
+            }
+            "--epub-modified" => {
+                cfg.epub_modified = Some(next_value(&mut args, "--epub-modified")?);
+            }
+            "--no-ncx" => cfg.epub_no_ncx = true,
+            "--no-epub-base-css" => cfg.epub_no_base_css = true,
             other => return Err(format!("unknown option: {other}\n\n{USAGE}")),
         }
     }
@@ -1542,11 +1619,390 @@ fn write_layout_report(
     })
 }
 
+fn load_epub_cover_asset(path: &Path) -> Result<EpubAsset, String> {
+    const MAX_COVER_BYTES: u64 = 16 * 1024 * 1024;
+    let file = fs::File::open(path)
+        .map_err(|e| format!("failed to open --cover {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat --cover {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("--cover {} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_COVER_BYTES {
+        return Err(format!(
+            "--cover {} exceeds 16 MiB limit ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_COVER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read --cover {}: {e}", path.display()))?;
+    if buf.is_empty() || buf.len() as u64 > MAX_COVER_BYTES {
+        return Err(format!(
+            "--cover {} must be non-empty and at most 16 MiB",
+            path.display()
+        ));
+    }
+    let (ext, mime) = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => ("png", "image/png"),
+        Some("jpg" | "jpeg") => ("jpg", "image/jpeg"),
+        Some("webp") => ("webp", "image/webp"),
+        Some("svg") => ("svg", "image/svg+xml"),
+        Some("gif") => ("gif", "image/gif"),
+        other => {
+            return Err(format!(
+                "unsupported --cover image extension {other:?}; expected png, jpg, jpeg, webp, gif, or svg"
+            ));
+        }
+    };
+    Ok(EpubAsset::new(format!("images/cover.{ext}"), mime, buf))
+}
+
+fn build_cli_epub_options(cfg: &CliConfig) -> Result<EpubOptions, String> {
+    let mut opts = EpubOptions::from_pdf_options_and_metadata(&cfg.pdf, &cfg.pdf_metadata);
+    if let Some(wm) = cfg.epub_writing_mode {
+        opts.writing_mode = wm;
+    }
+    opts.publisher = cfg.epub_publisher.clone();
+    opts.rights = cfg.epub_rights.clone();
+    opts.modified = cfg.epub_modified.clone();
+    opts.include_ncx = !cfg.epub_no_ncx;
+    opts.include_base_css = !cfg.epub_no_base_css;
+    if let Some(ref cover_path) = cfg.epub_cover {
+        opts.cover_image = Some(load_epub_cover_asset(cover_path)?);
+    }
+    Ok(opts)
+}
+
+fn run_epub_webpub_mode(
+    cfg: &CliConfig,
+    css_refs: &[&str],
+    epub_opts: &EpubOptions,
+) -> Result<Vec<u8>, String> {
+    let input_path = Path::new(&cfg.input);
+    let (dir, manifest_path) = if input_path.is_dir() {
+        (input_path, input_path.join("publication.json"))
+    } else {
+        let d = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        (d, input_path.to_path_buf())
+    };
+    let canon_dir = fs::canonicalize(dir).map_err(|e| {
+        format!(
+            "failed to resolve publication directory {}: {e}",
+            dir.display()
+        )
+    })?;
+    let manifest_rel = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid manifest filename: {}", manifest_path.display()))?;
+    let canon_manifest = resolve_contained_file_under(&canon_dir, dir, manifest_rel, "manifest")
+        .map_err(|e| e.to_string())?;
+    let manifest_text = fs::read_to_string(&canon_manifest)
+        .map_err(|e| format!("failed to read {}: {e}", canon_manifest.display()))?;
+    let manifest = parse_webpub_manifest(&manifest_text).map_err(|e| e.to_string())?;
+    let manifest_lang = manifest.in_language.clone();
+
+    let render_opts = RenderOptions {
+        heading_ids: HeadingIds::Docs,
+        footnotes: FootnoteMode::Endnotes,
+        sectionize: cfg.sectionize,
+        highlight_code: cfg.highlight,
+        allow_safe_html: cfg.allow_safe_html,
+        ..RenderOptions::default()
+    };
+
+    render_webpub_manifest_file_to_epub_with_transform(
+        &canon_manifest,
+        &[],
+        css_refs,
+        epub_opts,
+        |url, _path, raw| {
+            if is_markdown_path(url) {
+                let (html, _, _) =
+                    render_markdown_chapter_html(raw, &render_opts, None, manifest_lang.as_deref())
+                        .map_err(sorane_typeset::TypesetError::EpubEncode)?;
+                Ok(html)
+            } else {
+                Ok(raw.to_owned())
+            }
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn run_epub_project_config_mode(
+    cfg: &CliConfig,
+    css_refs: &[&str],
+    base_epub_opts: &EpubOptions,
+) -> Result<Vec<u8>, String> {
+    let input_path = Path::new(&cfg.input);
+    let (project_dir, toml_path) = if input_path.is_dir() {
+        (input_path, input_path.join("sorane-mark.toml"))
+    } else {
+        let d = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        (d, input_path.to_path_buf())
+    };
+    let canon_dir = fs::canonicalize(project_dir).map_err(|e| {
+        format!(
+            "failed to resolve project directory {}: {e}",
+            project_dir.display()
+        )
+    })?;
+    let toml_rel = toml_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid config filename: {}", toml_path.display()))?;
+    let canon_toml = resolve_contained_file_under(&canon_dir, project_dir, toml_rel, "config")
+        .map_err(|e| e.to_string())?;
+    let toml_text = fs::read_to_string(&canon_toml)
+        .map_err(|e| format!("failed to read {}: {e}", canon_toml.display()))?;
+    let project = ProjectConfig::from_toml(&toml_text).map_err(|e| e.to_string())?;
+    let pub_cfg = project
+        .publication
+        .ok_or_else(|| "sorane-mark.toml is missing [publication] section".to_owned())?;
+    if pub_cfg.entries.is_empty() {
+        return Err("[publication].entries in sorane-mark.toml is empty".to_owned());
+    }
+
+    let had_options = project.options.is_some();
+    let mut render_opts = project.options.unwrap_or_default();
+    if !had_options {
+        render_opts.heading_ids = HeadingIds::Docs;
+    }
+    render_opts.footnotes = FootnoteMode::Endnotes;
+    if pub_cfg.sectionize || cfg.sectionize {
+        render_opts.sectionize = true;
+    }
+    if pub_cfg.allow_safe_html || cfg.allow_safe_html {
+        render_opts.allow_safe_html = true;
+    }
+    if cfg.highlight {
+        render_opts.highlight_code = true;
+    }
+
+    let theme = if let Some(theme_path) = project.theme.as_deref()
+        && theme_path != "auto"
+        && (theme_path.to_ascii_lowercase().ends_with(".yaml")
+            || theme_path.to_ascii_lowercase().ends_with(".yml"))
+    {
+        let resolved =
+            resolve_contained_file_under(&canon_dir, project_dir, theme_path, "theme YAML")
+                .map_err(|e| e.to_string())?;
+        let yaml = fs::read_to_string(&resolved)
+            .map_err(|e| format!("failed to read theme {}: {e}", resolved.display()))?;
+        Some(Theme::from_yaml(&yaml).map_err(|e| format!("invalid theme YAML: {e}"))?)
+    } else {
+        None
+    };
+
+    let pub_theme_css = if let Some(theme_path) = pub_cfg.theme.as_deref()
+        && theme_path.to_ascii_lowercase().ends_with(".css")
+    {
+        let resolved =
+            resolve_contained_file_under(&canon_dir, project_dir, theme_path, "publication CSS")
+                .map_err(|e| e.to_string())?;
+        Some(resolve_css_imports_from_file(&resolved, &canon_dir).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let standalone_opts = project.standalone.unwrap_or_default();
+    let lang = pub_cfg
+        .lang
+        .as_deref()
+        .or(standalone_opts.lang.as_deref())
+        .or(cfg.pdf.lang.as_deref())
+        .unwrap_or("en");
+
+    let effective_mark_wm = cfg.writing_mode.unwrap_or_else(|| {
+        if pub_cfg.writing_mode != WritingMode::default() {
+            pub_cfg.writing_mode
+        } else {
+            standalone_opts.writing_mode
+        }
+    });
+
+    let mut reading_order: Vec<WebPubLink> = Vec::with_capacity(pub_cfg.entries.len());
+    let mut chapters: Vec<(String, String)> = Vec::with_capacity(pub_cfg.entries.len());
+    let mut theme_css: Option<String> = None;
+
+    for entry in &pub_cfg.entries {
+        let chapter_path =
+            resolve_contained_file_under(&canon_dir, project_dir, entry, "publication entry")
+                .map_err(|e| e.to_string())?;
+        let raw_text = fs::read_to_string(&chapter_path)
+            .map_err(|e| format!("failed to read entry {}: {e}", chapter_path.display()))?;
+        let (raw_html, extracted_title) = if is_markdown_path(entry) {
+            let (html, title, tcss) =
+                render_markdown_chapter_html(&raw_text, &render_opts, theme.as_ref(), Some(lang))?;
+            if theme_css.is_none() {
+                theme_css = tcss;
+            }
+            (html, title)
+        } else {
+            let parsed = sorane_typeset::dom::parse_html(&raw_text);
+            let title = parsed.title();
+            (raw_text, title)
+        };
+        let chapter_dir = chapter_path.parent().unwrap_or(project_dir);
+        let html = inline_local_images_in_html(&raw_html, chapter_dir, &canon_dir);
+        let title = extracted_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
+                Path::new(entry)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(entry)
+                    .to_owned()
+            });
+        reading_order.push(WebPubLink {
+            url: entry.clone(),
+            name: Some(title),
+            rel: Vec::new(),
+            page_break_before: None,
+        });
+        chapters.push((entry.clone(), html));
+    }
+
+    let manifest = WebPubManifest {
+        name: pub_cfg
+            .title
+            .clone()
+            .or_else(|| standalone_opts.title.clone()),
+        in_language: Some(lang.to_owned()),
+        reading_progression: Some(match effective_mark_wm {
+            WritingMode::Vertical => "rtl".to_owned(),
+            #[allow(unreachable_patterns)]
+            _ => "ltr".to_owned(),
+        }),
+        reading_order,
+        resources: Vec::new(),
+    };
+
+    let mut merged_css: Vec<String> = Vec::new();
+    if let Some(css) = theme_css {
+        merged_css.push(css);
+    }
+    if let Some(css) = pub_theme_css {
+        merged_css.push(css);
+    }
+    for css in css_refs {
+        merged_css.push((*css).to_owned());
+    }
+    let merged_css_refs: Vec<&str> = merged_css.iter().map(String::as_str).collect();
+
+    let mut epub_opts = base_epub_opts.clone();
+    if epub_opts.authors.is_empty()
+        && let Some(author) = pub_cfg.author.clone()
+    {
+        epub_opts.authors.push(author);
+    }
+    if epub_opts.toc_title.is_none() {
+        epub_opts.toc_title = pub_cfg.toc_title.clone();
+    }
+    if epub_opts.writing_mode == EpubWritingMode::Auto && effective_mark_wm == WritingMode::Vertical
+    {
+        epub_opts.writing_mode = EpubWritingMode::VerticalRl;
+    }
+
+    render_webpub_chapters_to_epub(&manifest, &chapters, &merged_css_refs, &epub_opts)
+        .map_err(|e| e.to_string())
+}
+
+fn run_epub_output(cfg: &CliConfig, mode: InputMode, css_refs: &[&str]) -> Result<Vec<u8>, String> {
+    if cfg.check || cfg.dump_ir.is_some() || cfg.layout_report.is_some() || cfg.audit_glyphs {
+        return Err(
+            "check, --dump-ir, --layout-report, and --audit-glyphs are only supported for PDF output"
+                .to_owned(),
+        );
+    }
+    let mut epub_opts = build_cli_epub_options(cfg)?;
+    match mode {
+        InputMode::WebPub => run_epub_webpub_mode(cfg, css_refs, &epub_opts),
+        InputMode::ProjectConfig => run_epub_project_config_mode(cfg, css_refs, &epub_opts),
+        InputMode::Html | InputMode::Legislation | InputMode::Markdown => {
+            let source = read_input_text(&cfg.input)?;
+            let html = match mode {
+                InputMode::Legislation => sorane_mark::legislation::render_with_profile(
+                    &source,
+                    cfg.part.as_deref(),
+                    cfg.profile,
+                    cfg.writing_mode,
+                )?,
+                InputMode::Markdown => {
+                    let render_opts = RenderOptions {
+                        heading_ids: HeadingIds::Docs,
+                        footnotes: FootnoteMode::Endnotes,
+                        sectionize: cfg.sectionize,
+                        highlight_code: cfg.highlight,
+                        allow_safe_html: cfg.allow_safe_html,
+                        ..RenderOptions::default()
+                    };
+                    let mut standalone_opts = StandaloneOptions {
+                        print_styles: false,
+                        writing_mode: cfg.writing_mode.unwrap_or_default(),
+                        typesetting: cfg.profile.map(Settings::new),
+                        include_title_page: cfg.title_page,
+                        ..StandaloneOptions::default()
+                    };
+                    let rendered = sorane_mark::Renderer::with_options(&render_opts)
+                        .render(&source)
+                        .map_err(|e| format!("failed to render Markdown: {e}"))?;
+                    if let Some(ref meta) = rendered.document.metadata {
+                        Settings::from_metadata(meta)?;
+                        standalone_opts.apply_metadata(meta);
+                    }
+                    if let Some(wm) = cfg.writing_mode {
+                        standalone_opts.writing_mode = wm;
+                    }
+                    if epub_opts.writing_mode == EpubWritingMode::Auto
+                        && standalone_opts.writing_mode == WritingMode::Vertical
+                    {
+                        epub_opts.writing_mode = EpubWritingMode::VerticalRl;
+                    }
+                    enhance_markdown_figures(&rendered.standalone_html(&standalone_opts))
+                }
+                InputMode::Html => source,
+                InputMode::WebPub | InputMode::ProjectConfig => unreachable!(),
+            };
+            let html = if cfg.input != "-" {
+                let input_dir = Path::new(&cfg.input)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Ok(canon_root) = fs::canonicalize(input_dir) {
+                    inline_local_images_in_html(&html, input_dir, &canon_root)
+                } else {
+                    html
+                }
+            } else {
+                html
+            };
+            render_html_to_epub(&html, css_refs, &epub_opts).map_err(|e| e.to_string())
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let Some(cfg) = parse_args(env::args_os().skip(1))? else {
         return Ok(());
     };
-    let fonts = load_fonts(&cfg)?;
+    let output_format = detect_output_format(&cfg);
 
     let mut owned_css: Vec<String> = Vec::with_capacity(cfg.extra_css.len());
     let mode = detect_mode(&cfg.input, cfg.mode);
@@ -1574,6 +2030,13 @@ fn run() -> Result<(), String> {
     if cfg.part.is_some() && mode != InputMode::Legislation {
         return Err("--part requires legislation input".into());
     }
+
+    if output_format == OutputFormat::Epub {
+        let epub_bytes = run_epub_output(&cfg, mode, &css_refs)?;
+        return write_output(&cfg.out, &epub_bytes);
+    }
+
+    let fonts = load_fonts(&cfg)?;
     let (tree, pdf_bytes) = match mode {
         InputMode::WebPub => run_webpub_mode(&cfg, &css_refs, &fonts)?,
         InputMode::ProjectConfig => run_project_config_mode(&cfg, &css_refs, &fonts)?,

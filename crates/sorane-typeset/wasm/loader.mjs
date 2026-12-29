@@ -255,6 +255,55 @@ export async function renderWebPubToPdf(manifest, resources, fonts, options = {}
   );
 }
 
+function toEpubOptionsJson(options) {
+  if (!options) return undefined;
+  const payload = {};
+  if (options.title !== undefined) payload.title = options.title;
+  if (options.lang !== undefined) payload.lang = options.lang;
+  if (options.identifier !== undefined) payload.identifier = options.identifier;
+  if (options.modified !== undefined) payload.modified = options.modified;
+  if (options.author !== undefined) payload.author = options.author;
+  if (options.authors !== undefined) payload.authors = options.authors;
+  if (options.publisher !== undefined) payload.publisher = options.publisher;
+  if (options.description !== undefined) payload.description = options.description;
+  if (options.subjects !== undefined) payload.subjects = options.subjects;
+  if (options.rights !== undefined) payload.rights = options.rights;
+  if (options.writingMode !== undefined) payload.writing_mode = options.writingMode;
+  if (options.includeBaseCss !== undefined) payload.include_base_css = options.includeBaseCss;
+  if (options.includeNcx !== undefined) payload.include_ncx = options.includeNcx;
+  if (options.tocTitle !== undefined) payload.toc_title = options.tocTitle;
+  if (options.coverImage !== undefined) {
+    const view = toUint8Array(options.coverImage, "options.coverImage");
+    payload.cover_image_base64 = bytesToBase64(view);
+  }
+  if (options.coverMediaType !== undefined) payload.cover_media_type = options.coverMediaType;
+  return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined;
+}
+
+/**
+ * Convert HTML5 + optional extra CSS directly into deterministic EPUB 3.3 bytes (no fonts required).
+ */
+export async function renderHtmlToEpub(html, options = {}) {
+  if (typeof html !== "string") {
+    throw new TypeError("html must be a string");
+  }
+  const mod = await initTypeset(options);
+  const optionsJson = toEpubOptionsJson(options);
+  return mod.renderHtmlToEpub(html, options.extraCss ?? undefined, optionsJson);
+}
+
+/**
+ * Package an in-memory W3C / Vivliostyle Web Publication (`publication.json` + resource map)
+ * directly into deterministic EPUB 3.3 bytes (no fonts required).
+ */
+export async function renderWebPubToEpub(manifest, resources, options = {}) {
+  const mod = await initTypeset(options);
+  const manifestJson = typeof manifest === "string" ? manifest : JSON.stringify(manifest);
+  const resourcesJson = typeof resources === "string" ? resources : JSON.stringify(resources);
+  const optionsJson = toEpubOptionsJson(options);
+  return mod.renderWebPubToEpub(manifestJson, resourcesJson, optionsJson);
+}
+
 /**
  * Return the compiled `sorane-typeset` engine version string.
  */

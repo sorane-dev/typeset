@@ -9,6 +9,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 
 use crate::{
+    epub::{EpubAsset, EpubOptions, EpubWritingMode},
     font::FontRole,
     pdf::{PdfMetadata, PdfOptions, PdfStandard},
 };
@@ -181,19 +182,151 @@ pub fn parse_pdf_options_and_metadata_json(
     Ok((opts, meta))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct WasmEpubOptionsPayload {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    identifier: Option<String>,
+    #[serde(default)]
+    modified: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    publisher: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    subjects: Vec<String>,
+    #[serde(default)]
+    rights: Option<String>,
+    #[serde(default)]
+    writing_mode: Option<String>,
+    #[serde(default = "default_true")]
+    include_base_css: bool,
+    #[serde(default = "default_true")]
+    include_ncx: bool,
+    #[serde(default)]
+    toc_title: Option<String>,
+    #[serde(default)]
+    cover_image_base64: Option<String>,
+    #[serde(default)]
+    cover_media_type: Option<String>,
+}
+
+/// Parse an EPUB writing mode identifier into an [`EpubWritingMode`].
+pub fn parse_epub_writing_mode(raw: &str) -> Result<EpubWritingMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(EpubWritingMode::Auto),
+        "horizontal" | "horizontal-ltr" | "horizontal-tb" | "ltr" => {
+            Ok(EpubWritingMode::HorizontalLtr)
+        }
+        "horizontal-rtl" | "rtl" => Ok(EpubWritingMode::HorizontalRtl),
+        "vertical" | "vertical-rl" | "vrtl" => Ok(EpubWritingMode::VerticalRl),
+        "vertical-lr" | "vltr" => Ok(EpubWritingMode::VerticalLr),
+        other => Err(format!(
+            "unknown EPUB writing mode {other:?}; expected auto, horizontal, vertical-rl, vertical-lr, or horizontal-rtl"
+        )),
+    }
+}
+
+/// Parse optional JSON EPUB export options into [`EpubOptions`].
+pub fn parse_epub_options_json(json: Option<&str>) -> Result<EpubOptions, String> {
+    let Some(raw) = json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(EpubOptions::default());
+    };
+    let payload: WasmEpubOptionsPayload =
+        serde_json::from_str(raw).map_err(|e| format!("invalid EPUB options JSON: {e}"))?;
+    let writing_mode = match payload.writing_mode.as_deref() {
+        Some(s) => parse_epub_writing_mode(s)?,
+        None => EpubWritingMode::Auto,
+    };
+    let mut authors = Vec::new();
+    if let Some(a) = payload
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        authors.push(a.to_owned());
+    }
+    for a in payload.authors {
+        let t = a.trim();
+        if !t.is_empty() && !authors.iter().any(|existing| existing == t) {
+            authors.push(t.to_owned());
+        }
+    }
+    let cover_image = match payload.cover_image_base64.as_deref().map(str::trim) {
+        Some(b64) if !b64.is_empty() => {
+            const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+            const MAX_COVER_B64: usize = (MAX_COVER_BYTES / 3 + 2) * 4;
+            if b64.len() > MAX_COVER_B64 {
+                return Err(format!(
+                    "cover_image_base64 exceeds {MAX_COVER_BYTES} byte limit"
+                ));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("invalid base64 in cover_image_base64: {e}"))?;
+            if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+                return Err(format!(
+                    "decoded cover image must be between 1 and {MAX_COVER_BYTES} bytes"
+                ));
+            }
+            let mime = payload
+                .cover_media_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image/png");
+            let ext = match mime.to_ascii_lowercase().as_str() {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/webp" => "webp",
+                "image/svg+xml" => "svg",
+                "image/gif" => "gif",
+                _ => "png",
+            };
+            Some(EpubAsset::new(format!("images/cover.{ext}"), mime, bytes))
+        }
+        _ => None,
+    };
+    Ok(EpubOptions {
+        title: payload.title,
+        lang: payload.lang,
+        identifier: payload.identifier,
+        modified: payload.modified,
+        authors,
+        publisher: payload.publisher,
+        description: payload.description,
+        subjects: payload.subjects,
+        rights: payload.rights,
+        writing_mode,
+        include_base_css: payload.include_base_css,
+        include_ncx: payload.include_ncx,
+        toc_title: payload.toc_title,
+        cover_image,
+        ..EpubOptions::default()
+    })
+}
+
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 mod bindings {
     use std::collections::BTreeMap;
 
     use wasm_bindgen::prelude::*;
 
-    use super::{parse_font_role, parse_pdf_options_and_metadata_json};
+    use super::{parse_epub_options_json, parse_font_role, parse_pdf_options_and_metadata_json};
     use crate::{
         ENGINE_VERSION, IR_SCHEMA_VERSION,
+        epub::{render_html_to_epub, render_webpub_chapters_to_epub},
         font::FontBundle,
         layout::paginate_document,
         prepare_document, render_html_to_pdf_with_metadata,
-        webpub::{parse_webpub_manifest, render_webpub_chapters_to_pdf},
+        webpub::parse_webpub_manifest,
     };
 
     /// Deterministic in-memory font bundle exposed to JavaScript / WebAssembly callers.
@@ -364,6 +497,65 @@ mod bindings {
         )
         .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(pdf_bytes)
+    }
+
+    /// Convert HTML5 + optional extra CSS directly into deterministic EPUB 3.3 bytes (no fonts required).
+    #[wasm_bindgen(js_name = renderHtmlToEpub)]
+    pub fn render_html_to_epub_js(
+        html: &str,
+        extra_css: Option<String>,
+        options_json: Option<String>,
+    ) -> Result<Vec<u8>, JsError> {
+        let epub_opts =
+            parse_epub_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
+        let css_slices: Vec<&str> = extra_css
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .collect();
+        render_html_to_epub(html, &css_slices, &epub_opts).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Package an in-memory Web Publication Manifest (`publication.json`) and its resource map
+    /// (`{ "relative/path": "content" }`) directly into deterministic EPUB 3.3 bytes.
+    #[wasm_bindgen(js_name = renderWebPubToEpub)]
+    pub fn render_webpub_to_epub_js(
+        manifest_json: &str,
+        resources_json: &str,
+        options_json: Option<String>,
+    ) -> Result<Vec<u8>, JsError> {
+        let epub_opts =
+            parse_epub_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
+        let manifest =
+            parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let resources: BTreeMap<String, String> = serde_json::from_str(resources_json)
+            .map_err(|e| JsError::new(&format!("invalid resources JSON: {e}")))?;
+
+        let lookup = |url: &str| -> Option<&String> {
+            let trimmed = url.trim();
+            let norm = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            resources.get(trimmed).or_else(|| resources.get(norm))
+        };
+
+        let mut resource_css: Vec<&str> = Vec::new();
+        for res in &manifest.resources {
+            if !res.url.to_ascii_lowercase().ends_with(".css") {
+                continue;
+            }
+            let content = lookup(&res.url)
+                .ok_or_else(|| JsError::new(&format!("missing CSS resource: {}", res.url)))?;
+            resource_css.push(content.as_str());
+        }
+
+        let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
+        for item in &manifest.reading_order {
+            let html = lookup(&item.url)
+                .ok_or_else(|| JsError::new(&format!("missing chapter resource: {}", item.url)))?;
+            chapters.push((item.url.clone(), html.clone()));
+        }
+
+        render_webpub_chapters_to_epub(&manifest, &chapters, &resource_css, &epub_opts)
+            .map_err(|e| JsError::new(&e.to_string()))
     }
 }
 

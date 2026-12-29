@@ -119,9 +119,49 @@ export function renderHtmlToFragmentJson(
   options?: RenderFragmentOptions,
 ): Promise<string>;
 
+export type EpubWritingMode =
+  | "auto"
+  | "horizontal"
+  | "horizontal-ltr"
+  | "horizontal-rtl"
+  | "vertical"
+  | "vertical-rl"
+  | "vertical-lr";
+
+export interface RenderEpubOptions extends InitOptions {
+  extraCss?: string;
+  title?: string;
+  lang?: string;
+  identifier?: string;
+  modified?: string;
+  author?: string;
+  authors?: string[];
+  publisher?: string;
+  description?: string;
+  subjects?: string[];
+  rights?: string;
+  writingMode?: EpubWritingMode | string;
+  includeBaseCss?: boolean;
+  includeNcx?: boolean;
+  tocTitle?: string;
+  coverImage?: Uint8Array | ArrayBuffer;
+  coverMediaType?: string;
+}
+
 export function renderWebPubToPdf(
   manifest: string | WebPubManifest,
   resources: string | Record<string, string>,
   fonts: FontsArg,
   options?: RenderPdfOptions,
+): Promise<Uint8Array>;
+
+export function renderHtmlToEpub(
+  html: string,
+  options?: RenderEpubOptions,
+): Promise<Uint8Array>;
+
+export function renderWebPubToEpub(
+  manifest: string | WebPubManifest,
+  resources: string | Record<string, string>,
+  options?: RenderEpubOptions,
 ): Promise<Uint8Array>;

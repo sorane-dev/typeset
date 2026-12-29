@@ -11,8 +11,9 @@
 //! 5. [`font`], [`ja`], [`inline`], & [`vertical`]: Deterministic explicit font bundle, `rustybuzz` shaping, IVS/UAX #50/JLREQ, and horizontal/vertical line breaking.
 //! 6. [`layout`]: Horizontal & `vertical-rl` Fragmentation-First paginator with multi-column, page floats, and footnotes producing a [`layout::FragmentTree`].
 //! 7. [`pdf`]: `krilla` + `krilla-svg` Tagged PDF backend with commercial print boxes/marks (`bleed`/`marks`), CMYK/spot colors, clickable links, and PDF/A-2b / PDF/UA-1 validators.
-//! 8. [`webpub`]: Multi-chapter W3C / Vivliostyle Web Publication Manifest (`publication.json`) concatenation.
-//! 9. [`wasm`]: `wasm-bindgen` bindings and option parsers for browser/edge execution.
+//! 8. [`epub`]: Pure Rust EPUB 3.3 publishing backend supporting both reflowable technical books and Japanese vertical writing (`vertical-rl` / `vertical-lr`).
+//! 9. [`webpub`]: Multi-chapter W3C / Vivliostyle Web Publication Manifest (`publication.json`) concatenation.
+//! 10. [`wasm`]: `wasm-bindgen` bindings and option parsers for browser/edge execution.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +22,7 @@ pub mod box_tree;
 pub mod counter_style;
 pub mod css;
 pub mod dom;
+pub mod epub;
 pub mod font;
 pub mod inline;
 pub mod ja;
@@ -55,7 +57,7 @@ pub const IR_SCHEMA_VERSION: u32 = 1;
 /// Crate package version string of the `sorane-typeset` engine.
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Errors returned by font loading, layout, PDF serialization, or WebPub loading.
+/// Errors returned by font loading, layout, PDF/EPUB serialization, or WebPub loading.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypesetError {
@@ -65,6 +67,8 @@ pub enum TypesetError {
     NoFontsLoaded,
     /// Failed to encode the output PDF via `krilla`.
     PdfEncode(String),
+    /// Failed to encode or package the output EPUB 3.3 archive.
+    EpubEncode(String),
     /// Failed to decode or parse an embedded SVG asset.
     SvgDecode(String),
     /// Failed to parse or read a Web Publication manifest or chapter resource.
@@ -77,6 +81,7 @@ impl fmt::Display for TypesetError {
             Self::FontLoad(msg) => write!(f, "font error: {msg}"),
             Self::NoFontsLoaded => write!(f, "font bundle is empty"),
             Self::PdfEncode(msg) => write!(f, "PDF encode error: {msg}"),
+            Self::EpubEncode(msg) => write!(f, "EPUB encode error: {msg}"),
             Self::SvgDecode(msg) => write!(f, "SVG decode error: {msg}"),
             Self::WebPub(msg) => write!(f, "webpub error: {msg}"),
         }

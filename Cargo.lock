@@ -1979,6 +1979,7 @@ dependencies = [
  "krilla",
  "krilla-svg",
  "markup5ever",
+ "miniz_oxide 0.9.1",
  "rustybuzz",
  "serde",
  "serde_json",
