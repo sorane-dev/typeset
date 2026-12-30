@@ -20,9 +20,11 @@ use std::{
 
 use sorane_mark::typesetting::{Profile, Settings};
 use sorane_mark::{
-    BASE_CSS, FootnoteMode, HeadingIds, ProjectConfig, PublicationEntry, RenderOptions,
-    StandaloneOptions, Theme, WritingMode, build_paged_media_css, build_shared_publication_css,
-    generate_toc_html,
+    BASE_CSS, ChapterPublicationMeta, FootnoteMode, Heading, HeadingIds, ProjectConfig,
+    PublicationTocChapter, RenderOptions, StandaloneOptions, TOC_ENTRY_PLACEHOLDER, Theme,
+    WritingMode, build_paged_media_css, build_shared_publication_css,
+    extract_chapter_publication_meta, extract_toc_headings, find_auto_toc_insert_index,
+    generate_publication_toc_html, should_include_chapter_in_toc,
 };
 use sorane_typeset::{
     epub::{
@@ -89,6 +91,10 @@ Markdown / Standalone options:
       --inline-footnotes            Render paged footnotes inline
       --sectionize                  Wrap heading sections in <section>
       --target-counter-pages        Emit target-counter(..., pages) CSS rules
+      --heading-numbers             Emit automatic CSS Counters heading numbering rules
+      --heading-number-depth N      Max heading level (0..=6) to number
+      --heading-number-style STYLE  auto, chapter-ja, chapter-ja-kanji, chapter-en, decimal, decimal-dot
+      --frontmatter-roman-pages     Use lower-roman pages in front matter and reset to 1 at main matter
       --highlight                   Enable syntax highlighting in code blocks
       --allow-safe-html             Allow strict XSS-safe raw HTML & heading classes in Markdown
       --no-print-styles             Omit print stylesheets in standalone HTML
@@ -174,6 +180,10 @@ struct CliConfig {
     inline_footnotes: bool,
     sectionize: bool,
     target_counter_pages: bool,
+    heading_numbers: bool,
+    heading_number_depth: Option<u8>,
+    heading_number_style: Option<String>,
+    frontmatter_roman_pages: bool,
     highlight: bool,
     allow_safe_html: bool,
     no_print_styles: bool,
@@ -215,6 +225,10 @@ impl Default for CliConfig {
             inline_footnotes: false,
             sectionize: false,
             target_counter_pages: false,
+            heading_numbers: false,
+            heading_number_depth: None,
+            heading_number_style: None,
+            frontmatter_roman_pages: false,
             highlight: false,
             allow_safe_html: false,
             no_print_styles: false,
@@ -482,6 +496,23 @@ where
             "--inline-footnotes" => cfg.inline_footnotes = true,
             "--sectionize" => cfg.sectionize = true,
             "--target-counter-pages" => cfg.target_counter_pages = true,
+            "--heading-numbers" => cfg.heading_numbers = true,
+            "--heading-number-depth" => {
+                let raw = next_value(&mut args, "--heading-number-depth")?;
+                let d = raw.trim().parse::<u8>().map_err(|_| {
+                    format!("invalid --heading-number-depth {raw:?}; expected 0..=6")
+                })?;
+                if d > 6 {
+                    return Err(format!(
+                        "invalid --heading-number-depth {d}; expected 0..=6"
+                    ));
+                }
+                cfg.heading_number_depth = Some(d);
+            }
+            "--heading-number-style" => {
+                cfg.heading_number_style = Some(next_value(&mut args, "--heading-number-style")?);
+            }
+            "--frontmatter-roman-pages" => cfg.frontmatter_roman_pages = true,
             "--highlight" => cfg.highlight = true,
             "--allow-safe-html" => cfg.allow_safe_html = true,
             "--no-print-styles" => cfg.no_print_styles = true,
@@ -934,7 +965,21 @@ fn escape_html_text(raw: &str) -> String {
     out
 }
 
-fn wrap_chapter_html(body: &str, title: Option<&str>, lang: Option<&str>) -> String {
+struct RenderedChapter {
+    html: String,
+    raw_body_html: String,
+    title: Option<String>,
+    theme_css: Option<String>,
+    chapter_meta: ChapterPublicationMeta,
+    headings: Vec<Heading>,
+}
+
+fn wrap_chapter_html(
+    body: &str,
+    title: Option<&str>,
+    lang: Option<&str>,
+    ch_meta: Option<&ChapterPublicationMeta>,
+) -> String {
     let lang_attr = lang
         .filter(|l| !l.trim().is_empty())
         .map(|l| format!(" lang=\"{}\"", escape_html_text(l.trim())))
@@ -943,8 +988,25 @@ fn wrap_chapter_html(body: &str, title: Option<&str>, lang: Option<&str>) -> Str
         .filter(|t| !t.trim().is_empty())
         .map(|t| format!("<title>{}</title>", escape_html_text(t.trim())))
         .unwrap_or_default();
+    let mut meta_tags = String::new();
+    if let Some(m) = ch_meta {
+        if let Some(ref matter) = m.matter {
+            meta_tags.push_str(&format!(
+                "<meta name=\"sorane.matter\" content=\"{}\">",
+                escape_html_text(matter)
+            ));
+        }
+        if let Some(numbered) = m.numbered {
+            meta_tags.push_str(&format!(
+                "<meta name=\"sorane.numbered\" content=\"{numbered}\">"
+            ));
+        }
+        if let Some(toc) = m.toc {
+            meta_tags.push_str(&format!("<meta name=\"sorane.toc\" content=\"{toc}\">"));
+        }
+    }
     format!(
-        "<!DOCTYPE html>\n<html{lang_attr}>\n<head><meta charset=\"utf-8\">{title_tag}</head>\n<body>\n{body}\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html{lang_attr}>\n<head><meta charset=\"utf-8\">{title_tag}{meta_tags}</head>\n<body>\n{body}\n</body>\n</html>\n"
     )
 }
 
@@ -1124,7 +1186,7 @@ fn render_markdown_chapter_html(
     render_opts: &RenderOptions,
     theme: Option<&Theme>,
     fallback_lang: Option<&str>,
-) -> Result<(String, Option<String>, Option<String>), String> {
+) -> Result<RenderedChapter, String> {
     let rendered = sorane_mark::Renderer::with_options(render_opts)
         .theme_opt(theme)
         .render(source)
@@ -1134,6 +1196,12 @@ fn render_markdown_chapter_html(
         .metadata
         .as_ref()
         .map(StandaloneOptions::from_metadata);
+    let chapter_meta = rendered
+        .document
+        .metadata
+        .as_ref()
+        .map(extract_chapter_publication_meta)
+        .unwrap_or_default();
     let title = meta_opts
         .as_ref()
         .and_then(|m| m.title.clone())
@@ -1142,10 +1210,18 @@ fn render_markdown_chapter_html(
         .as_ref()
         .and_then(|m| m.lang.as_deref())
         .or(fallback_lang);
-    let body_html = enhance_markdown_figures(&rendered.document.html);
-    let html = wrap_chapter_html(&body_html, title.as_deref(), lang);
+    let raw_body_html = rendered.document.html;
+    let body_html = enhance_markdown_figures(&raw_body_html);
+    let html = wrap_chapter_html(&body_html, title.as_deref(), lang, Some(&chapter_meta));
     let theme_css = rendered.stylesheet.map(|s| s.css);
-    Ok((html, title, theme_css))
+    Ok(RenderedChapter {
+        html,
+        raw_body_html,
+        title,
+        theme_css,
+        chapter_meta,
+        headings: rendered.document.headings,
+    })
 }
 
 fn has_explicit_print_cli_opts(cfg: &CliConfig) -> bool {
@@ -1154,6 +1230,10 @@ fn has_explicit_print_cli_opts(cfg: &CliConfig) -> bool {
         || cfg.writing_mode.is_some()
         || cfg.spread
         || cfg.target_counter_pages
+        || cfg.heading_numbers
+        || cfg.heading_number_depth.is_some()
+        || cfg.heading_number_style.is_some()
+        || cfg.frontmatter_roman_pages
         || cfg.inline_footnotes
         || cfg.profile.is_some()
 }
@@ -1249,10 +1329,10 @@ fn run_webpub_mode(
         &cfg.pdf_metadata,
         |url, _path, raw| {
             if is_markdown_path(url) {
-                let (html, _, _) =
+                let ch =
                     render_markdown_chapter_html(raw, &render_opts, None, manifest_lang.as_deref())
                         .map_err(sorane_typeset::TypesetError::WebPub)?;
-                Ok(html)
+                Ok(ch.html)
             } else {
                 Ok(raw.to_owned())
             }
@@ -1361,6 +1441,18 @@ fn run_project_config_mode(
     standalone_opts.spread |= pub_cfg.spread;
     standalone_opts.target_counter_pages |= pub_cfg.target_counter_pages;
     standalone_opts.paged_footnotes_css |= pub_cfg.inline_footnotes;
+    standalone_opts.heading_numbers |= pub_cfg.heading_numbers;
+    standalone_opts.heading_number_depth = pub_cfg.heading_number_depth;
+    if let Some(style) = &pub_cfg.heading_number_style {
+        standalone_opts.heading_number_style = Some(style.clone());
+    }
+    if let Some(style) = &pub_cfg.chapter_counter_style {
+        standalone_opts.chapter_counter_style = Some(style.clone());
+    }
+    if let Some(style) = &pub_cfg.appendix_counter_style {
+        standalone_opts.appendix_counter_style = Some(style.clone());
+    }
+    standalone_opts.frontmatter_roman_pages |= pub_cfg.frontmatter_roman_pages;
 
     if let Some(size) = &cfg.page_size {
         standalone_opts.page_size = Some(size.clone());
@@ -1376,6 +1468,18 @@ fn run_project_config_mode(
     }
     if cfg.target_counter_pages {
         standalone_opts.target_counter_pages = true;
+    }
+    if cfg.heading_numbers {
+        standalone_opts.heading_numbers = true;
+    }
+    if let Some(d) = cfg.heading_number_depth {
+        standalone_opts.heading_number_depth = d;
+    }
+    if let Some(style) = &cfg.heading_number_style {
+        standalone_opts.heading_number_style = Some(style.clone());
+    }
+    if cfg.frontmatter_roman_pages {
+        standalone_opts.frontmatter_roman_pages = true;
     }
     if cfg.inline_footnotes {
         standalone_opts.paged_footnotes_css = true;
@@ -1396,11 +1500,18 @@ fn run_project_config_mode(
 
     let mut reading_order: Vec<WebPubLink> = Vec::with_capacity(pub_cfg.entries.len() + 1);
     let mut chapters: Vec<(String, String)> = Vec::with_capacity(pub_cfg.entries.len() + 1);
-    let mut pub_entries: Vec<PublicationEntry> = Vec::with_capacity(pub_cfg.entries.len());
+    let mut toc_chapters: Vec<PublicationTocChapter> = Vec::with_capacity(pub_cfg.entries.len());
+    let mut explicit_toc_slot: Option<usize> = None;
     let mut theme_css: Option<String> = None;
     let mut has_toc_entry = false;
 
     for entry in &pub_cfg.entries {
+        if entry.trim() == TOC_ENTRY_PLACEHOLDER {
+            if explicit_toc_slot.is_none() {
+                explicit_toc_slot = Some(chapters.len());
+            }
+            continue;
+        }
         if let Some(fname) = Path::new(entry).file_name().and_then(|n| n.to_str())
             && (fname.eq_ignore_ascii_case("toc.md") || fname.eq_ignore_ascii_case("toc.html"))
         {
@@ -1411,18 +1522,25 @@ fn run_project_config_mode(
                 .map_err(|e| e.to_string())?;
         let raw_text = fs::read_to_string(&chapter_path)
             .map_err(|e| format!("failed to read entry {}: {e}", chapter_path.display()))?;
-        let (raw_html, extracted_title) = if is_markdown_path(entry) {
-            let (html, title, tcss) =
-                render_markdown_chapter_html(&raw_text, &render_opts, theme.as_ref(), Some(lang))?;
-            if theme_css.is_none() {
-                theme_css = tcss;
-            }
-            (html, title)
-        } else {
-            let parsed = sorane_typeset::dom::parse_html(&raw_text);
-            let title = parsed.title();
-            (raw_text, title)
-        };
+        let (raw_html, extracted_title, ch_matter, include_in_toc, toc_headings) =
+            if is_markdown_path(entry) {
+                let ch = render_markdown_chapter_html(
+                    &raw_text,
+                    &render_opts,
+                    theme.as_ref(),
+                    Some(lang),
+                )?;
+                if theme_css.is_none() {
+                    theme_css = ch.theme_css;
+                }
+                let inc = should_include_chapter_in_toc(entry, &ch.raw_body_html, &ch.chapter_meta);
+                let headings = extract_toc_headings(&ch.raw_body_html, &ch.headings);
+                (ch.html, ch.title, ch.chapter_meta.matter, inc, headings)
+            } else {
+                let parsed = sorane_typeset::dom::parse_html(&raw_text);
+                let title = parsed.title();
+                (raw_text, title, None, true, Vec::new())
+            };
         let chapter_dir = chapter_path.parent().unwrap_or(project_dir);
         let html = inline_local_images_in_html(&raw_html, chapter_dir, &canon_dir);
         let title = extracted_title
@@ -1440,10 +1558,13 @@ fn run_project_config_mode(
             rel: Vec::new(),
             page_break_before: None,
         });
-        pub_entries.push(PublicationEntry {
+        toc_chapters.push(PublicationTocChapter {
             url: entry.clone(),
             title,
             rel: None,
+            matter: ch_matter,
+            include_in_toc,
+            headings: toc_headings,
         });
         chapters.push((entry.clone(), html));
     }
@@ -1460,15 +1581,29 @@ fn run_project_config_mode(
                     "Table of Contents"
                 }
             });
-        let toc_html = generate_toc_html(
+        let mut toc_html = generate_publication_toc_html(
             toc_title,
             lang,
-            &pub_entries,
+            &toc_chapters,
             &[],
             standalone_opts.writing_mode,
+            pub_cfg.toc_depth,
         );
+        let insert_idx = explicit_toc_slot
+            .unwrap_or_else(|| find_auto_toc_insert_index(&toc_chapters))
+            .min(chapters.len());
+        let before_main = !toc_chapters[..insert_idx]
+            .iter()
+            .any(|c| c.matter.as_deref() == Some("main"));
+        if standalone_opts.frontmatter_roman_pages && before_main {
+            toc_html = toc_html.replacen(
+                "<head>",
+                "<head>\n<meta name=\"sorane.matter\" content=\"front\">",
+                1,
+            );
+        }
         reading_order.insert(
-            0,
+            insert_idx,
             WebPubLink {
                 url: "__sorane_toc__.html".to_owned(),
                 name: Some(toc_title.to_owned()),
@@ -1476,7 +1611,7 @@ fn run_project_config_mode(
                 page_break_before: None,
             },
         );
-        chapters.insert(0, ("__sorane_toc__.html".to_owned(), toc_html));
+        chapters.insert(insert_idx, ("__sorane_toc__.html".to_owned(), toc_html));
     }
 
     let manifest = WebPubManifest {
@@ -1730,10 +1865,10 @@ fn run_epub_webpub_mode(
         epub_opts,
         |url, _path, raw| {
             if is_markdown_path(url) {
-                let (html, _, _) =
+                let ch =
                     render_markdown_chapter_html(raw, &render_opts, None, manifest_lang.as_deref())
                         .map_err(sorane_typeset::TypesetError::EpubEncode)?;
-                Ok(html)
+                Ok(ch.html)
             } else {
                 Ok(raw.to_owned())
             }
@@ -1842,18 +1977,21 @@ fn run_epub_project_config_mode(
     let mut theme_css: Option<String> = None;
 
     for entry in &pub_cfg.entries {
+        if entry.trim() == TOC_ENTRY_PLACEHOLDER {
+            continue;
+        }
         let chapter_path =
             resolve_contained_file_under(&canon_dir, project_dir, entry, "publication entry")
                 .map_err(|e| e.to_string())?;
         let raw_text = fs::read_to_string(&chapter_path)
             .map_err(|e| format!("failed to read entry {}: {e}", chapter_path.display()))?;
         let (raw_html, extracted_title) = if is_markdown_path(entry) {
-            let (html, title, tcss) =
+            let ch =
                 render_markdown_chapter_html(&raw_text, &render_opts, theme.as_ref(), Some(lang))?;
             if theme_css.is_none() {
-                theme_css = tcss;
+                theme_css = ch.theme_css;
             }
-            (html, title)
+            (ch.html, ch.title)
         } else {
             let parsed = sorane_typeset::dom::parse_html(&raw_text);
             let title = parsed.title();
@@ -2070,10 +2208,16 @@ fn run() -> Result<(), String> {
                         typesetting: cfg.profile.map(Settings::new),
                         spread: cfg.spread,
                         target_counter_pages: cfg.target_counter_pages,
+                        heading_numbers: cfg.heading_numbers,
+                        heading_number_style: cfg.heading_number_style.clone(),
+                        frontmatter_roman_pages: cfg.frontmatter_roman_pages,
                         paged_footnotes_css: cfg.inline_footnotes,
                         include_title_page: cfg.title_page,
                         ..StandaloneOptions::default()
                     };
+                    if let Some(d) = cfg.heading_number_depth {
+                        standalone_opts.heading_number_depth = d;
+                    }
                     let rendered = sorane_mark::Renderer::with_options(&render_opts)
                         .render(&source)
                         .map_err(|e| format!("failed to render Markdown: {e}"))?;

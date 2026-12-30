@@ -455,3 +455,224 @@ h1 { break-before: page; }
     );
     assert!(count_non_white_pixels(&v_pdf, 0) > 100);
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_sorane_mark_toml_heading_numbering_multilevel_toc_and_roman_frontmatter() {
+    use std::{
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "sorane-typeset-phase23-cli-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("sorane-mark.toml"),
+        concat!(
+            "[publication]\n",
+            "title = \"テスト書籍\"\n",
+            "lang = \"ja\"\n",
+            "size = \"A5\"\n",
+            "margin = \"16mm\"\n",
+            "toc = true\n",
+            "toc_title = \"目次\"\n",
+            "toc_depth = 2\n",
+            "heading_numbers = true\n",
+            "heading_number_depth = 3\n",
+            "heading_number_style = \"chapter-ja\"\n",
+            "frontmatter_roman_pages = true\n",
+            "inline_footnotes = true\n",
+            "sectionize = true\n",
+            "allow_safe_html = true\n",
+            "target_counter_pages = true\n",
+            "entries = [\"cover.md\", \":toc\", \"intro.md\", \"ch1.md\", \"ch2.md\", \"app1.md\", \"end.md\", \"colophon.md\"]\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("cover.md"),
+        "---\nmatter: front\ntoc: false\n---\n\n# テスト書籍 {.cover}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("intro.md"),
+        "---\nmatter: front\n---\n\n# はじめに\n\n前付け本文。\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("ch1.md"),
+        "---\nmatter: main\n---\n\n# 基礎\n\n## 用語\n\n### 深さ3\n\n## まとめ\n\n第1章まとめ本文。\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("ch2.md"),
+        "---\nmatter: main\n---\n\n# 実践\n\n## まとめ\n\n第2章まとめ本文。\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app1.md"),
+        "---\nmatter: appendix\n---\n\n# 補足資料\n\n## 参照表\n\n付録本文。\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("end.md"),
+        "---\nmatter: back\n---\n\n# おわりに\n\n後付け本文。\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("colophon.md"),
+        "---\nmatter: back\n---\n\n# 奥付 {hidden}\n\n<section role=\"doc-colophon\">\n\n発行者情報\n\n</section>\n",
+    )
+    .unwrap();
+
+    let pdf_path = dir.join("book.pdf");
+    let report_path = dir.join("report.json");
+    let ir_path = dir.join("ir.json");
+    let toml_path = dir.join("sorane-mark.toml");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"))
+        .args([
+            "--auto-fonts",
+            "--strict-layout",
+            "--layout-report",
+            report_path.to_str().unwrap(),
+            "--dump-ir",
+            ir_path.to_str().unwrap(),
+            "-o",
+            pdf_path.to_str().unwrap(),
+            toml_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sorane-typeset failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(report["convergence"]["converged"], true, "{report}");
+
+    let outline_titles: Vec<String> = report["outlines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["title"].as_str().unwrap().to_owned())
+        .collect();
+    for expected in [
+        "はじめに",
+        "第1章 基礎",
+        "1.1 用語",
+        "1.1.1 深さ3",
+        "第2章 実践",
+        "付録A 補足資料",
+        "A.1 参照表",
+        "おわりに",
+    ] {
+        assert!(
+            outline_titles.iter().any(|t| t == expected),
+            "missing outline {expected:?} in {outline_titles:?}"
+        );
+    }
+    assert!(
+        !outline_titles.iter().any(|t| t.contains("奥付")),
+        "hidden colophon leaked into outlines: {outline_titles:?}"
+    );
+
+    let ir: serde_json::Value = serde_json::from_slice(&fs::read(&ir_path).unwrap()).unwrap();
+    let pages = ir["pages"].as_array().unwrap();
+    let text_of_page = |p: &serde_json::Value| -> String {
+        p["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["item"]["TextRun"]["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    // Page 2 is TOC (inserted at `:toc` slot right after cover).
+    let toc_text = text_of_page(&pages[1]);
+    for expected in [
+        "目次",
+        "はじめに",
+        "第1章 基礎",
+        "1.1 用語",
+        "1.2 まとめ",
+        "第2章 実践",
+        "2.1 まとめ",
+        "付録A 補足資料",
+        "A.1 参照表",
+        "おわりに",
+    ] {
+        assert!(
+            toc_text.contains(expected),
+            "TOC missing {expected:?}:\n{toc_text}"
+        );
+    }
+    assert!(
+        !toc_text.contains("テスト書籍")
+            && !toc_text.contains("深さ3")
+            && !toc_text.contains("奥付"),
+        "excluded headings leaked into TOC:\n{toc_text}"
+    );
+
+    // Frontmatter pages use roman numerals (i, ii, iii) and ch1 resets display_page to 1.
+    assert!(
+        pages[1]["page_name"].as_str() == Some("frontmatter"),
+        "TOC should use frontmatter named page: {:?}",
+        pages[1]["page_name"]
+    );
+    assert!(
+        toc_text.contains("ii"),
+        "TOC page should show roman numeral ii: {toc_text}"
+    );
+    let ch1_page = pages
+        .iter()
+        .find(|p| text_of_page(p).contains("第1章 基礎") && !text_of_page(p).contains("目次"))
+        .expect("ch1 page");
+    assert_eq!(
+        ch1_page["display_page_number"], 1,
+        "ch1 must reset display_page_number to 1: {ch1_page:?}"
+    );
+
+    // Duplicate "まとめ" links on TOC page must point to two distinct anchors on distinct pages.
+    let anchors = report["anchors"].as_object().unwrap();
+    let matome_hrefs: Vec<String> = pages[1]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| {
+            let text = it["item"]["TextRun"]["text"].as_str()?;
+            let href = it["item"]["TextRun"]["href"].as_str()?;
+            (text.contains("まとめ")).then(|| href.trim_start_matches('#').to_owned())
+        })
+        .collect();
+    let unique_hrefs: std::collections::BTreeSet<_> = matome_hrefs.into_iter().collect();
+    assert_eq!(
+        unique_hrefs.len(),
+        2,
+        "duplicate まとめ headings must get distinct scoped anchors: {unique_hrefs:?}"
+    );
+    let matome_pages: std::collections::BTreeSet<_> = unique_hrefs
+        .iter()
+        .map(|id| anchors[id]["display_page_number"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        matome_pages.len(),
+        2,
+        "duplicate まとめ anchors must map to distinct pages: {unique_hrefs:?} -> {matome_pages:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1943,9 +1943,9 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "sorane-mark"
-version = "1.0.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "727a41c77dbf3d13b1149c811ec5301258b8147ccb57f00179fd0659f95ff453"
+checksum = "a97ce384e48502ab8f632bd7e16dd69c74078f0b7cf73be9ac9853dc9a78d8a8"
 dependencies = [
  "base64 0.23.1",
  "charts-rs",
