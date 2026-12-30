@@ -541,6 +541,15 @@ pub(super) fn preflight_fragment_tree_raw(
         }
     }
 
+    if is_pdfx4 && prepress.debug_overlay {
+        state.findings.push(PreflightFinding {
+            code: "PF-10".to_owned(),
+            severity: PreflightSeverity::Warning,
+            page: None,
+            message: "PrepressOptions::debug_overlay is enabled; disable debug layout guides before sending final PDF/X-4 to press".to_owned(),
+        });
+    }
+
     for page in &tree.pages {
         let page_num = page.page_number;
         let trim_w = page.size.width_pt;
@@ -758,7 +767,8 @@ pub(super) fn preflight_fragment_tree_raw(
                         &mut state.warned_bleed_pages,
                     );
                 }
-                DrawItem::LinearGradient { rect, stops, .. } => {
+                DrawItem::LinearGradient { rect, stops, .. }
+                | DrawItem::RadialGradient { rect, stops, .. } => {
                     state.inspect_prepress_item(
                         active_overprint,
                         active_step,
@@ -775,19 +785,41 @@ pub(super) fn preflight_fragment_tree_raw(
                         &mut state.findings,
                         &mut state.warned_bleed_pages,
                     );
-                    if is_pdfx4 && !stops.is_empty() && !state.warned_rgb_pages.contains(&page_num)
+                    let all_cmyk = stops.iter().all(|s| match s.effective_paint() {
+                        PaintColor::Cmyk { .. } => true,
+                        PaintColor::Rgba(rgba) => {
+                            prepress.convert_neutral_black_to_k
+                                && rgba.r == rgba.g
+                                && rgba.g == rgba.b
+                        }
+                        PaintColor::Spot {
+                            fallback_cmyk: Some(_),
+                            ..
+                        } => true,
+                        _ => false,
+                    });
+                    for stop in stops {
+                        let paint = stop.effective_paint();
+                        state.inspect_color(&paint, page_num, false);
+                    }
+                    if is_pdfx4
+                        && !stops.is_empty()
+                        && !all_cmyk
+                        && !state.warned_rgb_pages.contains(&page_num)
                     {
                         state.warned_rgb_pages.insert(page_num);
                         state.findings.push(PreflightFinding {
                             code: "PF-04".to_owned(),
                             severity: PreflightSeverity::Warning,
                             page: Some(page_num),
-                            message: "linear gradient uses sRGB stops; RIP will convert via ICCBased sRGB to CMYK OutputIntent".to_owned(),
+                            message: "gradient uses sRGB stops; RIP will convert via ICCBased sRGB to CMYK OutputIntent".to_owned(),
                         });
                     }
                 }
                 DrawItem::ClipPush { .. }
                 | DrawItem::ClipPop
+                | DrawItem::TransformPush { .. }
+                | DrawItem::TransformPop
                 | DrawItem::PrepressPush { .. }
                 | DrawItem::PrepressPop => {}
             }

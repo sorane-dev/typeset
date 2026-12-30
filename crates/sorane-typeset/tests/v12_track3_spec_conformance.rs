@@ -36,6 +36,7 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "border-style",
     "bottom",
     "box-decoration-break",
+    "box-shadow",
     "break-after",
     "break-before",
     "break-inside",
@@ -79,7 +80,9 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "left",
     "letter-spacing",
     "line-break",
+    "line-grid",
     "line-height",
+    "line-snap",
     "list-style",
     "list-style-type",
     "margin*",
@@ -94,6 +97,7 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "min-width",
     "object-fit",
     "orphans",
+    "overflow",
     "overflow-wrap",
     "padding*",
     "page",
@@ -116,6 +120,8 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "text-transform",
     "text-wrap",
     "top",
+    "transform",
+    "transform-origin",
     "unicode-bidi",
     "vertical-align",
     "visibility",
@@ -123,6 +129,7 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "widows",
     "width",
     "word-break",
+    "word-spacing",
     "writing-mode",
 ];
 
@@ -142,10 +149,8 @@ const GRACEFUL_DEFAULT_PROPERTIES: &[&str] = &[
     "justify-items",
     "list-style-position",
     "opacity",
-    "overflow",
     "place-items",
     "print-color-adjust",
-    "word-spacing",
     "z-index",
 ];
 

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::{
     epub::{EpubAsset, EpubOptions, EpubWritingMode},
     font::FontRole,
-    pdf::{PdfMetadata, PdfOptions, PdfStandard},
+    pdf::{PdfMetadata, PdfOptions, PdfStandard, PrepressOptions},
 };
 
 const fn default_true() -> bool {
@@ -75,6 +75,8 @@ struct WasmPdfOptionsPayload {
     creator: Option<String>,
     #[serde(default)]
     document_id: Option<String>,
+    #[serde(default)]
+    prepress: Option<PrepressOptions>,
 }
 
 /// Parse a string role name into a [`FontRole`].
@@ -122,8 +124,20 @@ pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> 
 pub fn parse_pdf_options_and_metadata_json(
     json: Option<&str>,
 ) -> Result<(PdfOptions, PdfMetadata), String> {
+    parse_pdf_options_metadata_and_prepress_json(json).map(|(opts, meta, _)| (opts, meta))
+}
+
+/// Parse optional JSON PDF export options into [`PdfOptions`], [`PdfMetadata`], and
+/// commercial offset [`PrepressOptions`] (including print marks, overprint, and imposition).
+pub fn parse_pdf_options_metadata_and_prepress_json(
+    json: Option<&str>,
+) -> Result<(PdfOptions, PdfMetadata, PrepressOptions), String> {
     let Some(raw) = json.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((PdfOptions::default(), PdfMetadata::default()));
+        return Ok((
+            PdfOptions::default(),
+            PdfMetadata::default(),
+            PrepressOptions::default(),
+        ));
     };
     let payload: WasmPdfOptionsPayload =
         serde_json::from_str(raw).map_err(|e| format!("invalid PDF options JSON: {e}"))?;
@@ -179,7 +193,8 @@ pub fn parse_pdf_options_and_metadata_json(
     if let Some(d) = payload.document_id {
         meta = meta.with_document_id(d);
     }
-    Ok((opts, meta))
+    let prepress = payload.prepress.unwrap_or_default();
+    Ok((opts, meta, prepress))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -319,13 +334,15 @@ mod bindings {
 
     use wasm_bindgen::prelude::*;
 
-    use super::{parse_epub_options_json, parse_font_role, parse_pdf_options_and_metadata_json};
+    use super::{
+        parse_epub_options_json, parse_font_role, parse_pdf_options_metadata_and_prepress_json,
+    };
     use crate::{
         ENGINE_VERSION, IR_SCHEMA_VERSION,
         epub::{render_html_to_epub, render_webpub_chapters_to_epub},
         font::FontBundle,
         layout::paginate_document,
-        prepare_document, render_html_to_pdf_with_metadata,
+        prepare_document,
         webpub::parse_webpub_manifest,
     };
 
@@ -416,17 +433,60 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
-        let (pdf_opts, pdf_meta) = parse_pdf_options_and_metadata_json(options_json.as_deref())
-            .map_err(|e| JsError::new(&e))?;
+        let (pdf_opts, pdf_meta, prepress) =
+            parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
+                .map_err(|e| JsError::new(&e))?;
         let css_slices: Vec<&str> = extra_css
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .into_iter()
             .collect();
-        let (_tree, pdf_bytes) =
-            render_html_to_pdf_with_metadata(html, &css_slices, &fonts.inner, &pdf_opts, &pdf_meta)
-                .map_err(|e| JsError::new(&e.to_string()))?;
+        let (_tree, pdf_bytes) = crate::render_html_to_pdf_with_prepress(
+            html,
+            &css_slices,
+            &fonts.inner,
+            &pdf_opts,
+            &pdf_meta,
+            &prepress,
+        )
+        .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(pdf_bytes)
+    }
+
+    /// Run commercial offset prepress preflight (GWG 2022 + ISO 15930-7 PDF/X-4 structural audit)
+    /// on HTML5 + optional extra CSS and return the structured [`crate::pdf::PreflightReport`] as JSON.
+    #[wasm_bindgen(js_name = preflightHtmlToJson)]
+    pub fn preflight_html_to_json_js(
+        html: &str,
+        extra_css: Option<String>,
+        fonts: &WasmFontBundle,
+        options_json: Option<String>,
+    ) -> Result<String, JsError> {
+        let (pdf_opts, pdf_meta, prepress) =
+            parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
+                .map_err(|e| JsError::new(&e))?;
+        let css_slices: Vec<&str> = extra_css
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .collect();
+        let doc = prepare_document(html, &css_slices);
+        let effective_fonts = fonts.inner.effective_for_stylesheet(&doc.stylesheet);
+        let tree =
+            paginate_document(&doc, &effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+        let mut non_strict = prepress.clone();
+        non_strict.strict_preflight = false;
+        let report = match crate::pdf::render_pdf_with_prepress(
+            &tree,
+            &effective_fonts,
+            &pdf_opts,
+            &pdf_meta,
+            &non_strict,
+        ) {
+            Ok(pdf_bytes) => crate::pdf::preflight_pdf(&tree, &pdf_bytes, &pdf_opts, &prepress),
+            Err(_) => crate::pdf::preflight_fragment_tree(&tree, &pdf_opts, &prepress),
+        };
+        serde_json::to_string(&report).map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// Lay out HTML5 + optional extra CSS and return the serialized [`crate::layout::FragmentTree`] JSON.
@@ -457,8 +517,9 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
-        let (pdf_opts, pdf_meta) = parse_pdf_options_and_metadata_json(options_json.as_deref())
-            .map_err(|e| JsError::new(&e))?;
+        let (pdf_opts, pdf_meta, prepress) =
+            parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
+                .map_err(|e| JsError::new(&e))?;
         let manifest =
             parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
         let resources: BTreeMap<String, String> = serde_json::from_str(resources_json)
@@ -487,13 +548,14 @@ mod bindings {
             chapters.push((item.url.clone(), html.clone()));
         }
 
-        let (_tree, pdf_bytes) = crate::webpub::render_webpub_chapters_to_pdf_with_metadata(
+        let (_tree, pdf_bytes) = crate::webpub::render_webpub_chapters_to_pdf_with_prepress(
             &manifest,
             &chapters,
             &resource_css,
             &fonts.inner,
             &pdf_opts,
             &pdf_meta,
+            &prepress,
         )
         .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(pdf_bytes)

@@ -92,6 +92,7 @@ function toPdfOptionsJson(options) {
     const view = toUint8Array(options.cmykProfile, "options.cmykProfile");
     payload.cmyk_profile_base64 = bytesToBase64(view);
   }
+  if (options.prepress !== undefined) payload.prepress = options.prepress;
   return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined;
 }
 
@@ -225,6 +226,21 @@ export async function renderHtmlToPdf(html, fonts, options = {}) {
   const optionsJson = toPdfOptionsJson(options);
   return withFontBundle(mod, fonts, (bundle) =>
     mod.renderHtmlToPdf(html, options.extraCss ?? undefined, bundle, optionsJson),
+  );
+}
+
+/**
+ * Run commercial offset prepress preflight (GWG 2022 + ISO 15930-7 PDF/X-4) and return the
+ * structured PreflightReport as JSON text.
+ */
+export async function preflightHtmlToJson(html, fonts, options = {}) {
+  if (typeof html !== "string") {
+    throw new TypeError("html must be a string");
+  }
+  const mod = await initTypeset(options);
+  const optionsJson = toPdfOptionsJson(options);
+  return withFontBundle(mod, fonts, (bundle) =>
+    mod.preflightHtmlToJson(html, options.extraCss ?? undefined, bundle, optionsJson),
   );
 }
 

@@ -1403,3 +1403,369 @@ fn spread_imposition_with_spine_width_and_wraparound_cover() {
         .unwrap();
     assert!(mid_p3_x < slot_w && mid_p2_x > slot_w);
 }
+
+#[test]
+fn vertical_writing_preserves_cmyk_spot_overprint_and_ocg_layers() {
+    let fonts = load_test_fonts();
+    let icc = make_minimal_cmyk_icc(b"prtr", 2, 1);
+
+    let html = r#"<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A5; margin: 15mm; bleed: 3mm; marks: japanese; }
+  html { writing-mode: vertical-rl; }
+  h1 { color: device-cmyk(80%, 20%, 0%, 10%); font-size: 16pt; }
+  p { color: device-cmyk(0%, 0%, 0%, 100%); font-size: 10pt; }
+  .brand-spot {
+    color: spot("DIC 156", 100%, device-cmyk(0%, 85%, 90%, 0%));
+    -sorane-overprint: fill;
+  }
+  .varnish-inline {
+    -sorane-processing-step: varnish;
+    color: spot("SpotVarnish", 100%, device-cmyk(20%, 0%, 0%, 0%));
+  }
+  .tcy { text-combine-upright: all; color: device-cmyk(0%, 100%, 100%, 0%); }
+</style>
+</head>
+<body>
+  <h1>縦書き商業印刷テスト</h1>
+  <p><ruby>日本語<rt>にほんご</rt></ruby>の<span class="tcy">25</span>年、<span class="brand-spot">特色文字</span>と<span class="varnish-inline">ニス層</span>を検証する。</p>
+</body>
+</html>"#;
+
+    let opts = PdfOptions {
+        title: Some("Vertical Prepress Proof".to_owned()),
+        lang: Some("ja".to_owned()),
+        standard: PdfStandard::PdfX4,
+        cmyk_profile: Some(icc),
+        output_intent_name: Some("Japan Color 2001 Coated".to_owned()),
+        ..Default::default()
+    };
+    let prepress = PrepressOptions::new()
+        .with_color_bars(true)
+        .with_page_info(true)
+        .with_strict_preflight(true);
+
+    let (tree, pdf_bytes) = render_html_to_pdf_with_prepress(
+        html,
+        &[],
+        &fonts,
+        &opts,
+        &PdfMetadata::default(),
+        &prepress,
+    )
+    .expect("vertical-rl PDF/X-4 with CMYK, spot, overprint, and OCG should succeed");
+
+    let report = preflight_pdf(&tree, &pdf_bytes, &opts, &prepress);
+    assert!(report.passed, "expected pass, got {:?}", report.findings);
+    assert!(
+        !report.findings.iter().any(|f| f.code == "PF-04"),
+        "vertical CMYK/Spot colors must NOT downgrade to sRGB (unexpected PF-04): {:?}",
+        report.findings
+    );
+    assert!(
+        report.spot_colorants.iter().any(|s| s == "DIC 156"),
+        "missing DIC 156 spot colorant in vertical text: {:?}",
+        report.spot_colorants
+    );
+    assert!(
+        report.spot_colorants.iter().any(|s| s == "SpotVarnish"),
+        "missing SpotVarnish spot colorant in vertical text: {:?}",
+        report.spot_colorants
+    );
+    assert!(
+        report.processing_steps.iter().any(|s| s == "Varnish"),
+        "missing Varnish ISO 19593-1 processing step in vertical text: {:?}",
+        report.processing_steps
+    );
+    assert!(
+        audit_pdfx4_bytes(&pdf_bytes).is_empty(),
+        "PDF/X-4 audit failed: {:?}",
+        audit_pdfx4_bytes(&pdf_bytes)
+    );
+    assert!(pdf_contains(&pdf_bytes, b"/DeviceCMYK"));
+    assert!(!pdf_contains(&pdf_bytes, b"/DeviceRGB"));
+    assert!(pdf_contains(&pdf_bytes, b"/OP false /op true /OPM 1"));
+    assert!(pdf_contains(&pdf_bytes, b"/GTS_ProcStepsGroup /Varnish"));
+
+    let pm = rasterize_page(&pdf_bytes, 0, 1.0);
+    assert!(count_non_white_pixels(&pm) > 500);
+}
+
+#[test]
+fn webpub_and_wasm_options_wire_prepress_imposition_and_preflight() {
+    use sorane_typeset::{
+        wasm::parse_pdf_options_metadata_and_prepress_json,
+        webpub::{WebPubLink, WebPubManifest, render_webpub_chapters_to_pdf_with_prepress},
+    };
+
+    let fonts = load_test_fonts();
+    let icc = make_minimal_cmyk_icc(b"prtr", 2, 1);
+
+    let shared_css = r#"
+      @page { size: A5; margin: 14mm; bleed: 3mm; marks: japanese; }
+      html { writing-mode: vertical-rl; }
+      h1 { color: device-cmyk(85%, 20%, 0%, 10%); font-size: 14pt; }
+      p { color: device-cmyk(0%, 0%, 0%, 100%); font-size: 10pt; }
+    "#;
+    let manifest = WebPubManifest {
+        name: Some("縦書き小冊子".to_owned()),
+        in_language: Some("ja".to_owned()),
+        reading_progression: Some("rtl".to_owned()),
+        reading_order: vec![
+            WebPubLink {
+                url: "ch1.html".to_owned(),
+                name: Some("第一章".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            },
+            WebPubLink {
+                url: "ch2.html".to_owned(),
+                name: Some("第二章".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            },
+            WebPubLink {
+                url: "ch3.html".to_owned(),
+                name: Some("第三章".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            },
+            WebPubLink {
+                url: "ch4.html".to_owned(),
+                name: Some("奥付".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            },
+        ],
+        resources: Vec::new(),
+    };
+    let chapters = vec![
+        (
+            "ch1.html".to_owned(),
+            "<!doctype html><html><body><h1>第一章</h1><p>表紙および導入。</p></body></html>"
+                .to_owned(),
+        ),
+        (
+            "ch2.html".to_owned(),
+            "<!doctype html><html><body><h1>第二章</h1><p>本文の縦書き組版。</p></body></html>"
+                .to_owned(),
+        ),
+        (
+            "ch3.html".to_owned(),
+            "<!doctype html><html><body><h1>第三章</h1><p>商業印刷の検証。</p></body></html>"
+                .to_owned(),
+        ),
+        (
+            "ch4.html".to_owned(),
+            "<!doctype html><html><body><h1>奥付</h1><p>初版第一刷。</p></body></html>".to_owned(),
+        ),
+    ];
+
+    let opts = PdfOptions {
+        standard: PdfStandard::PdfX4,
+        cmyk_profile: Some(icc.clone()),
+        output_intent_name: Some("Japan Color 2001 Coated".to_owned()),
+        ..Default::default()
+    };
+    let prepress = PrepressOptions::new()
+        .with_marks_style(MarkStyle::Japanese)
+        .with_color_bars(true)
+        .with_page_info(true)
+        .with_imposition(
+            ImpositionOptions::new(ImpositionMode::Booklet)
+                .with_binding(BindingSide::Right)
+                .with_creep_mm(0.8),
+        )
+        .with_strict_preflight(true);
+
+    let (tree, pdf_bytes) = render_webpub_chapters_to_pdf_with_prepress(
+        &manifest,
+        &chapters,
+        &[shared_css],
+        &fonts,
+        &opts,
+        &PdfMetadata::default(),
+        &prepress,
+    )
+    .expect("WebPub booklet PDF/X-4 should succeed");
+
+    assert_eq!(tree.pages.len(), 4);
+    let report = preflight_pdf(&tree, &pdf_bytes, &opts, &prepress);
+    assert!(
+        report.passed,
+        "expected clean WebPub preflight: {:?}",
+        report.findings
+    );
+    assert_eq!(report.page_count, 2);
+    assert!(
+        !report.findings.iter().any(|f| f.code == "PF-04"),
+        "WebPub vertical CMYK chapters must not emit PF-04: {:?}",
+        report.findings
+    );
+    assert!(audit_pdfx4_bytes(&pdf_bytes).is_empty());
+    assert!(pdf_contains(&pdf_bytes, b"/Separation"));
+    assert_eq!(Pdf::new(Arc::new(pdf_bytes)).unwrap().pages().len(), 2);
+
+    // Verify WASM JSON option parser accepts nested `prepress` and `imposition` fields.
+    let icc_b64 = encode_base64(&icc);
+    let wasm_json = format!(
+        r#"{{
+            "title": "WASM Prepress Proof",
+            "standard": "pdf-x4",
+            "cmyk_profile_base64": "{icc_b64}",
+            "output_intent_name": "Japan Color 2001 Coated",
+            "prepress": {{
+                "marks_style": "japanese",
+                "color_bars": true,
+                "page_info": true,
+                "overprint_black_text": true,
+                "overprint_black_max_size_pt": 11.0,
+                "strict_preflight": true,
+                "imposition": {{
+                    "mode": "booklet",
+                    "binding": "right",
+                    "creep_pt": 2.5
+                }}
+            }}
+        }}"#
+    );
+    let (parsed_opts, _meta, parsed_prepress) =
+        parse_pdf_options_metadata_and_prepress_json(Some(&wasm_json))
+            .expect("WASM prepress JSON should parse cleanly");
+    assert_eq!(parsed_opts.standard, PdfStandard::PdfX4);
+    assert_eq!(parsed_prepress.marks_style, Some(MarkStyle::Japanese));
+    assert!(parsed_prepress.color_bars);
+    assert!(parsed_prepress.page_info);
+    assert!(parsed_prepress.strict_preflight);
+    assert!((parsed_prepress.overprint_black_max_size_pt - 11.0).abs() < 0.01);
+    let imp = parsed_prepress.imposition.expect("imposition parsed");
+    assert_eq!(imp.mode, ImpositionMode::Booklet);
+    assert_eq!(imp.binding, BindingSide::Right);
+    assert!((imp.creep_pt - 2.5).abs() < 0.01);
+}
+
+#[test]
+fn pdf_page_labels_synchronize_frontmatter_roman_and_main_decimal() {
+    let fonts = load_test_fonts();
+    let icc = make_minimal_cmyk_icc(b"prtr", 2, 1);
+
+    let html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A5; margin: 16mm; @bottom-center { content: counter(page); font-size: 9pt; } }
+  @page front { @bottom-center { content: counter(page, lower-roman); font-size: 9pt; } }
+  @page app { @bottom-center { content: counter(page, upper-alpha); font-size: 9pt; } }
+  .front { page: front; }
+  .front-p2 { page: front; break-before: page; }
+  .main { break-before: page; counter-reset: page 1; }
+  .main-p2 { break-before: page; }
+  .appendix { page: app; break-before: page; counter-reset: page 1; }
+  p { color: device-cmyk(0%, 0%, 0%, 100%); font-size: 10pt; }
+</style>
+</head>
+<body>
+  <section class="front"><p>Preface (page i)</p></section>
+  <section class="front-p2"><p>Contents (page ii)</p></section>
+  <section class="main"><p>Chapter 1 (page 1)</p></section>
+  <section class="main-p2"><p>Chapter 2 (page 2)</p></section>
+  <section class="appendix"><p>Appendix A (page A)</p></section>
+</body>
+</html>"#;
+
+    let opts_x4 = PdfOptions {
+        title: Some("PageLabels Book".to_owned()),
+        standard: PdfStandard::PdfX4,
+        cmyk_profile: Some(icc.clone()),
+        output_intent_name: Some("Japan Color 2001 Coated".to_owned()),
+        ..Default::default()
+    };
+    let (tree, pdf_x4) = render_html_to_pdf_with_prepress(
+        html,
+        &[],
+        &fonts,
+        &opts_x4,
+        &PdfMetadata::default(),
+        &PrepressOptions::new().with_strict_preflight(true),
+    )
+    .expect("PDF/X-4 with /PageLabels should succeed");
+
+    assert_eq!(tree.pages.len(), 5);
+    assert_eq!(
+        tree.pages[0].page_counter_style.as_deref(),
+        Some("lower-roman")
+    );
+    assert_eq!(tree.pages[0].display_page_number, 1);
+    assert_eq!(
+        tree.pages[1].page_counter_style.as_deref(),
+        Some("lower-roman")
+    );
+    assert_eq!(tree.pages[1].display_page_number, 2);
+    assert_eq!(tree.pages[2].page_counter_style, None);
+    assert_eq!(tree.pages[2].display_page_number, 1);
+    assert_eq!(tree.pages[3].display_page_number, 2);
+    assert_eq!(
+        tree.pages[4].page_counter_style.as_deref(),
+        Some("upper-alpha")
+    );
+    assert_eq!(tree.pages[4].display_page_number, 1);
+
+    assert!(
+        pdf_contains(&pdf_x4, b"/PageLabels"),
+        "expected /Catalog /PageLabels tree in PDF/X-4 output"
+    );
+    assert!(
+        pdf_contains(&pdf_x4, b"/S /r") || pdf_contains(&pdf_x4, b"/S/r"),
+        "expected lowercase Roman (/S /r) page label for front matter"
+    );
+    assert!(
+        pdf_contains(&pdf_x4, b"/S /D") || pdf_contains(&pdf_x4, b"/S/D"),
+        "expected Arabic decimal (/S /D) page label for main matter"
+    );
+    assert!(
+        pdf_contains(&pdf_x4, b"/S /A") || pdf_contains(&pdf_x4, b"/S/A"),
+        "expected uppercase Alpha (/S /A) page label for appendix"
+    );
+    assert!(
+        audit_pdfx4_bytes(&pdf_x4).is_empty(),
+        "PDF/X-4 audit failed with /PageLabels: {:?}",
+        audit_pdfx4_bytes(&pdf_x4)
+    );
+    assert_eq!(Pdf::new(Arc::new(pdf_x4)).unwrap().pages().len(), 5);
+
+    // Also verify Default and PDF/A-2b outputs include /PageLabels cleanly.
+    let (_t_def, pdf_def) = render_html_to_pdf_with_prepress(
+        html,
+        &[],
+        &fonts,
+        &PdfOptions {
+            title: Some("PageLabels Book".to_owned()),
+            standard: PdfStandard::Default,
+            ..Default::default()
+        },
+        &PdfMetadata::default(),
+        &PrepressOptions::new(),
+    )
+    .expect("Default PDF with /PageLabels should succeed");
+    assert!(pdf_contains(&pdf_def, b"/PageLabels"));
+
+    let (_t2, pdf_a2b) = render_html_to_pdf_with_prepress(
+        html,
+        &[],
+        &fonts,
+        &PdfOptions {
+            title: Some("PageLabels Book".to_owned()),
+            standard: PdfStandard::PdfA2b,
+            cmyk_profile: Some(icc),
+            ..Default::default()
+        },
+        &PdfMetadata::default(),
+        &PrepressOptions::new(),
+    )
+    .expect("PDF/A-2b with /PageLabels should succeed");
+    assert!(pdf_contains(&pdf_a2b, b"/PageLabels"));
+}

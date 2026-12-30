@@ -48,6 +48,30 @@ export interface InitOptions {
   wasmBytes?: Uint8Array | ArrayBuffer | WebAssembly.Module;
 }
 
+export interface ImpositionOptions {
+  mode?: "none" | "spread" | "booklet";
+  binding?: "left" | "right";
+  first_page_alone?: boolean;
+  creep_pt?: number;
+  spine_width_pt?: number;
+}
+
+export interface PrepressOptions {
+  marks_style?: "western" | "japanese";
+  color_bars?: boolean;
+  page_info?: boolean;
+  convert_neutral_black_to_k?: boolean;
+  overprint_black_text?: boolean;
+  overprint_black_max_size_pt?: number;
+  tac_warning_pct?: number;
+  tac_error_pct?: number;
+  min_image_dpi?: number;
+  error_image_dpi?: number;
+  strict_preflight?: boolean;
+  imposition?: ImpositionOptions;
+  debug_overlay?: boolean;
+}
+
 export interface RenderPdfOptions extends InitOptions {
   extraCss?: string;
   title?: string;
@@ -63,6 +87,7 @@ export interface RenderPdfOptions extends InitOptions {
   enableLinks?: boolean;
   cmykProfile?: Uint8Array | ArrayBuffer;
   outputIntentName?: string;
+  prepress?: PrepressOptions;
 }
 
 export interface RenderFragmentOptions extends InitOptions {
@@ -112,6 +137,12 @@ export function renderHtmlToPdf(
   fonts: FontsArg,
   options?: RenderPdfOptions,
 ): Promise<Uint8Array>;
+
+export function preflightHtmlToJson(
+  html: string,
+  fonts: FontsArg,
+  options?: RenderPdfOptions,
+): Promise<string>;
 
 export function renderHtmlToFragmentJson(
   html: string,

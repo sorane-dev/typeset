@@ -280,6 +280,27 @@ pub enum DrawItem {
         /// Ordered normalized color stops (`offset` in `0.0..=1.0`).
         stops: Vec<GradientStop>,
     },
+    /// Smooth PDF native radial gradient shading filling a (possibly rounded) rectangle.
+    RadialGradient {
+        /// Target bounding box (`pt`).
+        rect: RectPt,
+        /// Uniform corner radius (`pt`), clamped to `min(w, h) / 2`.
+        radius_pt: f32,
+        /// Focal circle center X (`pt`).
+        fx: f32,
+        /// Focal circle center Y (`pt`).
+        fy: f32,
+        /// Focal circle radius (`pt`).
+        fr: f32,
+        /// End circle center X (`pt`).
+        cx: f32,
+        /// End circle center Y (`pt`).
+        cy: f32,
+        /// End circle radius (`pt`).
+        cr: f32,
+        /// Ordered normalized color stops (`offset` in `0.0..=1.0`).
+        stops: Vec<GradientStop>,
+    },
     /// Push a rectangular (or rounded-rectangle) clipping path onto the PDF graphics state stack.
     ClipPush {
         /// Clipping rectangle bounds (`pt`).
@@ -289,6 +310,13 @@ pub enum DrawItem {
     },
     /// Pop the most recently pushed [`DrawItem::ClipPush`] clipping path.
     ClipPop,
+    /// Push a 2D affine transform `[sx, ky, kx, sy, tx, ty]` onto the PDF graphics state stack.
+    TransformPush {
+        /// Affine transformation matrix in row-major `[sx, ky, kx, sy, tx, ty]` order.
+        matrix: [f32; 6],
+    },
+    /// Pop the most recently pushed [`DrawItem::TransformPush`] affine transform.
+    TransformPop,
     /// Push a commercial prepress overprint and/or ISO 19593-1 processing-step layer scope.
     PrepressPush {
         /// Effective overprint mode for subsequent draw items until matching [`DrawItem::PrepressPop`].
@@ -302,13 +330,23 @@ pub enum DrawItem {
     PrepressPop,
 }
 
-/// A single color stop in a [`DrawItem::LinearGradient`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// A single color stop in a [`DrawItem::LinearGradient`] or [`DrawItem::RadialGradient`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GradientStop {
-    /// Normalized position along the gradient line (`0.0..=1.0`).
+    /// Normalized position along the gradient (`0.0..=1.0`).
     pub offset: f32,
-    /// Stop color in sRGBA.
+    /// Stop color in sRGBA (or sRGBA preview fallback when `paint` is CMYK/Spot).
     pub color: ColorRgba,
+    /// Optional color-space-preserving paint (CMYK / Spot / sRGBA) for commercial PDF/X-4 output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<PaintColor>,
+}
+
+impl GradientStop {
+    /// Return the effective [`PaintColor`] for this stop.
+    pub fn effective_paint(&self) -> PaintColor {
+        self.paint.clone().unwrap_or(PaintColor::Rgba(self.color))
+    }
 }
 
 /// A [`DrawItem`] paired with its PDF [`SemanticTag`].
@@ -362,6 +400,11 @@ pub struct PageFragment {
     pub page_number: usize,
     /// Logical display page number (reflects `counter-reset: page N`).
     pub display_page_number: usize,
+    /// Optional CSS `counter(page, <style>)` keyword resolved from `@page` margin boxes
+    /// (e.g. `"lower-roman"`, `"upper-roman"`, `"lower-alpha"`, `"decimal"`), used to emit
+    /// synchronized PDF `/Catalog /PageLabels`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_counter_style: Option<String>,
     /// Named page selector active on this page, if any.
     pub page_name: Option<String>,
     /// Physical trim page size (`pt`).
@@ -379,6 +422,10 @@ pub struct PageFragment {
     /// marks (折りトンボ) are drawn outside `/BleedBox` on imposed spreads and booklets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fold_marks_x_pt: Vec<f32>,
+    /// Active baseline/line grid pitch (`pt`) established by `line-grid: create` or
+    /// `--sorane-baseline-grid`, if any, used by debug overlays and IR consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_grid_pt: Option<f32>,
     /// Ordered draw items (background watermark first, running headers/footers last).
     pub items: Vec<TaggedDrawItem>,
 }
@@ -591,6 +638,7 @@ pub(super) struct ContainerChromeSpec {
     pub(super) background_image: Option<String>,
     pub(super) background_size: Option<String>,
     pub(super) background_position: Option<String>,
+    pub(super) box_shadow: Option<String>,
     pub(super) stroke: Option<(PaintColor, f32)>,
     pub(super) border_style: crate::style::BorderStyle,
     pub(super) accent_bar: Option<(PaintColor, f32)>,
@@ -722,7 +770,32 @@ pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32
                 *x2 += dx;
                 *y2 += dy;
             }
-            DrawItem::ClipPop | DrawItem::PrepressPush { .. } | DrawItem::PrepressPop => {}
+            DrawItem::RadialGradient {
+                rect,
+                fx,
+                fy,
+                cx,
+                cy,
+                ..
+            } => {
+                rect.x += dx;
+                rect.y += dy;
+                *fx += dx;
+                *fy += dy;
+                *cx += dx;
+                *cy += dy;
+            }
+            DrawItem::TransformPush { matrix } => {
+                // Conjugate `A` by translation `T(dx, dy)`: `A' = T(d) * A * T(-d)` so transformed
+                // subtrees stay aligned when shifted onto imposed spreads or paginated bands.
+                let [sx, ky, kx, sy, tx, ty] = *matrix;
+                matrix[4] = tx + dx - sx * dx - kx * dy;
+                matrix[5] = ty + dy - ky * dx - sy * dy;
+            }
+            DrawItem::ClipPop
+            | DrawItem::TransformPop
+            | DrawItem::PrepressPush { .. }
+            | DrawItem::PrepressPop => {}
             DrawItem::Line { x1, y1, x2, y2, .. } => {
                 *x1 += dx;
                 *y1 += dy;
@@ -798,15 +871,20 @@ pub(super) fn apply_opacity_to_draw_items(items: &mut [TaggedDrawItem], opacity:
             DrawItem::Line { color, .. } | DrawItem::TextRun { color, .. } => {
                 scale_paint_alpha(color, op);
             }
-            DrawItem::LinearGradient { stops, .. } => {
+            DrawItem::LinearGradient { stops, .. } | DrawItem::RadialGradient { stops, .. } => {
                 for stop in stops {
                     stop.color.a = (f32::from(stop.color.a) * op).round().clamp(0.0, 255.0) as u8;
+                    if let Some(ref mut paint) = stop.paint {
+                        scale_paint_alpha(paint, op);
+                    }
                 }
             }
             DrawItem::Svg { .. }
             | DrawItem::RasterImage { .. }
             | DrawItem::ClipPush { .. }
             | DrawItem::ClipPop
+            | DrawItem::TransformPush { .. }
+            | DrawItem::TransformPop
             | DrawItem::PrepressPush { .. }
             | DrawItem::PrepressPop => {}
         }
@@ -1789,12 +1867,23 @@ fn emit_single_background_layer(
 ) {
     let trimmed = layer.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(start) = lower.find("linear-gradient(") {
-        let open_paren = start + "linear-gradient".len();
-        if let Some(close_paren) = find_matching_paren(trimmed, open_paren) {
-            let inner = &trimmed[open_paren + 1..close_paren];
-            emit_linear_gradient(out, rect, radius_pt, inner);
-            return;
+    for (prefix, is_radial, repeating) in [
+        ("repeating-linear-gradient(", false, true),
+        ("repeating-radial-gradient(", true, true),
+        ("linear-gradient(", false, false),
+        ("radial-gradient(", true, false),
+    ] {
+        if let Some(start) = lower.find(prefix) {
+            let open_paren = start + prefix.len() - 1;
+            if let Some(close_paren) = find_matching_paren(trimmed, open_paren) {
+                let inner = &trimmed[open_paren + 1..close_paren];
+                if is_radial {
+                    emit_radial_gradient(out, rect, radius_pt, inner, repeating);
+                } else {
+                    emit_linear_gradient(out, rect, radius_pt, inner, repeating);
+                }
+                return;
+            }
         }
     }
     if let Some(start) = lower.find("url(") {
@@ -1959,34 +2048,9 @@ fn parse_gradient_stop_offset(tok: &str, grad_len: f32) -> Option<f32> {
     None
 }
 
-fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, radius_pt: f32, inner: &str) {
-    let parts = split_top_level_commas(inner);
-    if parts.len() < 2 {
-        return;
-    }
-
-    let (angle_rad, color_start_idx) =
-        if let Some(rad) = parse_gradient_angle_rad(parts[0], rect.w, rect.h) {
-            (rad, 1usize)
-        } else {
-            // Default CSS `linear-gradient(...)` direction is `to bottom` (`180deg`).
-            (std::f32::consts::PI, 0usize)
-        };
-
-    // CSS gradient vector: 0deg points up `(0, -1)`, 90deg right `(1, 0)`, 180deg down `(0, 1)`.
-    let ux = angle_rad.sin();
-    let uy = -angle_rad.cos();
-    let half_len = 0.5 * (rect.w * ux.abs() + rect.h * uy.abs());
-    let grad_len = (half_len * 2.0).max(1.0);
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    let x1 = cx - ux * half_len;
-    let y1 = cy - uy * half_len;
-    let x2 = cx + ux * half_len;
-    let y2 = cy + uy * half_len;
-
-    let mut raw_stops: Vec<(ColorRgba, Option<f32>)> = Vec::new();
-    for p in &parts[color_start_idx..] {
+fn parse_gradient_stops(parts: &[&str], grad_len: f32, repeating: bool) -> Vec<GradientStop> {
+    let mut raw_stops: Vec<(PaintColor, Option<f32>)> = Vec::new();
+    for p in parts {
         let p = p.trim();
         let (color_tok, rest) = if let Some(open) = p.find('(')
             && let Some(close) = find_matching_paren(p, open)
@@ -1998,7 +2062,7 @@ fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, radius_pt: f32, i
                 None => (p, ""),
             }
         };
-        let Some(color) = parse_css_paint_color(color_tok).map(|pc| pc.to_rgba_fallback()) else {
+        let Some(paint) = parse_css_paint_color(color_tok) else {
             continue;
         };
         let offsets: Vec<f32> = rest
@@ -2006,15 +2070,15 @@ fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, radius_pt: f32, i
             .filter_map(|t| parse_gradient_stop_offset(t, grad_len))
             .collect();
         if offsets.is_empty() {
-            raw_stops.push((color, None));
+            raw_stops.push((paint, None));
         } else {
             for off in offsets {
-                raw_stops.push((color, Some(off)));
+                raw_stops.push((paint.clone(), Some(off)));
             }
         }
     }
     if raw_stops.len() < 2 {
-        return;
+        return Vec::new();
     }
 
     // CSS Images 3 color-stop position fixup.
@@ -2062,13 +2126,95 @@ fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, radius_pt: f32, i
         }
     }
 
-    let stops: Vec<GradientStop> = raw_stops
-        .into_iter()
-        .map(|(color, off)| GradientStop {
-            offset: off.unwrap_or(0.0).clamp(0.0, 1.0),
+    let make_stop = |paint: PaintColor, offset: f32| -> GradientStop {
+        let color = paint.to_rgba_fallback();
+        let preserve = match paint {
+            PaintColor::Rgba(_) => None,
+            other => Some(other),
+        };
+        GradientStop {
+            offset: offset.clamp(0.0, 1.0),
             color,
-        })
+            paint: preserve,
+        }
+    };
+
+    let base_stops: Vec<(PaintColor, f32)> = raw_stops
+        .into_iter()
+        .map(|(p, o)| (p, o.unwrap_or(0.0).clamp(0.0, 1.0)))
         .collect();
+
+    if repeating {
+        let first_off = base_stops.first().map_or(0.0, |s| s.1);
+        let last_off = base_stops.last().map_or(1.0, |s| s.1);
+        let period = last_off - first_off;
+        if period > 0.01 && period < 0.999 {
+            let mut unrolled = Vec::new();
+            const MAX_REPEATING_STOPS: usize = 64;
+            let mut cycle = 0usize;
+            while cycle < 32 && unrolled.len() < MAX_REPEATING_STOPS {
+                let base_shift = cycle as f32 * period - first_off;
+                let mut any_in_range = false;
+                for (paint, off) in &base_stops {
+                    let pos = off + base_shift;
+                    if (-0.001..=1.001).contains(&pos) && unrolled.len() < MAX_REPEATING_STOPS {
+                        unrolled.push(make_stop(paint.clone(), pos));
+                        any_in_range = true;
+                    }
+                }
+                if !any_in_range && base_shift > 1.0 {
+                    break;
+                }
+                cycle += 1;
+            }
+            if unrolled.len() >= 2 {
+                return unrolled;
+            }
+        }
+    }
+
+    base_stops
+        .into_iter()
+        .map(|(paint, off)| make_stop(paint, off))
+        .collect()
+}
+
+fn emit_linear_gradient(
+    out: &mut Vec<DrawItem>,
+    rect: RectPt,
+    radius_pt: f32,
+    inner: &str,
+    repeating: bool,
+) {
+    let parts = split_top_level_commas(inner);
+    if parts.len() < 2 {
+        return;
+    }
+
+    let (angle_rad, color_start_idx) =
+        if let Some(rad) = parse_gradient_angle_rad(parts[0], rect.w, rect.h) {
+            (rad, 1usize)
+        } else {
+            // Default CSS `linear-gradient(...)` direction is `to bottom` (`180deg`).
+            (std::f32::consts::PI, 0usize)
+        };
+
+    // CSS gradient vector: 0deg points up `(0, -1)`, 90deg right `(1, 0)`, 180deg down `(0, 1)`.
+    let ux = angle_rad.sin();
+    let uy = -angle_rad.cos();
+    let half_len = 0.5 * (rect.w * ux.abs() + rect.h * uy.abs());
+    let grad_len = (half_len * 2.0).max(1.0);
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let x1 = cx - ux * half_len;
+    let y1 = cy - uy * half_len;
+    let x2 = cx + ux * half_len;
+    let y2 = cy + uy * half_len;
+
+    let stops = parse_gradient_stops(&parts[color_start_idx..], grad_len, repeating);
+    if stops.len() < 2 {
+        return;
+    }
 
     out.push(DrawItem::LinearGradient {
         rect,
@@ -2079,6 +2225,527 @@ fn emit_linear_gradient(out: &mut Vec<DrawItem>, rect: RectPt, radius_pt: f32, i
         y2,
         stops,
     });
+}
+
+fn parse_pos_coord(tok: &str, origin: f32, extent: f32, is_x: bool) -> Option<f32> {
+    let low = tok.trim().to_ascii_lowercase();
+    match (is_x, low.as_str()) {
+        (true, "left") | (false, "top") => Some(origin),
+        (_, "center") => Some(origin + extent * 0.5),
+        (true, "right") | (false, "bottom") => Some(origin + extent),
+        _ => {
+            if let Some(pct) = low.strip_suffix('%') {
+                pct.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|p| origin + extent * (p / 100.0))
+            } else {
+                parse_length_percentage(&low)
+                    .and_then(|lp| lp.to_pt(12.0, 12.0, Some(extent)))
+                    .map(|pt| origin + pt)
+            }
+        }
+    }
+}
+
+fn emit_radial_gradient(
+    out: &mut Vec<DrawItem>,
+    rect: RectPt,
+    radius_pt: f32,
+    inner: &str,
+    repeating: bool,
+) {
+    let parts = split_top_level_commas(inner);
+    if parts.len() < 2 || rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+
+    let first = parts[0].trim();
+    let first_low = first.to_ascii_lowercase();
+    let first_is_header =
+        parse_css_paint_color(first.split_ascii_whitespace().next().unwrap_or("")).is_none()
+            && !first_low.starts_with("rgb")
+            && !first_low.starts_with("hsl")
+            && !first_low.starts_with("device-cmyk")
+            && !first_low.starts_with("-sorane-spot");
+
+    let mut cx = rect.x + rect.w * 0.5;
+    let mut cy = rect.y + rect.h * 0.5;
+    let mut size_kw = "farthest-corner";
+    let mut explicit_r: Option<f32> = None;
+
+    let color_start_idx = if first_is_header {
+        let (shape_part, pos_part) = if let Some(idx) = first_low.find(" at ") {
+            (&first[..idx], Some(first[idx + 4..].trim()))
+        } else if let Some(rest) = first_low.strip_prefix("at ") {
+            ("", Some(rest.trim()))
+        } else {
+            (first, None)
+        };
+        if let Some(pos) = pos_part {
+            let toks: Vec<&str> = pos.split_ascii_whitespace().collect();
+            if let Some(t0) = toks.first()
+                && let Some(x) = parse_pos_coord(t0, rect.x, rect.w, true)
+            {
+                cx = x;
+            }
+            if let Some(t1) = toks.get(1)
+                && let Some(y) = parse_pos_coord(t1, rect.y, rect.h, false)
+            {
+                cy = y;
+            }
+        }
+        for tok in shape_part.split_ascii_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            match low.as_str() {
+                "closest-side" => size_kw = "closest-side",
+                "farthest-side" => size_kw = "farthest-side",
+                "closest-corner" => size_kw = "closest-corner",
+                "farthest-corner" => size_kw = "farthest-corner",
+                "circle" | "ellipse" => {}
+                _ => {
+                    if let Some(lp) = parse_length_percentage(&low)
+                        && let Some(pt) = lp.to_pt(12.0, 12.0, Some(rect.w.max(rect.h)))
+                        && pt > 0.0
+                    {
+                        explicit_r = Some(pt);
+                    }
+                }
+            }
+        }
+        1usize
+    } else {
+        0usize
+    };
+
+    let dx_left = (cx - rect.x).abs();
+    let dx_right = (rect.x + rect.w - cx).abs();
+    let dy_top = (cy - rect.y).abs();
+    let dy_bot = (rect.y + rect.h - cy).abs();
+    let cr = explicit_r
+        .unwrap_or_else(|| match size_kw {
+            "closest-side" => dx_left.min(dx_right).min(dy_top).min(dy_bot),
+            "farthest-side" => dx_left.max(dx_right).max(dy_top).max(dy_bot),
+            "closest-corner" => dx_left.min(dx_right).hypot(dy_top.min(dy_bot)),
+            _ => dx_left.max(dx_right).hypot(dy_top.max(dy_bot)),
+        })
+        .max(1.0);
+
+    let stops = parse_gradient_stops(&parts[color_start_idx..], cr, repeating);
+    if stops.len() < 2 {
+        return;
+    }
+
+    out.push(DrawItem::RadialGradient {
+        rect,
+        radius_pt,
+        fx: cx,
+        fy: cy,
+        fr: 0.0,
+        cx,
+        cy,
+        cr,
+        stops,
+    });
+}
+
+#[derive(Debug, Clone)]
+struct ParsedBoxShadow {
+    inset: bool,
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    spread: f32,
+    color: PaintColor,
+}
+
+fn tokenize_css_top_level(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    tokens.push(&raw[s..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&raw[s..]);
+    }
+    tokens
+}
+
+fn parse_box_shadows(raw: &str, fs: f32) -> Vec<ParsedBoxShadow> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut shadows = Vec::new();
+    for layer in split_top_level_commas(trimmed).into_iter().take(8) {
+        let mut inset = false;
+        let mut lengths: Vec<f32> = Vec::new();
+        let mut color: Option<PaintColor> = None;
+        for tok in tokenize_css_top_level(layer) {
+            if tok.eq_ignore_ascii_case("inset") {
+                inset = true;
+            } else if let Some(pt) = parse_length_percentage(tok)
+                .and_then(|l| l.to_pt(fs, 12.0, None))
+                .filter(|v| v.is_finite())
+            {
+                lengths.push(pt);
+            } else if color.is_none()
+                && let Some(c) = parse_css_paint_color(tok)
+            {
+                color = Some(c);
+            }
+        }
+        if lengths.len() >= 2 {
+            let color = color.unwrap_or(PaintColor::Rgba(ColorRgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 72,
+            }));
+            shadows.push(ParsedBoxShadow {
+                inset,
+                offset_x: lengths[0].clamp(-144.0, 144.0),
+                offset_y: lengths[1].clamp(-144.0, 144.0),
+                blur: lengths.get(2).copied().unwrap_or(0.0).clamp(0.0, 96.0),
+                spread: lengths.get(3).copied().unwrap_or(0.0).clamp(-72.0, 72.0),
+                color,
+            });
+        }
+    }
+    shadows
+}
+
+fn with_scaled_alpha(paint: &PaintColor, scale: f32) -> PaintColor {
+    let mut cloned = paint.clone();
+    scale_paint_alpha(&mut cloned, scale.clamp(0.0, 1.0));
+    cloned
+}
+
+/// Emit deterministic vector outer drop shadows from CSS `box-shadow` before the box background.
+pub(super) fn emit_box_drop_shadows(
+    out: &mut Vec<DrawItem>,
+    rect: RectPt,
+    radius_pt: f32,
+    raw_shadow: Option<&str>,
+    fs: f32,
+) {
+    let Some(raw) = raw_shadow else {
+        return;
+    };
+    let shadows = parse_box_shadows(raw, fs);
+    // CSS paints comma-separated shadows back-to-front (last shadow at the bottom).
+    for sh in shadows.iter().rev().filter(|s| !s.inset) {
+        let base_w = rect.w + 2.0 * sh.spread;
+        let base_h = rect.h + 2.0 * sh.spread;
+        if base_w <= 0.1 || base_h <= 0.1 {
+            continue;
+        }
+        let base_x = rect.x + sh.offset_x - sh.spread;
+        let base_y = rect.y + sh.offset_y - sh.spread;
+        let base_r = (radius_pt + sh.spread).max(0.0);
+        if sh.blur <= 0.25 {
+            out.push(make_rect_item(
+                RectPt {
+                    x: base_x,
+                    y: base_y,
+                    w: base_w,
+                    h: base_h,
+                },
+                base_r,
+                Some(sh.color.clone()),
+                None,
+            ));
+        } else {
+            // Deterministic 6-shell concentric Gaussian-weighted vector blur approximation.
+            const SHELLS: usize = 6;
+            const WEIGHTS: [f32; SHELLS] = [0.06, 0.10, 0.15, 0.20, 0.24, 0.25];
+            for (idx, &w_share) in WEIGHTS.iter().enumerate() {
+                let frac = 1.0 - (idx as f32) / (SHELLS as f32);
+                let expand = sh.blur * 0.75 * frac;
+                let shell_rect = RectPt {
+                    x: base_x - expand,
+                    y: base_y - expand,
+                    w: base_w + 2.0 * expand,
+                    h: base_h + 2.0 * expand,
+                };
+                let shell_r = (base_r + expand * 0.75).max(0.0);
+                // Compound alpha factor chosen so the core approaches `sh.color.alpha()`.
+                let shell_color = with_scaled_alpha(&sh.color, w_share * 0.95);
+                out.push(make_rect_item(shell_rect, shell_r, Some(shell_color), None));
+            }
+        }
+    }
+}
+
+/// Emit deterministic vector `inset` shadows from CSS `box-shadow` clipped inside the box.
+pub(super) fn emit_box_inset_shadows(
+    out: &mut Vec<DrawItem>,
+    rect: RectPt,
+    radius_pt: f32,
+    raw_shadow: Option<&str>,
+    fs: f32,
+) {
+    let Some(raw) = raw_shadow else {
+        return;
+    };
+    let shadows: Vec<ParsedBoxShadow> = parse_box_shadows(raw, fs)
+        .into_iter()
+        .filter(|s| s.inset)
+        .collect();
+    if shadows.is_empty() || rect.w <= 0.5 || rect.h <= 0.5 {
+        return;
+    }
+    out.push(DrawItem::ClipPush { rect, radius_pt });
+    for sh in shadows.iter().rev() {
+        let band = (sh.spread.max(0.0) + sh.blur * 0.65 + sh.offset_x.abs().max(sh.offset_y.abs()))
+            .clamp(0.75, rect.w.min(rect.h) * 0.45);
+        let steps = if sh.blur > 0.25 { 4usize } else { 1usize };
+        for s in 0..steps {
+            let frac = (s as f32 + 1.0) / (steps as f32);
+            let sw = (band / steps as f32).max(0.5);
+            let inset_off = sw * (s as f32 + 0.5);
+            let ir = RectPt {
+                x: rect.x + inset_off + sh.offset_x * 0.25,
+                y: rect.y + inset_off + sh.offset_y * 0.25,
+                w: (rect.w - 2.0 * inset_off).max(0.5),
+                h: (rect.h - 2.0 * inset_off).max(0.5),
+            };
+            let alpha_scale = if steps == 1 {
+                1.0
+            } else {
+                (1.0 - frac * 0.72) * 0.45
+            };
+            let col = with_scaled_alpha(&sh.color, alpha_scale);
+            out.push(make_rect_item(
+                ir,
+                (radius_pt - inset_off).max(0.0),
+                None,
+                Some((col, sw)),
+            ));
+        }
+    }
+    out.push(DrawItem::ClipPop);
+}
+
+fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    // Row-major `[sx, ky, kx, sy, tx, ty]` where `x' = sx*x + kx*y + tx`, `y' = ky*x + sy*y + ty`.
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn parse_css_angle_rad(raw: &str) -> Option<f32> {
+    let low = raw.trim().to_ascii_lowercase();
+    if let Some(deg) = low.strip_suffix("deg") {
+        deg.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(f32::to_radians)
+    } else if let Some(rad) = low.strip_suffix("rad") {
+        rad.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    } else if let Some(turn) = low.strip_suffix("turn") {
+        turn.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|t| t * std::f32::consts::TAU)
+    } else if let Some(grad) = low.strip_suffix("grad") {
+        grad.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|g| g * std::f32::consts::PI / 200.0)
+    } else if low == "0" {
+        Some(0.0)
+    } else {
+        None
+    }
+}
+
+/// Parse CSS 2D `transform` + optional `transform-origin` relative to `rect` into a row-major
+/// `[sx, ky, kx, sy, tx, ty]` affine matrix suitable for [`DrawItem::TransformPush`].
+pub(super) fn parse_css_transform_matrix(
+    raw_transform: &str,
+    raw_origin: Option<&str>,
+    rect: RectPt,
+    fs: f32,
+) -> Option<[f32; 6]> {
+    let s = raw_transform.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut m = [1.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut any = false;
+    let mut idx = 0usize;
+    let bytes = s.as_bytes();
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let open = s[idx..].find('(').map(|o| idx + o)?;
+        let close = find_matching_paren(s, open)?;
+        let fname = s[idx..open].trim().to_ascii_lowercase();
+        let args_str = &s[open + 1..close];
+        let args: Vec<&str> = args_str
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .collect();
+        let fn_mat = match fname.as_str() {
+            "translate" => {
+                let tx = args
+                    .first()
+                    .and_then(|a| parse_length_percentage(a)?.to_pt(fs, 12.0, Some(rect.w)))?;
+                let ty = args
+                    .get(1)
+                    .and_then(|a| parse_length_percentage(a)?.to_pt(fs, 12.0, Some(rect.h)))
+                    .unwrap_or(0.0);
+                Some([1.0, 0.0, 0.0, 1.0, tx, ty])
+            }
+            "translatex" => {
+                let tx = args
+                    .first()
+                    .and_then(|a| parse_length_percentage(a)?.to_pt(fs, 12.0, Some(rect.w)))?;
+                Some([1.0, 0.0, 0.0, 1.0, tx, 0.0])
+            }
+            "translatey" => {
+                let ty = args
+                    .first()
+                    .and_then(|a| parse_length_percentage(a)?.to_pt(fs, 12.0, Some(rect.h)))?;
+                Some([1.0, 0.0, 0.0, 1.0, 0.0, ty])
+            }
+            "rotate" => {
+                let rad = args.first().and_then(|a| parse_css_angle_rad(a))?;
+                let (sin_a, cos_a) = rad.sin_cos();
+                Some([cos_a, sin_a, -sin_a, cos_a, 0.0, 0.0])
+            }
+            "scale" => {
+                let sx = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())?;
+                let sy = args
+                    .get(1)
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(sx);
+                Some([sx, 0.0, 0.0, sy, 0.0, 0.0])
+            }
+            "scalex" => {
+                let sx = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())?;
+                Some([sx, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "scaley" => {
+                let sy = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())?;
+                Some([1.0, 0.0, 0.0, sy, 0.0, 0.0])
+            }
+            "skew" => {
+                let ax = args.first().and_then(|a| parse_css_angle_rad(a))?;
+                let ay = args
+                    .get(1)
+                    .and_then(|a| parse_css_angle_rad(a))
+                    .unwrap_or(0.0);
+                Some([1.0, ay.tan(), ax.tan(), 1.0, 0.0, 0.0])
+            }
+            "skewx" => {
+                let ax = args.first().and_then(|a| parse_css_angle_rad(a))?;
+                Some([1.0, 0.0, ax.tan(), 1.0, 0.0, 0.0])
+            }
+            "skewy" => {
+                let ay = args.first().and_then(|a| parse_css_angle_rad(a))?;
+                Some([1.0, ay.tan(), 0.0, 1.0, 0.0, 0.0])
+            }
+            "matrix" if args.len() == 6 => {
+                let nums: Option<Vec<f32>> = args
+                    .iter()
+                    .map(|a| a.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                nums.map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
+            }
+            _ => None,
+        };
+        if let Some(fm) = fn_mat {
+            m = mat_mul(m, fm);
+            any = true;
+        }
+        idx = close + 1;
+    }
+    if !any {
+        return None;
+    }
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !det.is_finite() || det.abs() < 1e-6 || m.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    // Resolve `transform-origin` (CSS default: `50% 50%` of the element's border box).
+    let mut ox = rect.x + rect.w * 0.5;
+    let mut oy = rect.y + rect.h * 0.5;
+    if let Some(orig) = raw_origin {
+        let toks: Vec<&str> = orig.split_ascii_whitespace().collect();
+        if let Some(t0) = toks.first()
+            && let Some(x) = parse_pos_coord(t0, rect.x, rect.w, true)
+        {
+            ox = x;
+        }
+        if let Some(t1) = toks.get(1)
+            && let Some(y) = parse_pos_coord(t1, rect.y, rect.h, false)
+        {
+            oy = y;
+        }
+    }
+    let shifted = mat_mul(
+        [1.0, 0.0, 0.0, 1.0, ox, oy],
+        mat_mul(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
+    );
+    // Skip exact identity matrices.
+    if (shifted[0] - 1.0).abs() < 1e-5
+        && shifted[1].abs() < 1e-5
+        && shifted[2].abs() < 1e-5
+        && (shifted[3] - 1.0).abs() < 1e-5
+        && shifted[4].abs() < 1e-5
+        && shifted[5].abs() < 1e-5
+    {
+        return None;
+    }
+    Some(shifted)
 }
 
 /// Maximum decoded byte size accepted for an inline `data:` URI image (16 MiB).

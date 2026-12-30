@@ -1416,6 +1416,99 @@ impl ComputedStyle {
             .and_then(|s| ProcessingStep::parse_css(s))
     }
 
+    /// Return the resolved CSS Line Grid Mode (`line-grid: match-parent | create`).
+    pub fn line_grid(&self) -> LineGrid {
+        match self
+            .custom_properties
+            .get("--sorane-local-line-grid")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("create") => LineGrid::Create,
+            _ => LineGrid::MatchParent,
+        }
+    }
+
+    /// Return the resolved CSS Line Snap mode (`line-snap: none | baseline | contain`).
+    ///
+    /// Returns `None` when `line-snap` was not explicitly specified on this element or its ancestors.
+    pub fn explicit_line_snap(&self) -> Option<LineSnap> {
+        match self
+            .custom_properties
+            .get("--sorane-line-snap")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("none") => Some(LineSnap::None),
+            Some("baseline") => Some(LineSnap::Baseline),
+            Some("contain") => Some(LineSnap::Contain),
+            _ => None,
+        }
+    }
+
+    /// Return the effective CSS `line-snap` mode (defaults to `LineSnap::None`).
+    pub fn line_snap(&self) -> LineSnap {
+        self.explicit_line_snap().unwrap_or(LineSnap::None)
+    }
+
+    /// Return an explicit baseline/line grid pitch (`pt`) set via `--sorane-baseline-grid: <length>`.
+    pub fn baseline_grid_pt(&self) -> Option<f32> {
+        let raw = self.custom_properties.get("--sorane-baseline-grid")?.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        crate::css::values::parse_length_percentage(raw)
+            .and_then(|l| l.to_pt(self.font_size_pt, 12.0, None))
+            .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 144.0)
+    }
+
+    /// Return the resolved CSS `overflow` policy (`visible`, `hidden`, `clip`).
+    pub fn overflow(&self) -> Overflow {
+        match self
+            .custom_properties
+            .get("--sorane-local-overflow")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("hidden") => Overflow::Hidden,
+            Some("clip") => Overflow::Clip,
+            _ => Overflow::Visible,
+        }
+    }
+
+    /// Return the resolved CSS `word-spacing` adjustment in points (`pt`, default `0.0`).
+    pub fn word_spacing_pt(&self) -> f32 {
+        self.custom_properties
+            .get("--sorane-word-spacing-pt")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    }
+
+    /// Return the raw resolved CSS `box-shadow` declaration value, if active.
+    pub fn box_shadow(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-box-shadow")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+    }
+
+    /// Return the raw resolved CSS 2D `transform` declaration value, if active.
+    pub fn transform(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-transform")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+    }
+
+    /// Return the raw resolved CSS `transform-origin` declaration value, if explicitly set.
+    pub fn transform_origin(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-transform-origin")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
         if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
@@ -1547,6 +1640,43 @@ pub enum OverflowWrap {
     BreakWord,
     /// Allow breaking at any grapheme boundary to prevent overflow.
     Anywhere,
+}
+
+/// CSS Line Grid Module Level 1 `line-grid` mode.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum LineGrid {
+    /// Inherit the enclosing container's line grid (default).
+    #[default]
+    MatchParent,
+    /// Establish a new baseline/line grid from this container's resolved line height.
+    Create,
+}
+
+/// CSS Line Grid Module Level 1 `line-snap` alignment policy.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum LineSnap {
+    /// Do not snap line boxes to a baseline grid (default).
+    #[default]
+    None,
+    /// Snap each line's dominant baseline to the next grid line.
+    Baseline,
+    /// Center each line box within the minimum span of grid lines that contains it.
+    Contain,
+}
+
+/// CSS `overflow` clipping policy for print containers.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum Overflow {
+    /// Content may extend beyond the container padding box (default).
+    #[default]
+    Visible,
+    /// Clip child content to the container border-radius box.
+    Hidden,
+    /// Clip child content strictly to the container box without scrolling.
+    Clip,
 }
 
 /// Apply CSS `text-transform` to a text slice.
