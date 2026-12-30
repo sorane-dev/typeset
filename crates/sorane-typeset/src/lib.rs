@@ -46,7 +46,7 @@ use crate::{
     dom::{Dom, parse_html},
     font::FontBundle,
     layout::{FragmentTree, paginate_document},
-    pdf::{PdfMetadata, PdfOptions, render_pdf_with_metadata},
+    pdf::{PdfMetadata, PdfOptions},
     style::{PageMasterSet, WritingMode, compute_styles},
 };
 
@@ -163,6 +163,26 @@ pub fn render_html_to_pdf_with_metadata(
     pdf_options: &PdfOptions,
     metadata: &PdfMetadata,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
+    render_html_to_pdf_with_prepress(
+        html,
+        extra_css,
+        fonts,
+        pdf_options,
+        metadata,
+        &crate::pdf::PrepressOptions::default(),
+    )
+}
+
+/// End-to-end entry point converting HTML5 + CSS into a [`FragmentTree`] and PDF bytes with
+/// explicit [`PdfMetadata`] and commercial offset [`crate::pdf::PrepressOptions`].
+pub fn render_html_to_pdf_with_prepress(
+    html: &str,
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+    prepress: &crate::pdf::PrepressOptions,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
     let doc = prepare_document(html, extra_css);
     let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
     let tree = paginate_document(&doc, &effective_fonts)?;
@@ -172,7 +192,12 @@ pub fn render_html_to_pdf_with_metadata(
     }
     let dom_meta = PdfMetadata::from_dom(&doc.dom);
     let effective_meta = metadata.clone().with_fallback(&dom_meta);
-    let pdf_bytes =
-        render_pdf_with_metadata(&tree, &effective_fonts, &effective_opts, &effective_meta)?;
+    let pdf_bytes = crate::pdf::render_pdf_with_prepress(
+        &tree,
+        &effective_fonts,
+        &effective_opts,
+        &effective_meta,
+        prepress,
+    )?;
     Ok((tree, pdf_bytes))
 }

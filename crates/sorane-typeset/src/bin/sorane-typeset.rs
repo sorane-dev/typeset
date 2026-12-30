@@ -30,11 +30,16 @@ use sorane_typeset::{
         render_webpub_chapters_to_epub, render_webpub_manifest_file_to_epub_with_transform,
     },
     font::{FontBundle, FontRole},
-    layout::{DrawItem, FragmentTree, PageFragment, SemanticTag, TableCellTag, paginate_document},
+    layout::{
+        BindingSide, DrawItem, FragmentTree, ImpositionMode, ImpositionOptions, PageFragment,
+        SemanticTag, TableCellTag, paginate_document,
+    },
     pdf::{
-        PdfAttachment, PdfAttachmentRelationship, PdfMetadata, PdfOptions, render_pdf_with_metadata,
+        PdfAttachment, PdfAttachmentRelationship, PdfMetadata, PdfOptions, PreflightSeverity,
+        PrepressOptions, preflight_fragment_tree, preflight_pdf, render_pdf_with_prepress,
     },
     prepare_document,
+    style::MarkStyle,
     wasm::{parse_epub_writing_mode, parse_pdf_standard},
     webpub::{
         WebPubLink, WebPubManifest, inline_local_images_in_html, parse_webpub_manifest,
@@ -108,6 +113,22 @@ CSS, PDF & EPUB options:
       --pdf-standard default|pdf-a2b|pdf-a3b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1|pdf-a3b-ua1
       --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4)
       --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4 /OutputIntents
+      --marks-style western|japanese
+                                    Override print marks geometry (Japanese double tonbo vs. Western)
+      --color-bars                  Draw CMYK + spot color bars in the mark margin
+      --page-info                   Draw registration-color page info slug in the mark margin
+      --preserve-rgb-black          Keep neutral sRGB black/gray as ICCBased sRGB in pdf-x4 (default converts to K-only)
+      --no-overprint-black          Disable automatic K100% small-text fill overprint in pdf-x4
+      --overprint-black-max-pt PT   Maximum font size in pt for automatic K100% text overprint (default 12)
+      --imposition none|spread|booklet
+                                    Sheetfed 2-up press imposition (reader's spreads or saddle-stitch booklet)
+      --binding left|right          Binding edge for imposition (left=LTR horizontal, right=Japanese vertical RTL)
+      --creep-mm MM                 Total outer-to-inner booklet creep compensation in mm (default 0)
+      --spine-width-mm MM           Optional spine/gutter width in mm between left & right halves (default 0)
+      --no-first-page-alone         Pair pages sequentially (1,2),(3,4) in spread mode (e.g. wrap-around covers)
+      --preflight                   Print commercial offset preflight summary to stderr
+      --preflight-json PATH         Write JSON prepress preflight report (ISO 15930-7 + GWG 2022)
+      --strict-preflight            Fail export if any prepress preflight error is detected
       --cover PATH                  EPUB cover image file (PNG, JPEG, WebP, SVG; max 16 MiB)
       --publisher TEXT              EPUB dc:publisher metadata
       --rights TEXT                 EPUB dc:rights copyright/license statement
@@ -179,6 +200,9 @@ struct CliConfig {
     no_print_styles: bool,
     pdf: PdfOptions,
     pdf_metadata: PdfMetadata,
+    prepress: PrepressOptions,
+    preflight: bool,
+    preflight_json: Option<PathBuf>,
     epub_cover: Option<PathBuf>,
     epub_publisher: Option<String>,
     epub_rights: Option<String>,
@@ -220,6 +244,9 @@ impl Default for CliConfig {
             no_print_styles: false,
             pdf: PdfOptions::default(),
             pdf_metadata: PdfMetadata::default(),
+            prepress: PrepressOptions::default(),
+            preflight: false,
+            preflight_json: None,
             epub_cover: None,
             epub_publisher: None,
             epub_rights: None,
@@ -526,6 +553,114 @@ where
                 }
                 cfg.pdf.output_intent_name = Some(val);
             }
+            "--marks-style" => {
+                let val = next_value(&mut args, "--marks-style")?;
+                cfg.prepress.marks_style = Some(match val.trim().to_ascii_lowercase().as_str() {
+                    "western" | "standard" => MarkStyle::Western,
+                    "japanese" | "japan" | "tonbo" => MarkStyle::Japanese,
+                    other => {
+                        return Err(format!(
+                            "invalid --marks-style {other:?}: expected 'western' or 'japanese'"
+                        ));
+                    }
+                });
+            }
+            "--color-bars" => cfg.prepress.color_bars = true,
+            "--page-info" => cfg.prepress.page_info = true,
+            "--preserve-rgb-black" => cfg.prepress.convert_neutral_black_to_k = false,
+            "--no-overprint-black" => cfg.prepress.overprint_black_text = false,
+            "--overprint-black-max-pt" => {
+                let raw = next_value(&mut args, "--overprint-black-max-pt")?;
+                let val = raw.trim().parse::<f32>().map_err(|_| {
+                    format!("invalid --overprint-black-max-pt value {raw:?}: expected non-negative number")
+                })?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err(format!(
+                        "invalid --overprint-black-max-pt value {raw:?}: expected non-negative number"
+                    ));
+                }
+                cfg.prepress.overprint_black_max_size_pt = val;
+            }
+            "--imposition" => {
+                let val = next_value(&mut args, "--imposition")?;
+                let mode = match val.trim().to_ascii_lowercase().as_str() {
+                    "none" | "off" => ImpositionMode::None,
+                    "spread" | "2up" | "2-up" => ImpositionMode::Spread,
+                    "booklet" | "saddle" | "saddle-stitch" => ImpositionMode::Booklet,
+                    other => {
+                        return Err(format!(
+                            "invalid --imposition {other:?}: expected 'none', 'spread', or 'booklet'"
+                        ));
+                    }
+                };
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.mode = mode;
+            }
+            "--binding" => {
+                let val = next_value(&mut args, "--binding")?;
+                let side = match val.trim().to_ascii_lowercase().as_str() {
+                    "left" | "ltr" => BindingSide::Left,
+                    "right" | "rtl" => BindingSide::Right,
+                    other => {
+                        return Err(format!(
+                            "invalid --binding {other:?}: expected 'left' or 'right'"
+                        ));
+                    }
+                };
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.binding = side;
+            }
+            "--creep-mm" => {
+                let raw = next_value(&mut args, "--creep-mm")?;
+                let mm = raw.trim().parse::<f32>().map_err(|_| {
+                    format!("invalid --creep-mm value {raw:?}: expected non-negative number")
+                })?;
+                if !mm.is_finite() || mm < 0.0 {
+                    return Err(format!(
+                        "invalid --creep-mm value {raw:?}: expected non-negative number"
+                    ));
+                }
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.creep_pt = mm * (72.0 / 25.4);
+            }
+            "--spine-width-mm" => {
+                let raw = next_value(&mut args, "--spine-width-mm")?;
+                let mm = raw.trim().parse::<f32>().map_err(|_| {
+                    format!("invalid --spine-width-mm value {raw:?}: expected non-negative number")
+                })?;
+                if !mm.is_finite() || mm < 0.0 {
+                    return Err(format!(
+                        "invalid --spine-width-mm value {raw:?}: expected non-negative number"
+                    ));
+                }
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.spine_width_pt = mm * (72.0 / 25.4);
+            }
+            "--no-first-page-alone" => {
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.first_page_alone = false;
+            }
+            "--preflight" => cfg.preflight = true,
+            "--preflight-json" => {
+                cfg.preflight_json =
+                    Some(PathBuf::from(next_value(&mut args, "--preflight-json")?));
+            }
+            "--strict-preflight" => cfg.prepress.strict_preflight = true,
             "--author" => {
                 let val = next_value(&mut args, "--author")?;
                 cfg.pdf_metadata = cfg.pdf_metadata.with_author(val);
@@ -2131,12 +2266,65 @@ fn run() -> Result<(), String> {
             let pdf_bytes = if cfg.check {
                 Vec::new()
             } else {
-                render_pdf_with_metadata(&tree, &effective_fonts, &effective_pdf, &effective_meta)
-                    .map_err(|e| e.to_string())?
+                render_pdf_with_prepress(
+                    &tree,
+                    &effective_fonts,
+                    &effective_pdf,
+                    &effective_meta,
+                    &cfg.prepress,
+                )
+                .map_err(|e| e.to_string())?
             };
             (tree, pdf_bytes)
         }
     };
+
+    if cfg.preflight || cfg.preflight_json.is_some() {
+        let report = if pdf_bytes.is_empty() {
+            preflight_fragment_tree(&tree, &cfg.pdf, &cfg.prepress)
+        } else {
+            preflight_pdf(&tree, &pdf_bytes, &cfg.pdf, &cfg.prepress)
+        };
+        if let Some(ref json_path) = cfg.preflight_json {
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize preflight report JSON: {e}"))?;
+            fs::write(json_path, json).map_err(|e| {
+                format!(
+                    "failed to write preflight report to {}: {e}",
+                    json_path.display()
+                )
+            })?;
+        }
+        if cfg.preflight {
+            eprintln!(
+                "preflight ({}): {} ({} error(s), {} warning(s), max TAC {}%, pages {})",
+                report.standard,
+                if report.passed { "PASS" } else { "FAIL" },
+                report.error_count,
+                report.warning_count,
+                report.max_tac_pct,
+                report.page_count,
+            );
+            for f in &report.findings {
+                let sev = match f.severity {
+                    PreflightSeverity::Error => "ERROR",
+                    PreflightSeverity::Warning => "WARN",
+                    PreflightSeverity::Info => "INFO",
+                };
+                if let Some(p) = f.page {
+                    eprintln!("  [{sev} {} p.{p}] {}", f.code, f.message);
+                } else {
+                    eprintln!("  [{sev} {}] {}", f.code, f.message);
+                }
+            }
+        }
+        if cfg.prepress.strict_preflight && !report.passed {
+            return Err(format!(
+                "prepress preflight failed with {} error(s)",
+                report.error_count
+            ));
+        }
+    }
 
     if let Some(ir_path) = &cfg.dump_ir {
         let json = serde_json::to_string_pretty(&tree)

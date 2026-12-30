@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::css::{
     MarginBoxType, PagePseudo, PageRule, RawDeclaration, Stylesheet,
@@ -158,6 +158,24 @@ impl PageMarks {
     }
 }
 
+/// Commercial print mark geometry convention.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MarkStyle {
+    /// Standard Western single-line crop marks + circular crosshairs.
+    #[default]
+    Western,
+    /// Japanese double-line L-shaped corner tonbo (内トンボ + 外トンボ) and center tonbo (センタートンボ).
+    Japanese,
+}
+
+impl MarkStyle {
+    /// Helper for `serde(skip_serializing_if)` to preserve compact IR output for Western marks.
+    pub fn is_western(&self) -> bool {
+        matches!(self, Self::Western)
+    }
+}
+
 /// Concrete resolved `@page` master for a given `(page_name, page_number, is_blank, rtl)`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedPageMaster {
@@ -169,6 +187,9 @@ pub struct ResolvedPageMaster {
     pub bleed_pt: f32,
     /// Commercial print crop/registration mark flags.
     pub marks: PageMarks,
+    /// Commercial print mark geometry convention (Western vs. Japanese tonbo).
+    #[serde(default, skip_serializing_if = "MarkStyle::is_western")]
+    pub marks_style: MarkStyle,
     /// Optional `@page` background image (e.g. Base64 SVG watermark URI, raster image, or `linear-gradient(...)`).
     pub background_image: Option<String>,
     /// Optional `@page` solid background color (`background-color` or `background` shorthand).
@@ -361,6 +382,7 @@ impl PageMasterSet {
         let mut bleed_pt = 0.0_f32;
         let mut bleed_auto = false;
         let mut marks = PageMarks::default();
+        let mut marks_style = MarkStyle::default();
         let mut margin_boxes: BTreeMap<MarginBoxType, ResolvedMarginBox> = BTreeMap::new();
         let mut footnote_area: Option<Vec<RawDeclaration>> = None;
 
@@ -452,18 +474,38 @@ impl PageMasterSet {
                     }
                     "marks" => {
                         let mut next = PageMarks::default();
+                        let mut saw_style_only = false;
                         for tok in val.split_ascii_whitespace() {
                             match tok.to_ascii_lowercase().as_str() {
                                 "none" => {
                                     next = PageMarks::default();
+                                    saw_style_only = false;
                                     break;
                                 }
                                 "crop" => next.crop = true,
                                 "cross" => next.cross = true,
+                                "japanese" | "japan" | "tonbo" => {
+                                    marks_style = MarkStyle::Japanese;
+                                    saw_style_only = true;
+                                }
+                                "western" => {
+                                    marks_style = MarkStyle::Western;
+                                }
                                 _ => {}
                             }
                         }
+                        if saw_style_only && !next.any() {
+                            next.crop = true;
+                            next.cross = true;
+                        }
                         marks = next;
+                    }
+                    "-sorane-marks-style" | "marks-style" => {
+                        match val.trim().to_ascii_lowercase().as_str() {
+                            "japanese" | "japan" | "tonbo" => marks_style = MarkStyle::Japanese,
+                            "western" | "standard" => marks_style = MarkStyle::Western,
+                            _ => {}
+                        }
                     }
                     "background-color" => {
                         let v = val.trim();
@@ -572,7 +614,14 @@ impl PageMasterSet {
         }
 
         if bleed_auto {
-            bleed_pt = if marks.any() { 6.0 } else { 0.0 };
+            bleed_pt = if marks.any() {
+                match marks_style {
+                    MarkStyle::Western => 6.0,
+                    MarkStyle::Japanese => 3.0 * 72.0 / 25.4,
+                }
+            } else {
+                0.0
+            };
         }
 
         ResolvedPageMaster {
@@ -580,6 +629,7 @@ impl PageMasterSet {
             margin_pt,
             bleed_pt,
             marks,
+            marks_style,
             background_image,
             background_color,
             background_size,

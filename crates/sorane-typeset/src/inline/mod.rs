@@ -19,8 +19,9 @@ use crate::{
     box_tree::BoxId,
     font::{FontBundle, FontId, FontVariation, OpenTypeFeature, ShapedGlyph},
     style::{
-        Direction, FontOpticalSizing, HangingPunctuation, Hyphens, LineBreak, TextAlign,
-        TextAlignLast, TextAutospace, TextSpacingTrim, TextWrap, UnicodeBidi,
+        Direction, FontOpticalSizing, HangingPunctuation, Hyphens, LineBreak, OverprintMode,
+        ProcessingStep, TextAlign, TextAlignLast, TextAutospace, TextSpacingTrim, TextWrap,
+        UnicodeBidi,
     },
 };
 
@@ -98,6 +99,12 @@ pub struct InlineSpan {
     pub inline_ruby: Option<InlineRuby>,
     /// Optional secondary (opposite-side) ruby annotation (`<rtc>`).
     pub secondary_ruby: Option<InlineRuby>,
+    /// Commercial prepress overprint mode (`-sorane-overprint`).
+    #[serde(default, skip_serializing_if = "OverprintMode::is_auto")]
+    pub overprint: OverprintMode,
+    /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_step: Option<ProcessingStep>,
 }
 
 impl InlineSpan {
@@ -143,6 +150,8 @@ impl InlineSpan {
             inline_math: None,
             inline_ruby: None,
             secondary_ruby: None,
+            overprint: OverprintMode::Auto,
+            processing_step: None,
         }
     }
 
@@ -189,6 +198,8 @@ impl InlineSpan {
             inline_math: None,
             inline_ruby: None,
             secondary_ruby: None,
+            overprint: OverprintMode::Auto,
+            processing_step: None,
         }
     }
 
@@ -251,6 +262,12 @@ pub struct PositionedRun {
     pub inline_math: Option<crate::math::MathBox>,
     /// Optional laid-out horizontal 2-tier ruby annotation.
     pub inline_ruby: Option<HorizontalRubyBox>,
+    /// Commercial prepress overprint mode (`-sorane-overprint`).
+    #[serde(default, skip_serializing_if = "OverprintMode::is_auto")]
+    pub overprint: OverprintMode,
+    /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_step: Option<ProcessingStep>,
 }
 
 impl PositionedRun {
@@ -855,6 +872,8 @@ impl PendingLine {
             letter_spacing_pt: span.letter_spacing_pt,
             inline_math: None,
             inline_ruby: None,
+            overprint: span.overprint,
+            processing_step: span.processing_step.clone(),
         });
         self.cursor_x += adv;
     }
@@ -904,6 +923,8 @@ impl PendingLine {
             letter_spacing_pt: 0.0,
             inline_math: Some(math),
             inline_ruby: None,
+            overprint: span.overprint,
+            processing_step: span.processing_step.clone(),
         });
         self.cursor_x += adv;
     }
@@ -953,6 +974,8 @@ impl PendingLine {
             letter_spacing_pt: 0.0,
             inline_math: None,
             inline_ruby: Some(ruby),
+            overprint: span.overprint,
+            processing_step: span.processing_step.clone(),
         });
         self.cursor_x += adv;
     }
@@ -1196,6 +1219,8 @@ fn layout_leader_spans(
             letter_spacing_pt: 0.0,
             inline_math: None,
             inline_ruby: None,
+            overprint: leader_span.overprint,
+            processing_step: leader_span.processing_step.clone(),
         });
     }
 

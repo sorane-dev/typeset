@@ -10,8 +10,8 @@ use crate::css::{Stylesheet, parse_stylesheet};
 
 pub use cascade::compute_styles;
 pub use page::{
-    MarginBoxBorder, MarginBoxDecorations, PageMarks, PageMasterSet, ResolvedFootnoteArea,
-    ResolvedMarginBox, ResolvedPageMaster,
+    MarginBoxBorder, MarginBoxDecorations, MarkStyle, PageMarks, PageMasterSet,
+    ResolvedFootnoteArea, ResolvedMarginBox, ResolvedPageMaster,
 };
 pub(crate) use types::apply_text_transform;
 pub use types::{
@@ -19,10 +19,10 @@ pub use types::{
     CaptionSide, ClearValue, ColumnFill, ColumnSpan, ComputedStyle, Direction, Display,
     FlexDirectionStyle, FlexWrapStyle, FloatValue, FontOpticalSizing, FootnoteDisplay,
     FootnotePolicy, HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges,
-    MarginTrim, ObjectFit, OverflowWrap, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign,
-    RubyPosition, StyledTree, TableLayout, TextAlign, TextAlignLast, TextAutospace,
-    TextCombineUpright, TextOrientation, TextSpacingTrim, TextTransform, TextWrap, UnicodeBidi,
-    VerticalAlign, Visibility, WritingMode,
+    MarginTrim, ObjectFit, OverflowWrap, OverprintMode, PhysicalEdges, PositionValue,
+    ProcessingStep, PseudoStyles, RubyAlign, RubyPosition, StyledTree, TableLayout, TextAlign,
+    TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation, TextSpacingTrim,
+    TextTransform, TextWrap, UnicodeBidi, VerticalAlign, Visibility, WritingMode,
 };
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.

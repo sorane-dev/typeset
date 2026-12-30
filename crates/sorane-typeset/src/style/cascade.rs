@@ -2066,6 +2066,25 @@ fn apply_property(
                 _ => JustifyContentStyle::Start,
             };
         }
+        "-sorane-overprint" | "overprint" => {
+            if let Some(mode) = super::OverprintMode::parse_css(trimmed) {
+                style
+                    .custom_properties
+                    .insert("--sorane-overprint".to_owned(), mode.css_name().to_owned());
+            }
+        }
+        "-sorane-processing-step" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "none" || lower == "normal" {
+                style
+                    .custom_properties
+                    .insert("--sorane-processing-step".to_owned(), "none".to_owned());
+            } else if let Some(step) = super::ProcessingStep::parse_css(trimmed) {
+                style
+                    .custom_properties
+                    .insert("--sorane-processing-step".to_owned(), step.to_css_value());
+            }
+        }
         // Screen-only and currently unmodeled properties are safely ignored per spec.
         _ => {}
     }

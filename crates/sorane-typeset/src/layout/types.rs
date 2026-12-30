@@ -13,7 +13,7 @@ use crate::{
     font::{FontId, FontVariation, ShapedGlyph},
     inline::{ColorRgba, InlineSpan, PaintColor, ShapedLine, parse_css_paint_color},
     math::{MathBox, MathPathCmd, MathPrimitive},
-    style::{ComputedStyle, FootnoteDisplay, FootnotePolicy, PageMarks, PhysicalEdges},
+    style::{ComputedStyle, FootnoteDisplay, FootnotePolicy, MarkStyle, PageMarks, PhysicalEdges},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -289,6 +289,17 @@ pub enum DrawItem {
     },
     /// Pop the most recently pushed [`DrawItem::ClipPush`] clipping path.
     ClipPop,
+    /// Push a commercial prepress overprint and/or ISO 19593-1 processing-step layer scope.
+    PrepressPush {
+        /// Effective overprint mode for subsequent draw items until matching [`DrawItem::PrepressPop`].
+        #[serde(default, skip_serializing_if = "crate::style::OverprintMode::is_auto")]
+        overprint: crate::style::OverprintMode,
+        /// Optional ISO 19593-1 processing step OCG layer for subsequent draw items.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        processing_step: Option<crate::style::ProcessingStep>,
+    },
+    /// Pop the most recently pushed [`DrawItem::PrepressPush`] prepress scope.
+    PrepressPop,
 }
 
 /// A single color stop in a [`DrawItem::LinearGradient`].
@@ -361,6 +372,13 @@ pub struct PageFragment {
     pub bleed_pt: f32,
     /// Commercial print crop/registration mark flags.
     pub marks: PageMarks,
+    /// Commercial print mark geometry convention (Western single-line vs. Japanese double tonbo).
+    #[serde(default, skip_serializing_if = "MarkStyle::is_western")]
+    pub marks_style: MarkStyle,
+    /// Optional X coordinates (`pt` from trim left edge) where registration-color dashed fold/crease
+    /// marks (折りトンボ) are drawn outside `/BleedBox` on imposed spreads and booklets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fold_marks_x_pt: Vec<f32>,
     /// Ordered draw items (background watermark first, running headers/footers last).
     pub items: Vec<TaggedDrawItem>,
 }
@@ -704,7 +722,7 @@ pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32
                 *x2 += dx;
                 *y2 += dy;
             }
-            DrawItem::ClipPop => {}
+            DrawItem::ClipPop | DrawItem::PrepressPush { .. } | DrawItem::PrepressPop => {}
             DrawItem::Line { x1, y1, x2, y2, .. } => {
                 *x1 += dx;
                 *y1 += dy;
@@ -788,7 +806,9 @@ pub(super) fn apply_opacity_to_draw_items(items: &mut [TaggedDrawItem], opacity:
             DrawItem::Svg { .. }
             | DrawItem::RasterImage { .. }
             | DrawItem::ClipPush { .. }
-            | DrawItem::ClipPop => {}
+            | DrawItem::ClipPop
+            | DrawItem::PrepressPush { .. }
+            | DrawItem::PrepressPop => {}
         }
     }
 }
@@ -2321,6 +2341,33 @@ pub(super) fn emit_math_box(
 
 /// Emit a positioned run with optional inline background/border chip and underline/line-through lines.
 pub(super) fn push_decorated_run(
+    items: &mut Vec<TaggedDrawItem>,
+    run: &crate::inline::PositionedRun,
+    x_origin: f32,
+    baseline_y: f32,
+    tag: &SemanticTag,
+) {
+    let needs_prepress =
+        run.overprint != crate::style::OverprintMode::Auto || run.processing_step.is_some();
+    if needs_prepress {
+        items.push(TaggedDrawItem {
+            tag: SemanticTag::Artifact,
+            item: DrawItem::PrepressPush {
+                overprint: run.overprint,
+                processing_step: run.processing_step.clone(),
+            },
+        });
+    }
+    push_decorated_run_inner(items, run, x_origin, baseline_y, tag);
+    if needs_prepress {
+        items.push(TaggedDrawItem {
+            tag: SemanticTag::Artifact,
+            item: DrawItem::PrepressPop,
+        });
+    }
+}
+
+fn push_decorated_run_inner(
     items: &mut Vec<TaggedDrawItem>,
     run: &crate::inline::PositionedRun,
     x_origin: f32,
