@@ -306,14 +306,103 @@ for doc in horizontal-rich vertical-ja; do
   done
 done
 
-for doc in prepress-cmyk prepress-cmyk-bleed; do
+cat > "$OUT_DIR/prepress-cmyk-japanese-tonbo.html" <<'HTML'
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A5; margin: 15mm; bleed: 3mm; marks: japanese; }
+  h1 { color: spot("DIC 156", 100%, device-cmyk(0, 0.85, 0.9, 0)); }
+  p { color: #000000; }
+</style>
+</head>
+<body>
+  <h1>日本式トンボ・PDF/X-4 厳格検証</h1>
+  <p>本文の黒文字は K100% 単版へ正規化され、リンク <a href="https://example.com">Example</a> は注釈抑止される。</p>
+</body>
+</html>
+HTML
+
+cat > "$OUT_DIR/prepress-overprint-procsteps.html" <<'HTML'
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A5; margin: 15mm; bleed: 3mm; marks: japanese; }
+  p { color: device-cmyk(0%, 0%, 0%, 100%); font-size: 10pt; }
+  .dieline {
+    -sorane-processing-step: structural-cutting;
+    border: 0.5pt solid spot(CutContour, device-cmyk(0%, 100%, 0%, 0%));
+    padding: 4mm;
+  }
+  .varnish-patch {
+    -sorane-processing-step: varnish;
+    background: spot(SpotVarnish, device-cmyk(20%, 0%, 0%, 0%));
+    padding: 3mm;
+  }
+</style>
+</head>
+<body>
+  <p>本文の純黒 K100% 小文字（自動オーバープリント対象）</p>
+  <div class="dieline">
+    <p style="color: spot(CutContour, device-cmyk(0%, 100%, 0%, 0%));">CutContour Dieline</p>
+  </div>
+  <div class="varnish-patch">
+    <p style="-sorane-overprint: fill; color: spot(SpotVarnish, device-cmyk(20%, 0%, 0%, 0%));">Spot Varnish Layer</p>
+  </div>
+</body>
+</html>
+HTML
+
+cat > "$OUT_DIR/prepress-booklet-imposition.html" <<'HTML'
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A5; margin: 14mm; bleed: 3mm; marks: japanese; }
+  html { writing-mode: vertical-rl; }
+  section { break-after: page; }
+  section:last-child { break-after: auto; }
+  h2 { color: device-cmyk(0.8, 0.2, 0.0, 0.1); }
+  p { color: device-cmyk(0.0, 0.0, 0.0, 1.0); font-size: 10pt; }
+</style>
+</head>
+<body>
+  <section><h2>表紙（1頁）</h2><p>右綴じ中綴じ小冊子の面付け検証。</p></section>
+  <section><h2>本文（2頁）</h2><p>ノド補正および折りトンボを検証する。</p></section>
+  <section><h2>本文（3頁）</h2><p>ISO 15930-7 PDF/X-4 準拠を確認する。</p></section>
+  <section><h2>裏表紙（4頁）</h2><p>最終ページ。</p></section>
+</body>
+</html>
+HTML
+
+for doc in prepress-cmyk prepress-cmyk-bleed prepress-cmyk-japanese-tonbo prepress-overprint-procsteps prepress-booklet-imposition; do
   out_pdf="$OUT_DIR/${doc}.pdf-x4.pdf"
+  extra_flags=()
+  if [[ "$doc" == "prepress-cmyk-japanese-tonbo" || "$doc" == "prepress-overprint-procsteps" ]]; then
+    extra_flags=(--color-bars --page-info --strict-preflight --preflight-json "$OUT_DIR/${doc}.preflight.json")
+  elif [[ "$doc" == "prepress-booklet-imposition" ]]; then
+    extra_flags=(--imposition booklet --binding right --creep-mm 0.8 --color-bars --page-info --strict-preflight --preflight-json "$OUT_DIR/${doc}.preflight.json")
+  fi
   render_pdf "$OUT_DIR/${doc}.html" pdf-x4 "Prepress Proof" en "$out_pdf" \
-    --cmyk-profile "$ICC_PATH" --output-intent-name "Japan Color 2001 Coated"
-  python3 - "$out_pdf" <<'PY' || FAILURES=$((FAILURES + 1))
+    --cmyk-profile "$ICC_PATH" --output-intent-name "Japan Color 2001 Coated" "${extra_flags[@]}"
+  expect_marks=0
+  expect_ocg=0
+  if [[ "$doc" != "prepress-cmyk" ]]; then
+    expect_marks=1
+  fi
+  if [[ "$doc" == "prepress-overprint-procsteps" ]]; then
+    expect_ocg=1
+  fi
+  python3 - "$out_pdf" "$expect_marks" "$expect_ocg" <<'PY' || FAILURES=$((FAILURES + 1))
 import re, sys
 
 path = sys.argv[1]
+expect_marks = int(sys.argv[2]) == 1
+expect_ocg = int(sys.argv[3]) == 1
 data = open(path, "rb").read()
 errors = []
 
@@ -321,7 +410,6 @@ if not data.startswith(b"%PDF-1.6"):
     errors.append(f"expected %PDF-1.6 header, got {data[:16]!r}")
 
 def parse_xref_offsets(pdf: bytes):
-    # Walk classic ASCII xref chain from last startxref.
     offsets = {}
     m = list(re.finditer(rb"startxref\s+(\d+)", pdf))
     if not m:
@@ -494,9 +582,26 @@ def extract_dict_body(obj_bytes: bytes) -> bytes:
             i += 1
     return b""
 
+def parse_box(dict_body: bytes, name: bytes):
+    m = re.search(name + rb"\s*\[\s*([\-0-9.]+)\s+([\-0-9.]+)\s+([\-0-9.]+)\s+([\-0-9.]+)\s*\]", dict_body)
+    if not m:
+        return None
+    return [float(m.group(i)) for i in range(1, 5)]
+
+def box_contains(outer, inner):
+    eps = 0.05
+    return (
+        min(inner[0], inner[2]) + eps >= min(outer[0], outer[2])
+        and min(inner[1], inner[3]) + eps >= min(outer[1], outer[3])
+        and max(inner[0], inner[2]) <= max(outer[0], outer[2]) + eps
+        and max(inner[1], inner[3]) <= max(outer[1], outer[3]) + eps
+    )
+
 offsets, trailer = parse_xref_offsets(data)
 if not offsets:
     errors.append("failed to parse xref offsets")
+if b"/Encrypt" in trailer:
+    errors.append("forbidden /Encrypt in trailer")
 pdf_str_re = rb"(?:<[0-9A-Fa-f]+>|\((?:\\.|[^\\)])+\))"
 if not re.search(rb"/ID\s*\[\s*" + pdf_str_re + rb"\s*" + pdf_str_re + rb"\s*\]", trailer):
     errors.append("missing trailer /ID array")
@@ -511,6 +616,8 @@ else:
     dups = sorted({k for k in cat_keys if cat_keys.count(k) > 1})
     if dups:
         errors.append(f"duplicate /Catalog keys: {dups}")
+    if b"/AF" in cat_body or b"/EmbeddedFiles" in cat_body:
+        errors.append("forbidden embedded files in /Catalog")
     if b"/OutputIntents" not in cat_body:
         errors.append("missing /OutputIntents in /Catalog")
     oi_m = re.search(rb"/OutputIntents\s*\[\s*(\d+)\s+0\s+R", cat_body)
@@ -532,14 +639,18 @@ else:
         errors.append("missing /Metadata in /Catalog")
     else:
         meta_obj = read_obj_body(data, offsets, int(meta_m.group(1)))
+        if b"/Filter" in extract_dict_body(meta_obj):
+            errors.append("XMP /Metadata stream must be uncompressed")
         st = meta_obj.find(b"stream\n")
         en = meta_obj.find(b"\nendstream")
         xmp = meta_obj[st + 7:en].decode("utf-8", errors="replace") if st >= 0 and en > st else ""
         for needle in (
             "<pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion>",
             "<pdf:Trapped>False</pdf:Trapped>",
+            "<xmp:MetadataDate>",
             "<xmpMM:DocumentID>uuid:",
             "<xmpMM:InstanceID>uuid:",
+            "<xmpMM:RenditionClass>default</xmpMM:RenditionClass>",
         ):
             if needle not in xmp:
                 errors.append(f"XMP missing {needle}")
@@ -552,19 +663,66 @@ else:
     dups = sorted({k for k in info_keys if info_keys.count(k) > 1})
     if dups:
         errors.append(f"duplicate /Info keys: {dups}")
-    for req in (b"/GTS_PDFXVersion (PDF/X-4)", b"/Trapped /False", b"/ModDate ("):
+    for req in (b"/GTS_PDFXVersion (PDF/X-4)", b"/Trapped /False", b"/ModDate (", b"/Title "):
         if req not in info_body:
             errors.append(f"/Info missing {req.decode('latin1')}")
 
 page_count = 0
+saw_reg_all = False
+saw_overprint_gs = False
+saw_ocg_cutting = False
+saw_ocg_varnish = False
+saw_oc_properties = False
 for obj_num, off in sorted(offsets.items()):
     body = read_obj_body(data, offsets, obj_num)
-    if re.search(rb"/Type\s*/Page(?![A-Za-z])", body):
+    if b"/Separation" in body and b"/All" in body:
+        saw_reg_all = True
+    dict_body = extract_dict_body(body)
+    if re.search(rb"/Type\s*/Catalog(?![A-Za-z])", dict_body) and b"/OCProperties" in dict_body:
+        saw_oc_properties = True
+    if re.search(rb"/Type\s*/ExtGState(?![A-Za-z])", dict_body) and b"/OPM 1" in dict_body:
+        saw_overprint_gs = True
+    if re.search(rb"/Type\s*/OCG(?![A-Za-z])", dict_body) and b"/GTS_Metadata" in dict_body:
+        if b"/GTS_ProcStepsGroup /Structural" in dict_body and b"/GTS_ProcStepsType /Cutting" in dict_body:
+            saw_ocg_cutting = True
+        if b"/GTS_ProcStepsGroup /Varnish" in dict_body:
+            saw_ocg_varnish = True
+    if re.search(rb"/Subtype\s*/Link(?![A-Za-z])", dict_body):
+        errors.append(f"forbidden /Link annotation in object {obj_num}")
+    if re.search(rb"/ColorSpace\s*/DeviceRGB(?![A-Za-z])", dict_body):
+        errors.append(f"forbidden uncalibrated /DeviceRGB in object {obj_num}")
+    if re.search(rb"/Type\s*/Page(?![A-Za-z])", dict_body):
         page_count += 1
-        if b"/TrimBox" not in body:
+        media = parse_box(dict_body, b"/MediaBox")
+        trim = parse_box(dict_body, b"/TrimBox")
+        bleed = parse_box(dict_body, b"/BleedBox")
+        if trim is None:
             errors.append(f"page object {obj_num} missing /TrimBox")
+        if b"/ArtBox" in dict_body:
+            errors.append(f"page object {obj_num} has forbidden /ArtBox alongside /TrimBox")
+        if media and trim and not box_contains(media, trim):
+            errors.append(f"page object {obj_num} violates TrimBox <= MediaBox")
+        if media and trim and bleed:
+            if not box_contains(bleed, trim):
+                errors.append(f"page object {obj_num} violates TrimBox <= BleedBox")
+            if not box_contains(media, bleed):
+                errors.append(f"page object {obj_num} violates BleedBox <= MediaBox")
+        if b"/Group" not in dict_body or b"/DeviceCMYK" not in dict_body:
+            errors.append(f"page object {obj_num} missing CMYK transparency /Group")
+
 if page_count == 0:
     errors.append("no /Type /Page objects found")
+if expect_marks and not saw_reg_all:
+    errors.append("print marks missing /Separation /All registration color space")
+if expect_ocg:
+    if not saw_oc_properties:
+        errors.append("missing /Catalog /OCProperties for ISO 19593-1 processing steps")
+    if not saw_overprint_gs:
+        errors.append("missing /ExtGState overprint (/OPM 1)")
+    if not saw_ocg_cutting:
+        errors.append("missing ISO 19593-1 Structural/Cutting OCG")
+    if not saw_ocg_varnish:
+        errors.append("missing ISO 19593-1 Varnish OCG")
 
 if errors:
     print(f"FAIL PDF/X-4 audit: {path}", file=sys.stderr)

@@ -1,0 +1,217 @@
+# Commercial Offset Prepress & PDF/X-4 Specification (`sorane-typeset`)
+
+This document specifies the normative commercial offset printing capabilities of `sorane-typeset`, covering **ISO 15930-7:2010 (PDF/X-4:2010)** conformance, **Japanese double tonbo (日本式トンボ)** coordinate geometry, **Ghent Workgroup GWG 2022** sheetfed offset preflight rules, and CSS / Rust / CLI interfaces.
+
+---
+
+## 1. Normative References
+
+- **ISO 32000-1:2008 / ISO 32000-2:2020** — PDF syntax, color spaces (`DeviceCMYK`, `ICCBased`, `Separation /All`), transparency groups (§11), Optional Content Groups (§8.11), overprint graphics state (`/OP`, `/op`, `/OPM`, §8.6.7), and Prepress Support (§14.11).
+- **ISO 15930-7:2010 (PDF/X-4:2010)** — Complete exchange of printing data using PDF 1.6 with embedded CMYK `GTS_PDFX` `/OutputIntents`, live transparency, OCG layers (§6.16), and color-managed workflows.
+- **ISO 19593-1:2018 / ISO 19593-1:2026 (PDF Processing Steps)** — Standardized Optional Content Group (`/Type /OCG`) metadata (`/GTS_Metadata << /GTS_ProcStepsGroup ... /GTS_ProcStepsType ... >>`) and overprint/spot-color interaction rules for non-printing finishing steps (`Structural/Cutting`, `Structural/Creasing`, etc.) and specialty print steps (`White`, `Varnish`, `Braille`, `Primer`).
+- **Ghent Workgroup (GWG) 2022** — Commercial sheetfed offset preflight rules (image resolution, TAC limits, hairlines, spot color consistency, rich-black small text, white overprint prohibition).
+- **Japan Color (ISO 12647-2)** & **JMPA J-PDF** — Japanese commercial offset color standards and Japanese double tonbo conventions.
+
+---
+
+## 2. CSS, Rust API, and CLI Interfaces
+
+### 2.1 CSS Paged Media Extensions
+
+```css
+@page {
+  size: A5;
+  margin: 15mm;
+  bleed: 3mm;                 /* `bleed: auto` resolves to 3mm for Japanese marks, 6pt for Western */
+  marks: japanese;            /* Equivalent to `marks: crop cross; -sorane-marks-style: japanese;` */
+}
+
+/* Optional explicit style override while selecting corner-only or center-only marks: */
+@page {
+  marks: crop;
+  -sorane-marks-style: japanese;
+}
+
+/* Native CMYK & Spot/Separation with CMYK alternate color space: */
+.body-text { color: device-cmyk(0, 0, 0, 1); }
+.brand-ink { color: spot("DIC 156", 100%, device-cmyk(0, 0.85, 0.9, 0)); }
+
+/* Overprint control (inherited): auto | none | fill | stroke | all */
+.overprint-fill { -sorane-overprint: fill; }
+.knockout-black { -sorane-overprint: none; }
+
+/* ISO 19593-1 PDF Processing Steps layer (inherited): */
+.dieline {
+  -sorane-processing-step: structural-cutting;
+  border: 0.5pt solid spot(CutContour, device-cmyk(0%, 100%, 0%, 0%));
+}
+.spot-varnish {
+  -sorane-processing-step: varnish;
+  background: spot(SpotVarnish, device-cmyk(20%, 0%, 0%, 0%));
+}
+```
+
+Supported `-sorane-processing-step` values include standard shortcuts (`structural-cutting`, `structural-creasing`, `structural-folding`, `structural-perforating`, `structural-partial-cutting`, `structural-gluing`, `structural-foil-stamping`, `structural-embossing`, `structural-debossing`, `structural-drilling`, `structural-bleed`, `structural-varnish-free`, `structural-ink-free`, `braille`, `dimensions`, `legend`, `white`, `varnish`, `primer`, `positions-hologram`, `positions-barcode`, `positions-content-area`, `positions-coding-marking`, `positions-imprinting`), explicit `Group/Type` syntax (e.g. `Structural/Cutting`), and `none` to clear an inherited layer.
+
+### 2.2 Rust API
+
+- `sorane_typeset::style::{MarkStyle, OverprintMode, ProcessingStep}`
+- `sorane_typeset::inline::PaintColor::spot_cmyk(name, tint, c, m, y, k)`
+- `sorane_typeset::layout::{BindingSide, ImpositionMode, ImpositionOptions, impose_fragment_tree}`
+- `sorane_typeset::pdf::PrepressOptions` (builder methods: `.with_marks_style()`, `.with_color_bars()`, `.with_page_info()`, `.with_convert_neutral_black_to_k()`, `.with_overprint_black_text()`, `.with_overprint_black_max_size_pt()`, `.with_imposition()`, `.with_strict_preflight()`)
+- `sorane_typeset::pdf::render_pdf_with_prepress(...)`
+- `sorane_typeset::render_html_to_pdf_with_prepress(...)`
+- `sorane_typeset::pdf::{preflight_fragment_tree, audit_pdfx4_bytes, preflight_pdf, PreflightReport, PreflightFinding, PreflightSeverity}`
+
+### 2.3 CLI Options
+
+| Flag | Description |
+|---|---|
+| `--pdf-standard pdf-x4` | Emit strict ISO 15930-7:2010 PDF/X-4 output |
+| `--cmyk-profile PATH` | 4-channel CMYK `prtr` ICC profile (v4.2 or earlier; required for `pdf-x4`) |
+| `--output-intent-name NAME` | `/OutputConditionIdentifier` (e.g. `"Japan Color 2001 Coated"`) |
+| `--marks-style western\|japanese` | Override print mark convention |
+| `--color-bars` | Emit CMYK + spot ink color patches in the top mark margin |
+| `--page-info` | Emit a registration-color page info slug in the bottom mark margin |
+| `--preserve-rgb-black` | Disable automatic neutral sRGB black/gray → K-plate normalization in `pdf-x4` |
+| `--no-overprint-black` | Disable automatic K100% small-text fill overprint (`/op true /OPM 1`) in `pdf-x4` |
+| `--overprint-black-max-pt PT` | Maximum font size (`pt`) eligible for automatic K100% text overprint (default `12`) |
+| `--imposition none\|spread\|booklet` | Sheetfed 2-up press imposition (reader's spreads or saddle-stitch booklet signatures) |
+| `--binding left\|right` | Physical binding edge (`left` = LTR horizontal / 左綴じ, `right` = Japanese vertical RTL / 右綴じ) |
+| `--creep-mm MM` | Total outer-to-inner booklet shingling / creep compensation in `mm` (ノド補正, default `0`) |
+| `--spine-width-mm MM` | Optional spine / gutter width in `mm` between left & right halves (背幅, default `0`) |
+| `--no-first-page-alone` | Pair pages sequentially `(1,2), (3,4)` in `spread` mode (e.g. wrap-around covers) |
+| `--preflight` | Print commercial offset preflight summary to stderr |
+| `--preflight-json PATH` | Write structured JSON `PreflightReport` |
+| `--strict-preflight` | Abort export when any preflight `Error` is detected |
+
+---
+
+## 3. ISO 15930-7 (PDF/X-4:2010) Conformance Checklist
+
+| ID | Clause | Requirement Enforced by `sorane-typeset` |
+|---|---|---|
+| **X4-01** | §6.1 | `%PDF-1.6` file header |
+| **X4-02** | §6.15 | No `/Encrypt` dictionary |
+| **X4-03** | §6.1 | Deterministic 2-element trailer `/ID [<id1> <id2>]` |
+| **X4-04** | §6.15 | No `/EmbeddedFiles` or `/AF` (rejected when attachments are supplied) |
+| **X4-05** | §6.14/§6.15 | No JavaScript, `/OpenAction`, multimedia, or interactive form actions |
+| **X4-06** | §6.1 | No `/LZWDecode` or external stream filters |
+| **X4-07** | §6.10 | Every `/Type /Page` defines `/TrimBox` and omits `/ArtBox` |
+| **X4-08** | §6.10 | Strict nesting: `TrimBox ⊆ BleedBox ⊆ MediaBox` |
+| **X4-09** | §6.10 | Positive finite `/TrimBox` dimensions |
+| **X4-10** | §6.2.2 | Single `/OutputIntents` entry with `/S /GTS_PDFX` |
+| **X4-11** | §6.2.2 | Embedded `/DestOutputProfile` (`/N 4`) validated as ICC `acsp` / `CMYK` / `prtr` / version `<= 4.2`, deduplicated across the file |
+| **X4-12** | §6.2.4 | No uncalibrated `/DeviceRGB` under a CMYK OutputIntent (`ICCBased` sRGB for remaining RGB) |
+| **X4-13** | §6.2.4.2 | CMYK objects matching OutputIntent normalized to `/DeviceCMYK`; neutral sRGB black/gray normalized to single-plate K by default |
+| **X4-14** | §6.2.4.4 | Consistent alternate color space & tint transform per spot colorant; printer marks use `/Separation /All` |
+| **X4-15** | §6.2.6 | No non-identity transfer functions (`/TR`/`/TR2`) or custom halftones (`/HT`) |
+| **X4-16** | §6.3 | All used fonts embedded (subset or full) |
+| **X4-17** | §6.2.7 | Image `/Interpolate` disabled (`false`) |
+| **X4-18** | §6.1 | No `/OPI` external references |
+| **X4-19** | §6.14 | `/Link` annotations suppressed automatically in `PdfStandard::PdfX4` |
+| **X4-20** | §6.7 | Uncompressed `/Metadata` XMP stream with UTF-8 BOM `xpacket` wrapper |
+| **X4-21** | §6.7.2 | Required XMP elements: `pdfxid:GTS_PDFXVersion`, `dc:title`, `xmp:CreateDate`, `xmp:ModifyDate`, `xmp:MetadataDate`, `xmpMM:DocumentID`, `xmpMM:InstanceID`, `xmpMM:VersionID`, `xmpMM:RenditionClass=default`, `pdf:Trapped=False`, plus synchronized `PdfMetadata` |
+| **X4-22** | §6.7 | Synchronized `/Info` dictionary (`/Title`, `/CreationDate`, `/ModDate`, `/GTS_PDFXVersion (PDF/X-4)`, `/Trapped /False`) with zero duplicate keys |
+| **X4-23** | §6.13 | Page-level `/Group << /Type /Group /S /Transparency /CS /DeviceCMYK >>` on every page |
+| **X4-24** | §6.16 | Optional Content Groups (`/OCProperties` with `/OCGs`, `/D << /BaseState /ON /Order [...] >>`, named `/Type /OCG`, and ISO 19593-1 `/GTS_Metadata << /GTS_ProcStepsGroup ... >>`) |
+| **X4-25** | §6.2.6 | Valid overprint `/ExtGState` dictionaries (`/OP`, `/op`, `/OPM 0\|1`) |
+
+---
+
+## 4. Japanese Double Tonbo (日本式トンボ) Coordinate Specification
+
+Let $1\text{ mm} = \frac{72}{25.4}\text{ pt} \approx 2.83464567\text{ pt}$, trim size be $W \times H$, bleed be $B$ (default $3.0\text{ mm}$ for Japanese marks), tonbo extension length $L = 9.0\text{ mm}$, and outer white margin $M_{\text{out}} = 3.0\text{ mm}$.
+
+- **Media offset**: $\text{offset} = B + L + M_{\text{out}}$ ($15.0\text{ mm}$ when $B = 3.0\text{ mm}$).
+- **Stroke**: `0.3 pt`, `LineCap::Butt`, color `Separation /All` at `100%` tint with CMYK `(1, 1, 1, 1)` alternate color space.
+- **Non-intrusion invariant**: No corner or center tonbo stroke enters the open bleed interior $(-B, W + B) \times (-B, H + B)$.
+
+### 4.1 Corner Tonbo (Top-Left $(0, 0)$ in trim-relative coordinates; other 3 corners by reflection)
+
+When $B > 0$:
+1. Horizontal inner (trim top): $(-B - L,\; 0) \to (-B,\; 0)$
+2. Vertical outer (bleed left): $(-B,\; -B - L) \to (-B,\; 0)$
+3. Vertical inner (trim left): $(0,\; -B - L) \to (0,\; -B)$
+4. Horizontal outer (bleed top): $(-B - L,\; -B) \to (0,\; -B)$
+
+When $B = 0$: falls back to single-line corner marks offset $3.0\text{ mm}$ outside the trim edge.
+
+### 4.2 Center Tonbo (4 Edge Midpoints)
+
+With $D_c = B + L / 2$, $S_{\text{long}} = \min(12.0\text{ mm},\; \max(3.0\text{ mm},\; \text{edge}/4))$, and target circle radius $R_c = 1.5\text{ mm}$:
+- **Top** $(W/2,\; -D_c)$: horizontal line length $2 S_{\text{long}}$, vertical line from $-B - L$ to $-B$, circle radius $R_c$.
+- **Bottom** $(W/2,\; H + D_c)$: mirrored vertically.
+- **Left** $(-D_c,\; H/2)$ and **Right** $(W + D_c,\; H/2)$: rotated $90^\circ$.
+
+---
+
+## 5. Overprint Control & ISO 19593-1 PDF Processing Steps
+
+### 5.1 Overprint (`/ExtGState`) Behavior
+
+- **Automatic K100% Small-Text Overprint** (enabled by default in `PdfStandard::PdfX4` via `PrepressOptions::overprint_black_text = true`):
+  - Pure K100% opaque text (`CMYK(0, 0, 0, 100%)` or `#000000` normalized to K100%) at `font_size <= 12 pt` automatically receives `/Type /ExtGState /OP false /op true /OPM 1`.
+  - Rich-black text, grayscale (`K < 100%`), large headings (`> 12 pt`), and elements with `-sorane-overprint: none` knock out as normal.
+- **Explicit CSS Overprint**:
+  - `-sorane-overprint: fill` → `/OP false /op true /OPM 1`
+  - `-sorane-overprint: stroke` → `/OP true /op false /OPM 1`
+  - `-sorane-overprint: all` → `/OP true /op true /OPM 1`
+- **White Overprint Suppression (GWG 2022 `PF-08`)**:
+  - Overprint requested on `CMYK(0, 0, 0, 0)`, `RGB(255, 255, 255)`, or `0%` spot tint is automatically suppressed in the PDF output and reported as `PF-08` (`Error`) in preflight.
+  - Opaque white ink spot plates (`spot(White, 100%, ...)` with `tint > 0`) are **not** 0%-ink white and are permitted to overprint.
+
+### 5.2 ISO 19593-1 Processing Steps (OCG Layers)
+
+- Each distinct `-sorane-processing-step` emits one `/Type /OCG` object containing:
+  - `/Name (<Group> - <Type>)` (or `(<Group>)`)
+  - `/Intent [/View /Design]`
+  - `/Usage << /Print << /PrintState /OFF|/ON >> /View << /ViewState /ON >> >>` (`/PrintState /ON` for `White`, `Varnish`, `Primer`, `Braille`; `/PrintState /OFF` for non-printing `Structural`, `Dimensions`, `Legend`, `Positions`)
+  - `/GTS_Metadata << /GTS_ProcStepsGroup /<Group> [/GTS_ProcStepsType /<Type>] >>`
+- All processing-step objects are attached via `/OC <ocg_ref>` on non-isolated Form XObjects and registered in `/Catalog /OCProperties << /OCGs [...] /D << /Name (Default) /BaseState /ON /Order [...] /ON [...] >> >>`.
+- Overlapping processing steps automatically enable overprint (`OverprintMode::Auto` → `/OP true /op true /OPM 1`) so finishing lines never knock out underlying print artwork.
+
+---
+
+## 6. Native CMYK Raster Images & Commercial Sheetfed Imposition
+
+### 6.1 Native 4-Channel CMYK JPEG Passthrough & Raster Color-Space Preflight
+
+- 4-channel Adobe CMYK / YCCK JPEGs (`SOF` `Nf = 4`) are embedded losslessly via `/Filter /DCTDecode` with `/Decode [1 0 1 0 1 0 1 0]` and normalized to `/DeviceCMYK` against the PDF/X-4 CMYK `/OutputIntents` (no RGB round-trip, zero duplicate ICC streams).
+- Preflight header inspection classifies PNG (`IHDR` color type), JPEG (`SOF` component count `Nf`), and WebP into `Gray`, `Rgb`, or `Cmyk`, recording `PreflightReport::{cmyk_image_count, rgb_image_count}`:
+  - Native 4-channel CMYK JPEGs and Grayscale images pass PDF/X-4 preflight with zero `PF-04` warnings.
+  - RGB raster images emit a `PF-04` `Warning` in `PdfStandard::PdfX4` advising native CMYK JPEG for press-critical photography.
+
+### 6.2 Commercial Sheetfed Imposition (`Spread` & `Booklet`)
+
+`impose_fragment_tree(&FragmentTree, &ImpositionOptions)` transforms paginated single pages into 2-up press sheets prior to PDF serialization and preflight:
+
+- **2-Up Reader's Spreads (`ImpositionMode::Spread`)**:
+  - `BindingSide::Left` (左綴じ): `[verso | recto]` (`[p.2 | p.3]`); `BindingSide::Right` (右綴じ / Japanese vertical): `[recto | verso]` (`[p.3 | p.2]`).
+  - With `first_page_alone: true` (default), page 1 (and any unpaired final cover) remains a single-page sheet; with `first_page_alone: false`, pages pair sequentially `(1, 2), (3, 4), ...` (ideal for wrap-around paperback covers with `spine_width_pt > 0`).
+- **2-Up Saddle-Stitch Booklet Signatures (`ImpositionMode::Booklet`)**:
+  - Automatically pads page count to a multiple of 4 (`N = ceil(pages / 4) * 4`, `S = N / 4` physical sheets).
+  - For sheet `s = 0..S-1` (outermost to innermost):
+    - `BindingSide::Left` (左綴じ): Front `[N - 2s | 2s + 1]`, Back `[2s + 2 | N - 1 - 2s]` (1-based).
+    - `BindingSide::Right` (右綴じ): Front `[2s + 1 | N - 2s]`, Back `[N - 1 - 2s | 2s + 2]` (1-based).
+- **Creep Compensation (ノド補正 / `creep_pt`)**:
+  - Shifts inner booklet sheets linearly inward toward the spine by `shift_s = creep_pt * s / (S - 1)` (`+shift_s` on the left half, `-shift_s` on the right half) so outer fore-edge margins remain optically aligned after face-trimming.
+- **Spine Bleed Clipping & Registration-Color Dashed Fold Marks (折りトンボ)**:
+  - Left half content is clipped at `x <= slot_w` and right half content at `x >= slot_w + spine_width_pt`, preventing inner bleed crossover while preserving full 3-edge outer bleed.
+  - Registration-color (`Separation /All`) dashed fold/crease marks (`[3pt, 2pt]`) are rendered strictly outside `/BleedBox` at each X coordinate in `PageFragment::fold_marks_x_pt` (`[slot_w]` or `[slot_w, slot_w + spine_width_pt]`).
+
+---
+
+## 7. Built-in Preflight Rules (GWG 2022 Sheetfed Offset & ISO 19593-1)
+
+| Code | Check | Default Threshold | Severity |
+|---|---|---|---|
+| **PF-01** | Effective raster image DPI | `< 150 dpi` Error / `< 300 dpi` Warning | Error / Warning |
+| **PF-02** | CMYK total ink coverage (TAC) | `> 320%` Error / `> 300%` Warning | Error / Warning |
+| **PF-03** | Hairline strokes / rules | `< 0.25 pt` | Warning |
+| **PF-04** | Non-neutral sRGB vector/raster objects in PDF/X-4 | Colored sRGB fill/stroke/gradient or RGB raster image (native CMYK JPEG & Grayscale pass cleanly) | Warning |
+| **PF-05** | Multi-plate rich-black small text | `font_size <= 12 pt` with `>= 2` CMYK plates | Warning |
+| **PF-06** | Spot colorant alternate inconsistency | Conflicting fallbacks for same spot name | Error |
+| **PF-07** | Trim-touching objects lacking full bleed | Within `1 mm` of trim without reaching bleed | Warning |
+| **PF-08** | White object overprint request | `CMYK(0,0,0,0)` / `RGB(255,255,255)` / `0%` spot tint with overprint (suppressed in PDF) | Error |
+| **PF-09** | ISO 19593-1 processing step interaction | Non-spot color on overlapping step (`Warning`); explicit `-sorane-overprint: none` knockout (`Error`) | Error / Warning |

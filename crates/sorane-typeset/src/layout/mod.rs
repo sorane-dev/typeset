@@ -4,6 +4,7 @@
 
 mod diagnostics;
 mod horizontal;
+mod impose;
 mod table;
 mod taffy_bridge;
 mod types;
@@ -28,11 +29,12 @@ use crate::{
     },
     style::{
         BorderStyle, BreakInside, BreakValue, ClearValue, ColumnFill, ColumnSpan, FloatValue,
-        FootnoteDisplay, MarginBoxDecorations, PageMasterSet, PositionValue, ResolvedPageMaster,
-        TextAlign, VerticalAlign, WritingMode,
+        FootnoteDisplay, MarginBoxDecorations, OverprintMode, PageMasterSet, PositionValue,
+        ProcessingStep, ResolvedPageMaster, TextAlign, VerticalAlign, WritingMode,
     },
 };
 
+pub use impose::{BindingSide, ImpositionMode, ImpositionOptions, impose_fragment_tree};
 use taffy_bridge::can_delegate_to_taffy;
 use types::{
     ActiveContainerAxis, ActiveContainerFrame, ActiveInlineFloat, AnchorText, ContainerChromeSpec,
@@ -503,6 +505,8 @@ impl ActivePage {
             margin_pt: self.master.margin_pt,
             bleed_pt: self.master.bleed_pt,
             marks: self.master.marks,
+            marks_style: self.master.marks_style,
+            fold_marks_x_pt: Vec::new(),
             items: self.items,
         };
         CompletedPage {
@@ -571,6 +575,7 @@ struct Paginator<'a> {
     deferred_top_floats: Vec<PreparedPageFloat>,
     deferred_bottom_floats: Vec<PreparedPageFloat>,
     active_frames: Vec<ActiveContainerFrame>,
+    prepress_stack: Vec<(OverprintMode, Option<ProcessingStep>)>,
     right_inset_pt: f32,
     in_avoid_retry: bool,
     layout_depth: usize,
@@ -608,6 +613,7 @@ struct PaginatorSnapshot {
     deferred_top_floats: Vec<PreparedPageFloat>,
     deferred_bottom_floats: Vec<PreparedPageFloat>,
     active_frames: Vec<ActiveContainerFrame>,
+    prepress_stack: Vec<(OverprintMode, Option<ProcessingStep>)>,
     right_inset_pt: f32,
 }
 
@@ -716,6 +722,7 @@ impl<'a> Paginator<'a> {
             deferred_top_floats: Vec::new(),
             deferred_bottom_floats: Vec::new(),
             active_frames: Vec::new(),
+            prepress_stack: Vec::new(),
             right_inset_pt: 0.0,
             in_avoid_retry: false,
             layout_depth: 0,
@@ -835,6 +842,7 @@ impl<'a> Paginator<'a> {
             deferred_top_floats: self.deferred_top_floats.clone(),
             deferred_bottom_floats: self.deferred_bottom_floats.clone(),
             active_frames: self.active_frames.clone(),
+            prepress_stack: self.prepress_stack.clone(),
             right_inset_pt: self.right_inset_pt,
         }
     }
@@ -912,6 +920,7 @@ impl<'a> Paginator<'a> {
         self.deferred_top_floats = snap.deferred_top_floats;
         self.deferred_bottom_floats = snap.deferred_bottom_floats;
         self.active_frames = snap.active_frames;
+        self.prepress_stack = snap.prepress_stack;
         self.right_inset_pt = snap.right_inset_pt;
     }
 
@@ -1136,6 +1145,12 @@ impl<'a> Paginator<'a> {
             return;
         }
         self.close_active_frames_for_break();
+        for _ in 0..self.prepress_stack.len() {
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::PrepressPop,
+            });
+        }
 
         let next_phys = self.current.page_number + 1;
         let next_disp = self.current.display_page_number + 1;
@@ -1275,6 +1290,16 @@ impl<'a> Paginator<'a> {
                     self.current.push_footnote(note);
                 }
             }
+        }
+
+        for (overprint, processing_step) in &self.prepress_stack {
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::PrepressPush {
+                    overprint: *overprint,
+                    processing_step: processing_step.clone(),
+                },
+            });
         }
 
         if !self.active_frames.is_empty() {
@@ -2409,7 +2434,31 @@ impl<'a> Paginator<'a> {
         // Enter counters AFTER page breaks / named-page switches so `counter-reset: page N`
         // takes effect on the new page rather than the page preceding the break.
         let counter_depth = self.enter_box_counters(b);
+        let target_prepress = (b.style.overprint(), b.style.processing_step());
+        let current_prepress = self
+            .prepress_stack
+            .last()
+            .cloned()
+            .unwrap_or((OverprintMode::Auto, None));
+        let pushed_prepress = target_prepress != current_prepress;
+        if pushed_prepress {
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::PrepressPush {
+                    overprint: target_prepress.0,
+                    processing_step: target_prepress.1.clone(),
+                },
+            });
+            self.prepress_stack.push(target_prepress);
+        }
         self.layout_box_with_counters(b, indent_pt);
+        if pushed_prepress {
+            self.prepress_stack.pop();
+            self.current.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::PrepressPop,
+            });
+        }
         self.leave_box_counters(counter_depth);
 
         if changed_page_name {

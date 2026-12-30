@@ -389,6 +389,9 @@ impl Paginator<'_> {
             let underline = !is_hidden && ctx.underline;
             let line_through = !is_hidden && ctx.line_through;
 
+            let overprint = b.style.overprint();
+            let processing_step = b.style.processing_step();
+
             if is_pre_line && text.contains('\n') {
                 let mut segs = text.split('\n').peekable();
                 while let Some(seg) = segs.next() {
@@ -415,6 +418,8 @@ impl Paginator<'_> {
                             letter_spacing_pt: ctx.letter_spacing_pt,
                             underline_offset_pt: ctx.underline_offset_pt,
                             decoration_thickness_pt: ctx.decoration_thickness_pt,
+                            overprint,
+                            processing_step: processing_step.clone(),
                             ..InlineSpan::plain_paint(
                                 seg.to_owned(),
                                 font_size_pt,
@@ -462,6 +467,8 @@ impl Paginator<'_> {
                 letter_spacing_pt: ctx.letter_spacing_pt,
                 underline_offset_pt: ctx.underline_offset_pt,
                 decoration_thickness_pt: ctx.decoration_thickness_pt,
+                overprint,
+                processing_step,
                 ..InlineSpan::plain_paint(text, font_size_pt, ctx.bold, ctx.mono, paint)
             });
             return;

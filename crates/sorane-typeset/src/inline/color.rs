@@ -47,7 +47,7 @@ pub enum PaintColor {
         /// Opacity (`0..=255`).
         a: u8,
     },
-    /// PDF `Separation` spot colorant (e.g. Pantone / DIC / custom ink) with tint and sRGB fallback.
+    /// PDF `Separation` spot colorant (e.g. Pantone / DIC / custom ink) with tint and fallback.
     Spot {
         /// Colorant name written into the PDF `/Separation` color space (e.g. `"Pantone 186 C"`).
         name: String,
@@ -55,6 +55,10 @@ pub enum PaintColor {
         tint: u8,
         /// sRGB fallback color used on non-spot devices and rasterizers.
         fallback: ColorRgba,
+        /// Optional CMYK fallback `[c, m, y, k]` (`0..=255` each) used as the PDF `/Separation`
+        /// alternate color space in commercial offset workflows (ISO 15930-7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_cmyk: Option<[u8; 4]>,
     },
 }
 
@@ -80,6 +84,19 @@ impl PaintColor {
             name: name.into(),
             tint,
             fallback,
+            fallback_cmyk: None,
+        }
+    }
+
+    /// Construct a spot/separation paint color with tint (`0..=255`) and CMYK fallback channels
+    /// (`0..=255` each), automatically deriving an approximate sRGB fallback for previews.
+    pub fn spot_cmyk(name: impl Into<String>, tint: u8, c: u8, m: u8, y: u8, k: u8) -> Self {
+        let approx = Self::Cmyk { c, m, y, k, a: 255 }.to_rgba_fallback();
+        Self::Spot {
+            name: name.into(),
+            tint,
+            fallback: approx,
+            fallback_cmyk: Some([c, m, y, k]),
         }
     }
 
@@ -164,6 +181,69 @@ fn parse_device_cmyk(inner: &str) -> Option<PaintColor> {
     Some(PaintColor::Cmyk { c, m, y, k, a })
 }
 
+fn split_top_level_spot_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut has_top_comma = false;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                has_top_comma = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    depth = 0;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if has_top_comma && depth == 0 => {
+                let tok = s[start..idx].trim();
+                if !tok.is_empty() {
+                    parts.push(tok);
+                }
+                start = idx + 1;
+            }
+            c if !has_top_comma && depth == 0 && c.is_ascii_whitespace() => {
+                let tok = s[start..idx].trim();
+                if !tok.is_empty() {
+                    parts.push(tok);
+                }
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_spot_fallback(raw: &str) -> Option<(ColorRgba, Option<[u8; 4]>)> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(inner_start) = lower.strip_prefix("device-cmyk(")
+        && lower.ends_with(')')
+    {
+        let start = trimmed.len() - inner_start.len();
+        if let Some(PaintColor::Cmyk { c, m, y, k, .. }) =
+            parse_device_cmyk(&trimmed[start..trimmed.len() - 1])
+        {
+            let approx = PaintColor::cmyk(c, m, y, k).to_rgba_fallback();
+            return Some((approx, Some([c, m, y, k])));
+        }
+        return None;
+    }
+    parse_css_rgba_color(trimmed).map(|rgb| (rgb, None))
+}
+
 fn parse_spot_color(inner: &str) -> Option<PaintColor> {
     let mut s = inner.trim();
     // Allow optional leading `--spot` token inside `color(--spot "Name" tint fallback)`.
@@ -189,15 +269,9 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
         .trim();
     let mut tint = 255_u8;
     let mut fallback = ColorRgba::BLACK;
+    let mut fallback_cmyk = None;
     if !rest.is_empty() {
-        let parts: Vec<&str> = if rest.contains(',') {
-            rest.split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .collect()
-        } else {
-            rest.split_ascii_whitespace().collect()
-        };
+        let parts = split_top_level_spot_args(rest);
         if let Some(first) = parts.first() {
             if let Some(t) = parse_unit_or_pct_u8(first) {
                 tint = t;
@@ -205,12 +279,14 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
                     && !fb_slice.is_empty()
                 {
                     let fb_str = fb_slice.join(" ");
-                    if let Some(c) = parse_css_rgba_color(&fb_str) {
-                        fallback = c;
+                    if let Some((rgb, cmyk)) = parse_spot_fallback(&fb_str) {
+                        fallback = rgb;
+                        fallback_cmyk = cmyk;
                     }
                 }
-            } else if let Some(c) = parse_css_rgba_color(&parts.join(" ")) {
-                fallback = c;
+            } else if let Some((rgb, cmyk)) = parse_spot_fallback(&parts.join(" ")) {
+                fallback = rgb;
+                fallback_cmyk = cmyk;
             }
         }
     }
@@ -218,6 +294,7 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
         name: name.to_owned(),
         tint,
         fallback,
+        fallback_cmyk,
     })
 }
 

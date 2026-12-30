@@ -4,13 +4,210 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     css::values::{ContentValue, CounterOp, LengthPercentage, StringSetEntry},
     dom::NodeId,
     font::{FontVariation, OpenTypeFeature, canonicalize_features},
 };
+
+/// Commercial prepress overprint mode (`-sorane-overprint: auto | none | fill | stroke | all`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverprintMode {
+    /// Automatic prepress overprint (e.g. K100% small black text in PDF/X-4, or ISO 19593-1 layers).
+    #[default]
+    Auto,
+    /// Explicitly disable overprint (force knockout even for K100% small text).
+    None,
+    /// Overprint non-stroking (fill & text) operations (`/OP false /op true /OPM 1`).
+    Fill,
+    /// Overprint stroking operations (`/OP true /op false /OPM 1`).
+    Stroke,
+    /// Overprint both stroking and non-stroking operations (`/OP true /op true /OPM 1`).
+    All,
+}
+
+impl OverprintMode {
+    /// Return whether this mode is the default (`OverprintMode::Auto`).
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Return the canonical CSS keyword for this mode.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Fill => "fill",
+            Self::Stroke => "stroke",
+            Self::All => "all",
+        }
+    }
+
+    /// Parse a CSS `-sorane-overprint` value.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "none" | "knockout" | "off" | "false" => Some(Self::None),
+            "fill" => Some(Self::Fill),
+            "stroke" => Some(Self::Stroke),
+            "all" | "both" | "on" | "true" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// ISO 19593-1 PDF Processing Steps layer classification (`-sorane-processing-step`).
+///
+/// Maps elements to a dedicated PDF Optional Content Group (`/Type /OCG`) carrying
+/// `/GTS_Metadata << /GTS_ProcStepsGroup /<group> [/GTS_ProcStepsType /<step_type>] >>`
+/// per ISO 19593-1:2018 / 2026 Clauses 6.1–6.2 and 7.2–7.3.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProcessingStep {
+    /// ISO 19593-1 `GTS_ProcStepsGroup` PDF Name (e.g. `"Structural"`, `"White"`, `"Varnish"`,
+    /// `"Braille"`, `"Dimensions"`, `"Legend"`, `"Positions"`, `"Primer"`).
+    pub group: String,
+    /// Optional ISO 19593-1 `GTS_ProcStepsType` PDF Name (e.g. `"Cutting"`, `"Creasing"`,
+    /// `"Folding"`, `"Perforating"`, `"PartialCutting"`, `"Gluing"`, `"FoilStamping"`,
+    /// `"Embossing"`, `"Debossing"`, `"Drilling"`, `"Bleed"`, `"VarnishFree"`, `"InkFree"`,
+    /// `"Hologram"`, `"Barcode"`, `"ContentArea"`, `"CodingMarking"`, `"Imprinting"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_type: Option<String>,
+}
+
+fn is_safe_pdf_name_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+impl ProcessingStep {
+    /// Construct a processing step with the given ISO 19593-1 group and optional type.
+    pub fn new(group: impl Into<String>, step_type: Option<String>) -> Self {
+        Self {
+            group: group.into(),
+            step_type,
+        }
+    }
+
+    /// Parse a CSS `-sorane-processing-step` value.
+    ///
+    /// Accepts standard kebab-case shortcuts (e.g. `structural-cutting`, `structural-creasing`,
+    /// `varnish`, `white`, `braille`, `dimensions`, `legend`, `positions-barcode`) as well as
+    /// explicit ISO 19593-1 `Group/Type` syntax (e.g. `Structural/Cutting`, `Positions/Hologram`).
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "none" || lower == "normal" {
+            return None;
+        }
+        let standard = match lower.as_str() {
+            "structural-cutting" | "cutting" | "dieline" => Some(("Structural", Some("Cutting"))),
+            "structural-creasing" | "creasing" => Some(("Structural", Some("Creasing"))),
+            "structural-folding" | "folding" => Some(("Structural", Some("Folding"))),
+            "structural-perforating" | "structural-perforation" | "perforating" => {
+                Some(("Structural", Some("Perforating")))
+            }
+            "structural-partial-cutting" | "partial-cutting" | "kiss-cut" => {
+                Some(("Structural", Some("PartialCutting")))
+            }
+            "structural-reverse-creasing" => Some(("Structural", Some("ReverseCreasing"))),
+            "structural-reverse-partial-cutting" => {
+                Some(("Structural", Some("ReversePartialCutting")))
+            }
+            "structural-gluing" | "structural-glue-area" | "gluing" => {
+                Some(("Structural", Some("Gluing")))
+            }
+            "structural-foil-stamping" | "foil-stamping" | "foil" => {
+                Some(("Structural", Some("FoilStamping")))
+            }
+            "structural-embossing" | "embossing" => Some(("Structural", Some("Embossing"))),
+            "structural-debossing" | "debossing" => Some(("Structural", Some("Debossing"))),
+            "structural-drilling" | "drilling" => Some(("Structural", Some("Drilling"))),
+            "structural-bleed" => Some(("Structural", Some("Bleed"))),
+            "structural-varnish-free" | "varnish-free" => Some(("Structural", Some("VarnishFree"))),
+            "structural-ink-free" | "ink-free" => Some(("Structural", Some("InkFree"))),
+            "braille" => Some(("Braille", None)),
+            "dimensions" => Some(("Dimensions", None)),
+            "legend" => Some(("Legend", None)),
+            "white" => Some(("White", None)),
+            "varnish" => Some(("Varnish", None)),
+            "primer" => Some(("Primer", None)),
+            "positions-hologram" | "hologram" => Some(("Positions", Some("Hologram"))),
+            "positions-barcode" | "barcode" => Some(("Positions", Some("Barcode"))),
+            "positions-content-area" | "content-area" => Some(("Positions", Some("ContentArea"))),
+            "positions-coding-marking" | "coding-marking" => {
+                Some(("Positions", Some("CodingMarking")))
+            }
+            "positions-imprinting" | "imprinting" => Some(("Positions", Some("Imprinting"))),
+            _ => None,
+        };
+        if let Some((group, step_type)) = standard {
+            return Some(Self {
+                group: group.to_owned(),
+                step_type: step_type.map(str::to_owned),
+            });
+        }
+        // Explicit `Group/Type` or `Group` syntax (case-preserving for standard/private PDF Names).
+        if let Some((g, t)) = trimmed.split_once('/') {
+            let g = g.trim();
+            let t = t.trim();
+            if is_safe_pdf_name_token(g) && is_safe_pdf_name_token(t) {
+                return Some(Self {
+                    group: g.to_owned(),
+                    step_type: Some(t.to_owned()),
+                });
+            }
+            return None;
+        }
+        if is_safe_pdf_name_token(trimmed) {
+            return Some(Self {
+                group: trimmed.to_owned(),
+                step_type: None,
+            });
+        }
+        None
+    }
+
+    /// Return the human-readable PDF OCG `/Name` label (e.g. `"Structural - Cutting"` or `"Varnish"`).
+    pub fn layer_name(&self) -> String {
+        match &self.step_type {
+            Some(ty) => format!("{} - {ty}", self.group),
+            None => self.group.clone(),
+        }
+    }
+
+    /// Return the canonical CSS roundtrip string (`"Group/Type"` or `"Group"`).
+    pub fn to_css_value(&self) -> String {
+        match &self.step_type {
+            Some(ty) => format!("{}/{ty}", self.group),
+            None => self.group.clone(),
+        }
+    }
+
+    /// Return whether this processing step represents a printed separation layer (`White`,
+    /// `Varnish`, `Primer`, `Braille`) rather than non-printing finishing/technical geometry.
+    pub fn is_printing(&self) -> bool {
+        matches!(
+            self.group.as_str(),
+            "White" | "Varnish" | "Primer" | "Braille"
+        )
+    }
+
+    /// Return whether objects in this processing step may overlap the printed surface and
+    /// therefore require overprinting spot colors per ISO 19593-1 Clauses 6.3 and 7.4.
+    pub fn requires_overprint_spot(&self) -> bool {
+        !matches!(self.group.as_str(), "Legend" | "Dimensions")
+    }
+}
 
 /// Inline base direction (`direction: ltr | rtl`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -1202,6 +1399,21 @@ impl ComputedStyle {
         self.custom_properties
             .get("--sorane-local-z-index")
             .and_then(|s| s.trim().parse::<i32>().ok())
+    }
+
+    /// Return the resolved commercial prepress overprint mode (`-sorane-overprint`).
+    pub fn overprint(&self) -> OverprintMode {
+        self.custom_properties
+            .get("--sorane-overprint")
+            .and_then(|s| OverprintMode::parse_css(s))
+            .unwrap_or(OverprintMode::Auto)
+    }
+
+    /// Return the resolved ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
+    pub fn processing_step(&self) -> Option<ProcessingStep> {
+        self.custom_properties
+            .get("--sorane-processing-step")
+            .and_then(|s| ProcessingStep::parse_css(s))
     }
 
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.

@@ -7,11 +7,18 @@
 //! `PDF/A-2b` / `PDF/UA-1` conformance validation.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU32},
 };
 
 mod pdfx4;
+mod preflight;
+
+pub use preflight::{
+    PreflightFinding, PreflightReport, PreflightSeverity, audit_pdfx4_bytes,
+    preflight_fragment_tree, preflight_pdf,
+};
 
 use krilla::{
     Document, SerializeSettings,
@@ -25,13 +32,16 @@ use krilla::{
     destination::{Destination, XyzDestination},
     embed::{AssociationKind, EmbeddedFile, MimeType},
     geom::{PathBuilder, Point, Rect, Size, Transform},
+    graphic::Graphic,
     icc::ICCProfile,
     image::Image,
     metadata::{DateTime, Metadata},
     num::NormalizedF32,
     outline::{Outline, OutlineNode},
     page::PageSettings,
-    paint::{Fill, FillRule, LineCap, LineJoin, LinearGradient, SpreadMethod, Stop, Stroke},
+    paint::{
+        Fill, FillRule, LineCap, LineJoin, LinearGradient, SpreadMethod, Stop, Stroke, StrokeDash,
+    },
     surface::Surface,
     tagging::{
         Artifact, ArtifactType, ContentTag, Identifier, ListNumbering, TableHeaderScope, Tag,
@@ -47,13 +57,24 @@ use crate::{
     font::{FontBundle, FontVariation, ShapedGlyph},
     inline::PaintColor,
     layout::{
-        DrawItem, FragmentTree, HeaderScope, ImageFormat, OutlineEntry, PageFragment, PathCommand,
-        SemanticTag, TableCellTag,
+        DrawItem, FragmentTree, HeaderScope, ImageFormat, ImpositionMode, ImpositionOptions,
+        OutlineEntry, PageFragment, PathCommand, SemanticTag, TableCellTag, impose_fragment_tree,
     },
+    style::{MarkStyle, OverprintMode, ProcessingStep},
 };
 
-/// Margin reserved around the bleed box when crop or registration marks are enabled (`pt`).
+/// Conversion factor from millimeters to PDF points (`72 / 25.4`).
+const MM_TO_PT: f32 = 72.0 / 25.4;
+/// Margin reserved around the bleed box when Western crop/registration marks are enabled (`pt`).
 const MARKS_PAD_PT: f32 = 18.0;
+/// Japanese double tonbo stroke extension beyond the bleed box (`9.0 mm` in `pt`).
+const JP_TONBO_LEN_PT: f32 = 9.0 * MM_TO_PT;
+/// Outer white safety margin beyond Japanese tonbo tips (`3.0 mm` in `pt`).
+const JP_TONBO_OUTER_MARGIN_PT: f32 = 3.0 * MM_TO_PT;
+/// Total margin reserved around the bleed box for Japanese double tonbo (`12.0 mm` in `pt`).
+const JP_MARKS_PAD_PT: f32 = JP_TONBO_LEN_PT + JP_TONBO_OUTER_MARGIN_PT;
+/// Stroke weight for Japanese tonbo (`0.3 pt`, ~0.106 mm).
+const JP_TONBO_STROKE_PT: f32 = 0.3;
 
 /// PDF conformance standard enforced by `krilla` validators and prepress output intent export.
 #[non_exhaustive]
@@ -363,41 +384,418 @@ impl PdfMetadata {
     }
 }
 
-fn page_trim_offset(page: &PageFragment) -> f32 {
+/// Commercial offset prepress options controlling print mark conventions, color bars,
+/// page info slugs, pure-black K-plate normalization, and preflight thresholds without changing
+/// [`PdfOptions`]'s stable v1 struct layout.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PrepressOptions {
+    /// Optional override for print mark geometry (`Western` vs. `Japanese` double tonbo).
+    /// When set on pages that have no CSS `@page { marks: ... }`, enables both crop and cross marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks_style: Option<MarkStyle>,
+    /// Emit CMYK (+ used spot ink) color bars in the mark margin outside `/BleedBox`.
+    #[serde(default)]
+    pub color_bars: bool,
+    /// Emit a registration-color page info slug (title, page number, trim size in mm, OutputIntent).
+    #[serde(default)]
+    pub page_info: bool,
+    /// In `PdfStandard::PdfX4`, automatically convert neutral sRGB gray/black (`r == g == b`)
+    /// into single-plate K (`DeviceCMYK(0, 0, 0, 1 - g/255)`) to prevent 4-color rich-black text.
+    /// Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub convert_neutral_black_to_k: bool,
+    /// In `PdfStandard::PdfX4`, automatically apply fill overprint (`/OP false /op true /OPM 1`)
+    /// to pure K100% small text (`font_size_pt <= overprint_black_max_size_pt`) unless overridden
+    /// with CSS `-sorane-overprint: none`. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub overprint_black_text: bool,
+    /// Maximum font size in points (`pt`) eligible for automatic K100% text overprint (default `12.0`).
+    #[serde(default = "default_overprint_black_max_size")]
+    pub overprint_black_max_size_pt: f32,
+    /// CMYK total ink coverage (TAC) warning threshold in percent (default `300`).
+    #[serde(default = "default_tac_warning")]
+    pub tac_warning_pct: u16,
+    /// CMYK total ink coverage (TAC) error threshold in percent (default `320`).
+    #[serde(default = "default_tac_error")]
+    pub tac_error_pct: u16,
+    /// Minimum recommended effective raster image DPI for warnings (default `300.0`).
+    #[serde(default = "default_min_image_dpi")]
+    pub min_image_dpi: f32,
+    /// Minimum acceptable effective raster image DPI below which an error is raised (default `150.0`).
+    #[serde(default = "default_error_image_dpi")]
+    pub error_image_dpi: f32,
+    /// Abort PDF export with [`TypesetError::PdfEncode`] if any preflight error is detected.
+    #[serde(default)]
+    pub strict_preflight: bool,
+    /// Optional commercial sheetfed imposition (2-up reader's spreads or saddle-stitch booklets
+    /// with Left/Right binding, creep compensation, and spine fold marks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imposition: Option<ImpositionOptions>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_overprint_black_max_size() -> f32 {
+    12.0
+}
+fn default_tac_warning() -> u16 {
+    300
+}
+fn default_tac_error() -> u16 {
+    320
+}
+fn default_min_image_dpi() -> f32 {
+    300.0
+}
+fn default_error_image_dpi() -> f32 {
+    150.0
+}
+
+impl Default for PrepressOptions {
+    fn default() -> Self {
+        Self {
+            marks_style: None,
+            color_bars: false,
+            page_info: false,
+            convert_neutral_black_to_k: true,
+            overprint_black_text: true,
+            overprint_black_max_size_pt: 12.0,
+            tac_warning_pct: 300,
+            tac_error_pct: 320,
+            min_image_dpi: 300.0,
+            error_image_dpi: 150.0,
+            strict_preflight: false,
+            imposition: None,
+        }
+    }
+}
+
+impl PrepressOptions {
+    /// Construct default commercial prepress options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override print mark convention (`MarkStyle::Western` or `MarkStyle::Japanese`).
+    pub fn with_marks_style(mut self, style: MarkStyle) -> Self {
+        self.marks_style = Some(style);
+        self
+    }
+
+    /// Enable or disable CMYK + spot color bars in the mark margin.
+    pub fn with_color_bars(mut self, enabled: bool) -> Self {
+        self.color_bars = enabled;
+        self
+    }
+
+    /// Enable or disable the page info slug in the mark margin.
+    pub fn with_page_info(mut self, enabled: bool) -> Self {
+        self.page_info = enabled;
+        self
+    }
+
+    /// Enable or disable automatic neutral sRGB black/gray -> single-plate K normalization in PDF/X-4.
+    pub fn with_convert_neutral_black_to_k(mut self, enabled: bool) -> Self {
+        self.convert_neutral_black_to_k = enabled;
+        self
+    }
+
+    /// Enable or disable automatic fill overprint for pure K100% small text in PDF/X-4.
+    pub fn with_overprint_black_text(mut self, enabled: bool) -> Self {
+        self.overprint_black_text = enabled;
+        self
+    }
+
+    /// Set the maximum font size (`pt`) for automatic K100% small-text overprint.
+    pub fn with_overprint_black_max_size_pt(mut self, max_size_pt: f32) -> Self {
+        if max_size_pt.is_finite() && max_size_pt >= 0.0 {
+            self.overprint_black_max_size_pt = max_size_pt;
+        }
+        self
+    }
+
+    /// Enable or disable strict preflight enforcement during PDF serialization.
+    pub fn with_strict_preflight(mut self, enabled: bool) -> Self {
+        self.strict_preflight = enabled;
+        self
+    }
+
+    /// Configure commercial sheetfed imposition (`ImpositionMode::Spread` or `ImpositionMode::Booklet`).
+    pub fn with_imposition(mut self, imposition: ImpositionOptions) -> Self {
+        self.imposition = Some(imposition);
+        self
+    }
+}
+
+/// Return `true` when `c` represents 0% ink white (`CMYK(0,0,0,0)`, `RGB(255,255,255)`, or 0% spot tint)
+/// which must never be overprinted per GWG 2022 (`PF-08`). Note: opaque white spot ink plates
+/// (e.g. `spot(White, ...)` with `tint > 0`) return `false` and may safely overprint.
+pub(super) fn is_white_paint(c: &PaintColor) -> bool {
+    match c {
+        PaintColor::Cmyk { c, m, y, k, a } => *a > 0 && *c == 0 && *m == 0 && *y == 0 && *k == 0,
+        PaintColor::Rgba(rgba) => rgba.a > 0 && rgba.r == 255 && rgba.g == 255 && rgba.b == 255,
+        PaintColor::Spot { tint, .. } => *tint == 0,
+    }
+}
+
+/// Return `true` when `c` renders as opaque pure K100% black (`C=0, M=0, Y=0, K=255`).
+pub(super) fn is_pure_k100_black(
+    c: &PaintColor,
+    is_pdfx4: bool,
+    convert_neutral_black_to_k: bool,
+) -> bool {
+    match c {
+        PaintColor::Cmyk { c, m, y, k, a } => {
+            *a == 255 && *c == 0 && *m == 0 && *y == 0 && *k == 255
+        }
+        PaintColor::Rgba(rgba) => {
+            is_pdfx4
+                && convert_neutral_black_to_k
+                && rgba.a == 255
+                && rgba.r == 0
+                && rgba.g == 0
+                && rgba.b == 0
+        }
+        PaintColor::Spot { .. } => false,
+    }
+}
+
+/// Resolve the effective `/ExtGState` overprint operation for `item`, enforcing GWG 2022 `PF-08`
+/// white overprint suppression and ISO 19593-1 processing-step overprint defaults.
+fn resolve_effective_overprint(
+    item: &DrawItem,
+    mode: OverprintMode,
+    step: Option<&ProcessingStep>,
+    is_pdfx4: bool,
+    prepress: &PrepressOptions,
+) -> pdfx4::EffectiveOverprint {
+    let (mut want_fill, mut want_stroke) = match mode {
+        OverprintMode::None => (false, false),
+        OverprintMode::Fill => (true, false),
+        OverprintMode::Stroke => (false, true),
+        OverprintMode::All => (true, true),
+        OverprintMode::Auto => {
+            if step.is_some_and(ProcessingStep::requires_overprint_spot) {
+                (true, true)
+            } else if is_pdfx4
+                && prepress.overprint_black_text
+                && let DrawItem::TextRun {
+                    font_size_pt,
+                    color,
+                    ..
+                } = item
+                && *font_size_pt <= prepress.overprint_black_max_size_pt
+                && is_pure_k100_black(color, is_pdfx4, prepress.convert_neutral_black_to_k)
+            {
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+    };
+
+    match item {
+        DrawItem::Rect { fill, stroke, .. }
+        | DrawItem::RoundedRect { fill, stroke, .. }
+        | DrawItem::Path { fill, stroke, .. } => {
+            // Only emit fill/stroke overprint when the primitive actually has a non-white fill/stroke.
+            // GWG 2022 PF-08: never emit overprint on white objects.
+            if fill.as_ref().is_none_or(is_white_paint) {
+                want_fill = false;
+            }
+            if stroke.as_ref().map(|(c, _)| c).is_none_or(is_white_paint) {
+                want_stroke = false;
+            }
+        }
+        DrawItem::Line { color, .. } => {
+            want_fill = false;
+            if is_white_paint(color) {
+                want_stroke = false;
+            }
+        }
+        DrawItem::TextRun { color, .. } => {
+            want_stroke = false;
+            if is_white_paint(color) {
+                want_fill = false;
+            }
+        }
+        _ => {}
+    }
+
+    match (want_fill, want_stroke) {
+        (false, false) => pdfx4::EffectiveOverprint::None,
+        (true, false) => pdfx4::EffectiveOverprint::Fill,
+        (false, true) => pdfx4::EffectiveOverprint::Stroke,
+        (true, true) => pdfx4::EffectiveOverprint::All,
+    }
+}
+
+fn emit_prepress_sentinel(surface: &mut Surface<'_>, marker_id: u32) {
+    let mut pb = PathBuilder::new();
+    let x0 = pdfx4::PREPRESS_SENTINEL_X0;
+    let y0 = pdfx4::PREPRESS_SENTINEL_Y0;
+    let x1 = x0 + marker_id as f32;
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y0);
+    pb.line_to(x1, y0 + 1.0);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        surface.push_clip_path(&path, &FillRule::NonZero);
+        surface.pop();
+    }
+}
+
+fn item_draws_content(item: &DrawItem) -> bool {
+    match item {
+        DrawItem::Rect { rect, fill, stroke }
+        | DrawItem::RoundedRect {
+            rect, fill, stroke, ..
+        } => rect.w > 0.0 && rect.h > 0.0 && (fill.is_some() || stroke.is_some()),
+        DrawItem::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            width_pt,
+            ..
+        } => {
+            x1.is_finite()
+                && y1.is_finite()
+                && x2.is_finite()
+                && y2.is_finite()
+                && width_pt.is_finite()
+        }
+        DrawItem::Path {
+            commands,
+            fill,
+            stroke,
+        } => !commands.is_empty() && (fill.is_some() || stroke.is_some()),
+        DrawItem::TextRun {
+            x,
+            baseline_y,
+            font_size_pt,
+            rotation_deg,
+            glyphs,
+            ..
+        } => {
+            x.is_finite()
+                && baseline_y.is_finite()
+                && font_size_pt.is_finite()
+                && *font_size_pt > 0.0
+                && rotation_deg.is_finite()
+                && !glyphs.is_empty()
+        }
+        DrawItem::Svg { rect, svg_bytes } => rect.w > 0.0 && rect.h > 0.0 && !svg_bytes.is_empty(),
+        DrawItem::RasterImage { rect, data, .. } => {
+            rect.w > 0.0 && rect.h > 0.0 && !data.is_empty()
+        }
+        DrawItem::LinearGradient { rect, stops, .. } => {
+            rect.w > 0.0 && rect.h > 0.0 && stops.len() >= 2
+        }
+        DrawItem::ClipPush { .. }
+        | DrawItem::ClipPop
+        | DrawItem::PrepressPush { .. }
+        | DrawItem::PrepressPop => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColorRenderContext {
+    is_pdfx4: bool,
+    cmyk_capable: bool,
+    convert_neutral_black_to_k: bool,
+}
+
+fn effective_page_marks(
+    page: &PageFragment,
+    prepress: &PrepressOptions,
+) -> (crate::style::PageMarks, MarkStyle) {
+    let style = prepress.marks_style.unwrap_or(page.marks_style);
+    let marks = if prepress.marks_style.is_some() && !page.marks.any() {
+        crate::style::PageMarks {
+            crop: true,
+            cross: true,
+        }
+    } else {
+        page.marks
+    };
+    (marks, style)
+}
+
+fn page_trim_offset(page: &PageFragment, prepress: &PrepressOptions) -> f32 {
     let bleed = page.bleed_pt.max(0.0);
-    let marks_pad = if page.marks.any() { MARKS_PAD_PT } else { 0.0 };
+    let (marks, style) = effective_page_marks(page, prepress);
+    let needs_slug = prepress.color_bars || prepress.page_info;
+    let marks_pad = if marks.any() || needs_slug {
+        match style {
+            MarkStyle::Japanese => JP_MARKS_PAD_PT,
+            MarkStyle::Western if needs_slug => JP_MARKS_PAD_PT,
+            MarkStyle::Western => MARKS_PAD_PT,
+        }
+    } else {
+        0.0
+    };
     bleed + marks_pad
 }
 
-fn to_krilla_color(c: &PaintColor) -> Color {
+/// Build PDF `Separation /All` registration color so printer marks appear on every separation plate.
+fn registration_krilla_color(cmyk_capable: bool) -> Color {
+    let fallback = if cmyk_capable {
+        cmyk::Color::new(255, 255, 255, 255).into()
+    } else {
+        rgb::Color::new(0, 0, 0).into()
+    };
+    let space = SeparationSpace::new(SeparationColorant::AllColorants, fallback);
+    separation::Color::new(255, space).into()
+}
+
+fn to_krilla_color(c: &PaintColor, ctx: ColorRenderContext) -> Color {
     match c {
-        PaintColor::Rgba(rgba) => rgb::Color::new(rgba.r, rgba.g, rgba.b).into(),
+        PaintColor::Rgba(rgba) => {
+            if ctx.is_pdfx4
+                && ctx.convert_neutral_black_to_k
+                && rgba.r == rgba.g
+                && rgba.g == rgba.b
+            {
+                let k = 255_u8.saturating_sub(rgba.r);
+                cmyk::Color::new(0, 0, 0, k).into()
+            } else {
+                rgb::Color::new(rgba.r, rgba.g, rgba.b).into()
+            }
+        }
         PaintColor::Cmyk { c, m, y, k, .. } => cmyk::Color::new(*c, *m, *y, *k).into(),
         PaintColor::Spot {
             name,
             tint,
             fallback,
+            fallback_cmyk,
         } => {
-            let space = SeparationSpace::new(
-                SeparationColorant::Custom(name.clone()),
-                rgb::Color::new(fallback.r, fallback.g, fallback.b).into(),
-            );
+            let alt = if ctx.cmyk_capable
+                && let Some([c, m, y, k]) = fallback_cmyk
+            {
+                cmyk::Color::new(*c, *m, *y, *k).into()
+            } else {
+                rgb::Color::new(fallback.r, fallback.g, fallback.b).into()
+            };
+            let space = SeparationSpace::new(SeparationColorant::Custom(name.clone()), alt);
             separation::Color::new(*tint, space).into()
         }
     }
 }
 
-fn to_krilla_fill(c: &PaintColor) -> Fill {
+fn to_krilla_fill(c: &PaintColor, ctx: ColorRenderContext) -> Fill {
     Fill {
-        paint: to_krilla_color(c).into(),
+        paint: to_krilla_color(c, ctx).into(),
         opacity: NormalizedF32::new(f32::from(c.alpha()) / 255.0).unwrap_or(NormalizedF32::ONE),
         rule: FillRule::NonZero,
     }
 }
 
-fn to_krilla_stroke(c: &PaintColor, width_pt: f32) -> Stroke {
+fn to_krilla_stroke(c: &PaintColor, width_pt: f32, ctx: ColorRenderContext) -> Stroke {
     Stroke {
-        paint: to_krilla_color(c).into(),
+        paint: to_krilla_color(c, ctx).into(),
         width: width_pt.max(0.1),
         opacity: NormalizedF32::new(f32::from(c.alpha()) / 255.0).unwrap_or(NormalizedF32::ONE),
         ..Default::default()
@@ -750,69 +1148,262 @@ fn push_rounded_rect_path(pb: &mut PathBuilder, rect: crate::layout::RectPt, rad
     pb.close();
 }
 
+/// Specification of a single spot color patch for commercial color bars.
+struct SpotSwatch {
+    name: String,
+    fallback_rgb: crate::inline::ColorRgba,
+    fallback_cmyk: Option<[u8; 4]>,
+}
+
+fn collect_document_spots(tree: &FragmentTree) -> Vec<SpotSwatch> {
+    let mut map: BTreeMap<String, (crate::inline::ColorRgba, Option<[u8; 4]>)> = BTreeMap::new();
+    let mut visit = |c: &PaintColor| {
+        if let PaintColor::Spot {
+            name,
+            fallback,
+            fallback_cmyk,
+            ..
+        } = c
+        {
+            map.entry(name.clone())
+                .or_insert((*fallback, *fallback_cmyk));
+        }
+    };
+    for page in &tree.pages {
+        for ti in &page.items {
+            match &ti.item {
+                DrawItem::Rect { fill, stroke, .. }
+                | DrawItem::RoundedRect { fill, stroke, .. }
+                | DrawItem::Path { fill, stroke, .. } => {
+                    if let Some(f) = fill {
+                        visit(f);
+                    }
+                    if let Some((s, _)) = stroke {
+                        visit(s);
+                    }
+                }
+                DrawItem::Line { color, .. } | DrawItem::TextRun { color, .. } => visit(color),
+                _ => {}
+            }
+        }
+    }
+    map.into_iter()
+        .map(|(name, (fallback_rgb, fallback_cmyk))| SpotSwatch {
+            name,
+            fallback_rgb,
+            fallback_cmyk,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_print_marks(
     surface: &mut Surface<'_>,
-    page_frag: &PageFragment,
+    marks: crate::style::PageMarks,
+    style: MarkStyle,
+    fold_marks_x: &[f32],
     offset: f32,
     bleed: f32,
     trim_w: f32,
     trim_h: f32,
     media_w: f32,
     media_h: f32,
+    ctx: ColorRenderContext,
+    prepress: &PrepressOptions,
+    spots: &[SpotSwatch],
+    page_info_text: Option<&str>,
+    fonts: &FontBundle,
+    krilla_fonts: &[Font],
+    is_validated: bool,
 ) {
-    let mark_color = PaintColor::BLACK;
-    let stroke = to_krilla_stroke(&mark_color, 0.35);
+    let reg_color = registration_krilla_color(ctx.cmyk_capable);
+    let stroke_w = match style {
+        MarkStyle::Japanese => JP_TONBO_STROKE_PT,
+        MarkStyle::Western => 0.35,
+    };
+    let stroke = Stroke {
+        paint: reg_color.clone().into(),
+        width: stroke_w,
+        opacity: NormalizedF32::ONE,
+        line_cap: LineCap::Butt,
+        ..Default::default()
+    };
+
+    let x0 = offset;
+    let x1 = offset + trim_w;
+    let y0 = offset;
+    let y1 = offset + trim_h;
     let mut pb = PathBuilder::new();
 
-    if page_frag.marks.crop {
-        let gap = bleed + 2.0;
-        let len = 12.0_f32;
-        let x0 = offset;
-        let x1 = offset + trim_w;
-        let y0 = offset;
-        let y1 = offset + trim_h;
+    match style {
+        MarkStyle::Western => {
+            if marks.crop {
+                let gap = bleed + 2.0;
+                let len = 12.0_f32;
 
-        // Top-left
-        pb.move_to(x0 - gap - len, y0);
-        pb.line_to(x0 - gap, y0);
-        pb.move_to(x0, y0 - gap - len);
-        pb.line_to(x0, y0 - gap);
+                // Top-left
+                pb.move_to(x0 - gap - len, y0);
+                pb.line_to(x0 - gap, y0);
+                pb.move_to(x0, y0 - gap - len);
+                pb.line_to(x0, y0 - gap);
 
-        // Top-right
-        pb.move_to(x1 + gap, y0);
-        pb.line_to(x1 + gap + len, y0);
-        pb.move_to(x1, y0 - gap - len);
-        pb.line_to(x1, y0 - gap);
+                // Top-right
+                pb.move_to(x1 + gap, y0);
+                pb.line_to(x1 + gap + len, y0);
+                pb.move_to(x1, y0 - gap - len);
+                pb.line_to(x1, y0 - gap);
 
-        // Bottom-left
-        pb.move_to(x0 - gap - len, y1);
-        pb.line_to(x0 - gap, y1);
-        pb.move_to(x0, y1 + gap);
-        pb.line_to(x0, y1 + gap + len);
+                // Bottom-left
+                pb.move_to(x0 - gap - len, y1);
+                pb.line_to(x0 - gap, y1);
+                pb.move_to(x0, y1 + gap);
+                pb.line_to(x0, y1 + gap + len);
 
-        // Bottom-right
-        pb.move_to(x1 + gap, y1);
-        pb.line_to(x1 + gap + len, y1);
-        pb.move_to(x1, y1 + gap);
-        pb.line_to(x1, y1 + gap + len);
-    }
+                // Bottom-right
+                pb.move_to(x1 + gap, y1);
+                pb.line_to(x1 + gap + len, y1);
+                pb.move_to(x1, y1 + gap);
+                pb.line_to(x1, y1 + gap + len);
+            }
 
-    if page_frag.marks.cross {
-        let r = 3.0_f32;
-        let arm = 5.0_f32;
-        let centers = [
-            (media_w * 0.5, MARKS_PAD_PT * 0.5),
-            (media_w * 0.5, media_h - MARKS_PAD_PT * 0.5),
-            (MARKS_PAD_PT * 0.5, media_h * 0.5),
-            (media_w - MARKS_PAD_PT * 0.5, media_h * 0.5),
-        ];
-        for (cx, cy) in centers {
-            push_circle_path(&mut pb, cx, cy, r);
-            pb.move_to(cx - arm, cy);
-            pb.line_to(cx + arm, cy);
-            pb.move_to(cx, cy - arm);
-            pb.line_to(cx, cy + arm);
+            if marks.cross {
+                let r = 3.0_f32;
+                let arm = 5.0_f32;
+                let pad_half = (offset - bleed) * 0.5;
+                let centers = [
+                    (media_w * 0.5, pad_half),
+                    (media_w * 0.5, media_h - pad_half),
+                    (pad_half, media_h * 0.5),
+                    (media_w - pad_half, media_h * 0.5),
+                ];
+                for (cx, cy) in centers {
+                    push_circle_path(&mut pb, cx, cy, r);
+                    pb.move_to(cx - arm, cy);
+                    pb.line_to(cx + arm, cy);
+                    pb.move_to(cx, cy - arm);
+                    pb.line_to(cx, cy + arm);
+                }
+            }
+        }
+        MarkStyle::Japanese => {
+            let len = JP_TONBO_LEN_PT;
+            if marks.crop {
+                if bleed > 0.01 {
+                    let b = bleed;
+                    // Top-left double L-shaped corner tonbo (inner trim + outer bleed)
+                    pb.move_to(x0 - b - len, y0);
+                    pb.line_to(x0 - b, y0);
+                    pb.move_to(x0 - b, y0 - b - len);
+                    pb.line_to(x0 - b, y0);
+                    pb.move_to(x0, y0 - b - len);
+                    pb.line_to(x0, y0 - b);
+                    pb.move_to(x0 - b - len, y0 - b);
+                    pb.line_to(x0, y0 - b);
+
+                    // Top-right
+                    pb.move_to(x1 + b, y0);
+                    pb.line_to(x1 + b + len, y0);
+                    pb.move_to(x1 + b, y0 - b - len);
+                    pb.line_to(x1 + b, y0);
+                    pb.move_to(x1, y0 - b - len);
+                    pb.line_to(x1, y0 - b);
+                    pb.move_to(x1, y0 - b);
+                    pb.line_to(x1 + b + len, y0 - b);
+
+                    // Bottom-left
+                    pb.move_to(x0 - b - len, y1);
+                    pb.line_to(x0 - b, y1);
+                    pb.move_to(x0 - b, y1);
+                    pb.line_to(x0 - b, y1 + b + len);
+                    pb.move_to(x0, y1 + b);
+                    pb.line_to(x0, y1 + b + len);
+                    pb.move_to(x0 - b - len, y1 + b);
+                    pb.line_to(x0, y1 + b);
+
+                    // Bottom-right
+                    pb.move_to(x1 + b, y1);
+                    pb.line_to(x1 + b + len, y1);
+                    pb.move_to(x1 + b, y1);
+                    pb.line_to(x1 + b, y1 + b + len);
+                    pb.move_to(x1, y1 + b);
+                    pb.line_to(x1, y1 + b + len);
+                    pb.move_to(x1, y1 + b);
+                    pb.line_to(x1 + b + len, y1 + b);
+                } else {
+                    // Bleed == 0 fallback: single-line corner marks offset 3mm outside trim box.
+                    let gap = 3.0 * MM_TO_PT;
+                    let slen = len - gap;
+                    // Top-left
+                    pb.move_to(x0 - gap - slen, y0);
+                    pb.line_to(x0 - gap, y0);
+                    pb.move_to(x0, y0 - gap - slen);
+                    pb.line_to(x0, y0 - gap);
+                    // Top-right
+                    pb.move_to(x1 + gap, y0);
+                    pb.line_to(x1 + gap + slen, y0);
+                    pb.move_to(x1, y0 - gap - slen);
+                    pb.line_to(x1, y0 - gap);
+                    // Bottom-left
+                    pb.move_to(x0 - gap - slen, y1);
+                    pb.line_to(x0 - gap, y1);
+                    pb.move_to(x0, y1 + gap);
+                    pb.line_to(x0, y1 + gap + slen);
+                    // Bottom-right
+                    pb.move_to(x1 + gap, y1);
+                    pb.line_to(x1 + gap + slen, y1);
+                    pb.move_to(x1, y1 + gap);
+                    pb.line_to(x1, y1 + gap + slen);
+                }
+            }
+
+            if marks.cross {
+                let b = bleed;
+                let d_c = b + len * 0.5;
+                let s_long_h = (12.0 * MM_TO_PT).min((trim_w * 0.25).max(3.0 * MM_TO_PT));
+                let s_long_v = (12.0 * MM_TO_PT).min((trim_h * 0.25).max(3.0 * MM_TO_PT));
+                let r_c = 1.5 * MM_TO_PT;
+                let mx = x0 + trim_w * 0.5;
+                let my = y0 + trim_h * 0.5;
+                let center_has_fold = fold_marks_x
+                    .iter()
+                    .any(|&fx| (fx - trim_w * 0.5).abs() < 0.5);
+
+                // Top center tonbo
+                let tc_y = y0 - d_c;
+                pb.move_to(mx - s_long_h, tc_y);
+                pb.line_to(mx + s_long_h, tc_y);
+                if !center_has_fold {
+                    pb.move_to(mx, y0 - b - len);
+                    pb.line_to(mx, y0 - b);
+                }
+                push_circle_path(&mut pb, mx, tc_y, r_c);
+
+                // Bottom center tonbo
+                let bc_y = y1 + d_c;
+                pb.move_to(mx - s_long_h, bc_y);
+                pb.line_to(mx + s_long_h, bc_y);
+                if !center_has_fold {
+                    pb.move_to(mx, y1 + b);
+                    pb.line_to(mx, y1 + b + len);
+                }
+                push_circle_path(&mut pb, mx, bc_y, r_c);
+
+                // Left center tonbo
+                let lc_x = x0 - d_c;
+                pb.move_to(lc_x, my - s_long_v);
+                pb.line_to(lc_x, my + s_long_v);
+                pb.move_to(x0 - b - len, my);
+                pb.line_to(x0 - b, my);
+                push_circle_path(&mut pb, lc_x, my, r_c);
+
+                // Right center tonbo
+                let rc_x = x1 + d_c;
+                pb.move_to(rc_x, my - s_long_v);
+                pb.line_to(rc_x, my + s_long_v);
+                pb.move_to(x1 + b, my);
+                pb.line_to(x1 + b + len, my);
+                push_circle_path(&mut pb, rc_x, my, r_c);
+            }
         }
     }
 
@@ -820,6 +1411,134 @@ fn draw_print_marks(
         surface.set_fill(None);
         surface.set_stroke(Some(stroke));
         surface.draw_path(&path);
+    }
+
+    // Registration-color dashed spine fold/crease marks (折りトンボ) strictly outside /BleedBox.
+    if !fold_marks_x.is_empty() && offset > bleed + 2.0 {
+        let mut fold_pb = PathBuilder::new();
+        let (gap, len) = match style {
+            MarkStyle::Japanese => (bleed, JP_TONBO_LEN_PT.min((offset - bleed).max(0.0))),
+            MarkStyle::Western => (bleed + 2.0, 12.0_f32.min((offset - bleed - 2.0).max(0.0))),
+        };
+        if len > 0.5 {
+            for &fx in fold_marks_x {
+                if fx > 0.0 && fx < trim_w {
+                    let x = x0 + fx;
+                    fold_pb.move_to(x, y0 - gap - len);
+                    fold_pb.line_to(x, y0 - gap);
+                    fold_pb.move_to(x, y1 + gap);
+                    fold_pb.line_to(x, y1 + gap + len);
+                }
+            }
+        }
+        if let Some(path) = fold_pb.finish() {
+            let fold_stroke = Stroke {
+                paint: reg_color.clone().into(),
+                width: stroke_w,
+                opacity: NormalizedF32::ONE,
+                line_cap: LineCap::Butt,
+                dash: Some(StrokeDash {
+                    array: vec![3.0, 2.0],
+                    offset: 0.0,
+                }),
+                ..Default::default()
+            };
+            surface.set_fill(None);
+            surface.set_stroke(Some(fold_stroke));
+            surface.draw_path(&path);
+        }
+    }
+
+    // Optional CMYK + spot color bars placed in the top mark margin left of center tonbo.
+    if prepress.color_bars {
+        let patch = 3.5 * MM_TO_PT;
+        let start_x = x0 + 2.0 * MM_TO_PT;
+        let max_x = x0 + trim_w * 0.5 - 15.0 * MM_TO_PT;
+        let bar_y = (y0 - bleed - 6.5 * MM_TO_PT).max(1.5 * MM_TO_PT);
+        let mut swatches: Vec<Color> = if ctx.cmyk_capable {
+            vec![
+                cmyk::Color::new(255, 0, 0, 0).into(),
+                cmyk::Color::new(0, 255, 0, 0).into(),
+                cmyk::Color::new(0, 0, 255, 0).into(),
+                cmyk::Color::new(0, 0, 0, 255).into(),
+                cmyk::Color::new(128, 0, 0, 0).into(),
+                cmyk::Color::new(0, 128, 0, 0).into(),
+                cmyk::Color::new(0, 0, 128, 0).into(),
+                cmyk::Color::new(0, 0, 0, 128).into(),
+            ]
+        } else {
+            vec![
+                rgb::Color::new(0, 174, 239).into(),
+                rgb::Color::new(236, 0, 140).into(),
+                rgb::Color::new(255, 242, 0).into(),
+                rgb::Color::new(0, 0, 0).into(),
+            ]
+        };
+        for sp in spots {
+            let alt = if ctx.cmyk_capable
+                && let Some([c, m, y, k]) = sp.fallback_cmyk
+            {
+                cmyk::Color::new(c, m, y, k).into()
+            } else {
+                rgb::Color::new(sp.fallback_rgb.r, sp.fallback_rgb.g, sp.fallback_rgb.b).into()
+            };
+            let space = SeparationSpace::new(SeparationColorant::Custom(sp.name.clone()), alt);
+            swatches.push(separation::Color::new(255, space).into());
+        }
+        let border_stroke = Stroke {
+            paint: reg_color.clone().into(),
+            width: 0.25,
+            opacity: NormalizedF32::ONE,
+            ..Default::default()
+        };
+        for (i, swatch_col) in swatches.into_iter().enumerate() {
+            let px = start_x + (i as f32) * patch;
+            if px + patch > max_x {
+                break;
+            }
+            if let Some(r) = Rect::from_xywh(px, bar_y, patch, patch) {
+                let mut spb = PathBuilder::new();
+                spb.push_rect(r);
+                if let Some(path) = spb.finish() {
+                    surface.set_fill(Some(Fill {
+                        paint: swatch_col.into(),
+                        opacity: NormalizedF32::ONE,
+                        rule: FillRule::NonZero,
+                    }));
+                    surface.set_stroke(Some(border_stroke.clone()));
+                    surface.draw_path(&path);
+                }
+            }
+        }
+    }
+
+    // Optional registration-color page info slug in the bottom mark margin.
+    if prepress.page_info
+        && let Some(info_text) = page_info_text
+        && !info_text.is_empty()
+        && let Some(font) = krilla_fonts.first()
+    {
+        let slug_size = 5.5_f32;
+        let run = fonts.shape_run(crate::font::FontId(0), info_text, slug_size);
+        let kg = build_krilla_glyphs(&run.glyphs, info_text, slug_size, is_validated);
+        if !kg.is_empty() {
+            let slug_x = x0 + 2.0 * MM_TO_PT;
+            let slug_y = (y1 + bleed + 7.0 * MM_TO_PT).min(media_h - 1.5 * MM_TO_PT);
+            surface.set_fill(Some(Fill {
+                paint: reg_color.into(),
+                opacity: NormalizedF32::ONE,
+                rule: FillRule::NonZero,
+            }));
+            surface.set_stroke(None);
+            surface.draw_glyphs(
+                Point::from_xy(slug_x, slug_y),
+                &kg,
+                font.clone(),
+                info_text,
+                slug_size,
+                false,
+            );
+        }
     }
 }
 
@@ -888,7 +1607,13 @@ pub fn render_pdf(
     fonts: &FontBundle,
     options: &PdfOptions,
 ) -> Result<Vec<u8>, TypesetError> {
-    render_pdf_with_metadata(tree, fonts, options, &PdfMetadata::default())
+    render_pdf_with_prepress(
+        tree,
+        fonts,
+        options,
+        &PdfMetadata::default(),
+        &PrepressOptions::default(),
+    )
 }
 
 /// Render a paginated [`FragmentTree`] into deterministic PDF bytes with explicit [`PdfMetadata`]
@@ -900,19 +1625,93 @@ pub fn render_pdf_with_metadata(
     options: &PdfOptions,
     metadata: &PdfMetadata,
 ) -> Result<Vec<u8>, TypesetError> {
+    render_pdf_with_prepress(tree, fonts, options, metadata, &PrepressOptions::default())
+}
+
+/// Render a paginated [`FragmentTree`] into deterministic PDF bytes with explicit [`PdfMetadata`]
+/// and commercial offset [`PrepressOptions`] (Japanese double tonbo, color bars, page info slug,
+/// pure-black K normalization, and optional strict preflight enforcement).
+pub fn render_pdf_with_prepress(
+    tree: &FragmentTree,
+    fonts: &FontBundle,
+    options: &PdfOptions,
+    metadata: &PdfMetadata,
+    prepress: &PrepressOptions,
+) -> Result<Vec<u8>, TypesetError> {
     if fonts.is_empty() {
         return Err(TypesetError::NoFontsLoaded);
     }
 
+    let imposed: Cow<'_, FragmentTree> = match prepress.imposition {
+        Some(ref imp) if imp.mode != ImpositionMode::None => {
+            Cow::Owned(impose_fragment_tree(tree, imp))
+        }
+        _ => Cow::Borrowed(tree),
+    };
+    let tree: &FragmentTree = imposed.as_ref();
+
     let is_validated = options.standard.is_validated();
     let is_ua1 = options.standard.is_ua1();
     let is_pdfx4 = options.standard.is_pdfx4();
-    if is_pdfx4 && options.cmyk_profile.is_none() {
-        return Err(TypesetError::PdfEncode(
-            "PdfStandard::PdfX4 requires a 4-channel CMYK ICC profile in PdfOptions::cmyk_profile"
-                .to_owned(),
-        ));
+    if is_pdfx4 {
+        let icc = options.cmyk_profile.as_deref().ok_or_else(|| {
+            TypesetError::PdfEncode(
+                "PdfStandard::PdfX4 requires a 4-channel CMYK 'prtr' ICC profile in PdfOptions::cmyk_profile"
+                    .to_owned(),
+            )
+        })?;
+        pdfx4::validate_cmyk_output_profile(icc)?;
+        if !metadata.attachments.is_empty() {
+            return Err(TypesetError::PdfEncode(
+                "PdfStandard::PdfX4 forbids embedded file attachments (ISO 15930-7 §6.15)"
+                    .to_owned(),
+            ));
+        }
+        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress);
+        if let Some(spot_err) = pre
+            .findings
+            .iter()
+            .find(|f| f.code == "PF-06" && f.severity == PreflightSeverity::Error)
+        {
+            return Err(TypesetError::PdfEncode(spot_err.message.clone()));
+        }
+        if prepress.strict_preflight && !pre.passed {
+            let summary: Vec<String> = pre
+                .findings
+                .iter()
+                .filter(|f| f.severity == PreflightSeverity::Error)
+                .map(|f| format!("[{}] {}", f.code, f.message))
+                .collect();
+            return Err(TypesetError::PdfEncode(format!(
+                "prepress preflight failed with {} error(s): {}",
+                pre.error_count,
+                summary.join("; ")
+            )));
+        }
+    } else if prepress.strict_preflight {
+        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress);
+        if !pre.passed {
+            let summary: Vec<String> = pre
+                .findings
+                .iter()
+                .filter(|f| f.severity == PreflightSeverity::Error)
+                .map(|f| format!("[{}] {}", f.code, f.message))
+                .collect();
+            return Err(TypesetError::PdfEncode(format!(
+                "prepress preflight failed with {} error(s): {}",
+                pre.error_count,
+                summary.join("; ")
+            )));
+        }
     }
+
+    let cmyk_capable = options.cmyk_profile.is_some() || !is_validated;
+    let color_ctx = ColorRenderContext {
+        is_pdfx4,
+        cmyk_capable,
+        convert_neutral_black_to_k: prepress.convert_neutral_black_to_k,
+    };
+    let effective_links = options.enable_links && !is_pdfx4;
     let effective_tagged = options.tagged || is_ua1;
     let configuration = build_configuration(options.standard)?;
     let cmyk_profile = match options.cmyk_profile {
@@ -1078,7 +1877,22 @@ pub fn render_pdf_with_metadata(
         filter_scale: 2.0,
     };
 
-    let page_offsets: Vec<f32> = tree.pages.iter().map(page_trim_offset).collect();
+    let page_offsets: Vec<f32> = tree
+        .pages
+        .iter()
+        .map(|p| page_trim_offset(p, prepress))
+        .collect();
+    let doc_spots = if prepress.color_bars {
+        collect_document_spots(tree)
+    } else {
+        Vec::new()
+    };
+    let intent_label = options
+        .output_intent_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if is_pdfx4 { "Custom CMYK" } else { "Default" });
+    let total_pages = tree.pages.len();
     let mut tag_tree = TagTree::new();
     let mut doc_group = TagGroup::new(Tag::Part);
     let mut table_tags: Option<TaggedTable> = None;
@@ -1086,12 +1900,15 @@ pub fn render_pdf_with_metadata(
     let mut list_tags: Option<TaggedList> = None;
     let mut max_heading_level: u8 = 0;
     let mut active_heading: Option<(u8, u8)> = None;
+    let mut prepress_tags: Vec<pdfx4::PrepressFormTag> = Vec::new();
+    let mut prepress_tag_ids: BTreeMap<pdfx4::PrepressFormTag, u32> = BTreeMap::new();
 
     for (page_idx, page_frag) in tree.pages.iter().enumerate() {
         let trim_w = page_frag.size.width_pt;
         let trim_h = page_frag.size.height_pt;
         let bleed = page_frag.bleed_pt.max(0.0);
-        let has_marks = page_frag.marks.any();
+        let (eff_marks, eff_mark_style) = effective_page_marks(page_frag, prepress);
+        let has_marks = eff_marks.any() || prepress.color_bars || prepress.page_info;
         let offset = page_offsets[page_idx];
         let media_w = trim_w + 2.0 * offset;
         let media_h = trim_h + 2.0 * offset;
@@ -1120,14 +1937,15 @@ pub fn render_pdf_with_metadata(
         let mut surface = page.surface();
         let mut page_links: Vec<(Rect, Target, String)> = Vec::new();
         let mut clip_stack: Vec<bool> = Vec::new();
+        let mut prepress_stack: Vec<(OverprintMode, Option<ProcessingStep>)> = Vec::new();
 
         if offset > 0.0 {
             surface.push_transform(&Transform::from_translate(offset, offset));
         }
 
         for tagged in &page_frag.items {
-            // Handle graphics-state clipping outside Tagged PDF marked-content sequences so
-            // `q`/`Q` never cross `BDC`/`EMC` boundaries.
+            // Handle graphics-state clipping and prepress scopes outside Tagged PDF marked-content
+            // sequences so `q`/`Q` never cross `BDC`/`EMC` boundaries.
             match &tagged.item {
                 DrawItem::ClipPush { rect, radius_pt } => {
                     let mut pushed = false;
@@ -1146,6 +1964,17 @@ pub fn render_pdf_with_metadata(
                     if clip_stack.pop() == Some(true) {
                         surface.pop();
                     }
+                    continue;
+                }
+                DrawItem::PrepressPush {
+                    overprint,
+                    processing_step,
+                } => {
+                    prepress_stack.push((*overprint, processing_step.clone()));
+                    continue;
+                }
+                DrawItem::PrepressPop => {
+                    prepress_stack.pop();
                     continue;
                 }
                 _ => {}
@@ -1178,312 +2007,133 @@ pub fn render_pdf_with_metadata(
                 None
             };
 
-            match &tagged.item {
-                DrawItem::Rect { rect, fill, stroke } => {
-                    // `krilla::surface::Surface::draw_path` falls back to a solid black fill
-                    // when both `fill` and `stroke` are `None`. Skip unpainted rectangles.
-                    if rect.w > 0.0 && rect.h > 0.0 && (fill.is_some() || stroke.is_some()) {
-                        let mut pb = PathBuilder::new();
-                        if let Some(r) = Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-                            pb.push_rect(r);
-                            if let Some(path) = pb.finish() {
-                                surface.set_fill(fill.as_ref().map(to_krilla_fill));
-                                surface.set_stroke(
-                                    stroke.as_ref().map(|(c, w)| to_krilla_stroke(c, *w)),
-                                );
-                                surface.draw_path(&path);
-                            }
-                        }
-                    }
+            let (active_overprint, active_step) = prepress_stack
+                .last()
+                .map(|(op, st)| (*op, st.as_ref()))
+                .unwrap_or((OverprintMode::Auto, None));
+            let eff_overprint = resolve_effective_overprint(
+                &tagged.item,
+                active_overprint,
+                active_step,
+                is_pdfx4,
+                prepress,
+            );
+            let needs_form_wrapper = (eff_overprint != pdfx4::EffectiveOverprint::None
+                || active_step.is_some())
+                && item_draws_content(&tagged.item);
+
+            if needs_form_wrapper {
+                let form_tag = pdfx4::PrepressFormTag {
+                    overprint: eff_overprint,
+                    processing_step: active_step.cloned(),
+                };
+                let marker_id = if let Some(&existing) = prepress_tag_ids.get(&form_tag) {
+                    existing
+                } else {
+                    let next_id = (prepress_tags.len() + 1) as u32;
+                    prepress_tags.push(form_tag.clone());
+                    prepress_tag_ids.insert(form_tag, next_id);
+                    next_id
+                };
+                let mut sb = surface.stream_builder();
+                {
+                    let mut sub_surface = sb.surface();
+                    emit_prepress_sentinel(&mut sub_surface, marker_id);
+                    draw_item_onto_surface(
+                        &mut sub_surface,
+                        &tagged.item,
+                        color_ctx,
+                        fonts,
+                        &krilla_fonts,
+                        &mut var_font_cache,
+                        is_validated,
+                        #[cfg(feature = "svg")]
+                        &usvg_fontdb,
+                        #[cfg(feature = "svg")]
+                        svg_settings,
+                    );
+                    sub_surface.finish();
                 }
-                DrawItem::RoundedRect {
-                    rect,
-                    radius_pt,
-                    fill,
-                    stroke,
-                } => {
-                    if rect.w > 0.0 && rect.h > 0.0 && (fill.is_some() || stroke.is_some()) {
-                        let mut pb = PathBuilder::new();
-                        push_rounded_rect_path(&mut pb, *rect, *radius_pt);
-                        if let Some(path) = pb.finish() {
-                            surface.set_fill(fill.as_ref().map(to_krilla_fill));
-                            surface
-                                .set_stroke(stroke.as_ref().map(|(c, w)| to_krilla_stroke(c, *w)));
-                            surface.draw_path(&path);
-                        }
-                    }
-                }
-                DrawItem::Line {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    color,
-                    width_pt,
-                } => {
-                    if x1.is_finite()
-                        && y1.is_finite()
-                        && x2.is_finite()
-                        && y2.is_finite()
-                        && width_pt.is_finite()
-                    {
-                        let mut pb = PathBuilder::new();
-                        pb.move_to(*x1, *y1);
-                        pb.line_to(*x2, *y2);
-                        if let Some(path) = pb.finish() {
-                            surface.set_fill(None);
-                            surface.set_stroke(Some(to_krilla_stroke(color, *width_pt)));
-                            surface.draw_path(&path);
-                        }
-                    }
-                }
-                DrawItem::Path {
-                    commands,
-                    fill,
-                    stroke,
-                } => {
-                    if !commands.is_empty() && (fill.is_some() || stroke.is_some()) {
-                        let mut pb = PathBuilder::new();
-                        let mut all_finite = true;
-                        for cmd in commands {
-                            match cmd {
-                                PathCommand::MoveTo { x, y } if x.is_finite() && y.is_finite() => {
-                                    pb.move_to(*x, *y);
-                                }
-                                PathCommand::LineTo { x, y } if x.is_finite() && y.is_finite() => {
-                                    pb.line_to(*x, *y);
-                                }
-                                PathCommand::CubicTo {
-                                    cx1,
-                                    cy1,
-                                    cx2,
-                                    cy2,
-                                    x,
-                                    y,
-                                } if cx1.is_finite()
-                                    && cy1.is_finite()
-                                    && cx2.is_finite()
-                                    && cy2.is_finite()
-                                    && x.is_finite()
-                                    && y.is_finite() =>
-                                {
-                                    pb.cubic_to(*cx1, *cy1, *cx2, *cy2, *x, *y);
-                                }
-                                PathCommand::Close => pb.close(),
-                                _ => {
-                                    all_finite = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if all_finite && let Some(path) = pb.finish() {
-                            surface.set_fill(fill.as_ref().map(to_krilla_fill));
-                            surface.set_stroke(stroke.as_ref().map(|(c, w)| {
-                                let mut s = to_krilla_stroke(c, *w);
-                                s.line_cap = LineCap::Round;
-                                s.line_join = LineJoin::Miter;
-                                s.miter_limit = 4.0;
-                                s
-                            }));
-                            surface.draw_path(&path);
-                        }
-                    }
-                }
-                DrawItem::TextRun {
+                let stream = sb.finish();
+                let graphic = Graphic::new(stream, false);
+                surface.draw_graphic(graphic);
+            } else {
+                draw_item_onto_surface(
+                    &mut surface,
+                    &tagged.item,
+                    color_ctx,
+                    fonts,
+                    &krilla_fonts,
+                    &mut var_font_cache,
+                    is_validated,
+                    #[cfg(feature = "svg")]
+                    &usvg_fontdb,
+                    #[cfg(feature = "svg")]
+                    svg_settings,
+                );
+            }
+
+            if effective_links
+                && let DrawItem::TextRun {
                     x,
                     baseline_y,
-                    font_id,
                     font_size_pt,
-                    color,
                     text,
-                    glyphs,
                     advance_pt,
                     rotation_deg,
-                    href,
-                    font_variations,
+                    href: Some(url),
                     ..
-                } => {
-                    if x.is_finite()
-                        && baseline_y.is_finite()
-                        && font_size_pt.is_finite()
-                        && *font_size_pt > 0.0
-                        && rotation_deg.is_finite()
-                        && let Some(font) = resolve_krilla_font(
-                            font_id.0,
-                            font_variations,
-                            fonts,
-                            &krilla_fonts,
-                            &mut var_font_cache,
+                } = &tagged.item
+            {
+                let has_ctl = url.bytes().any(|b| b < 0x20 || b == 0x7f);
+                let target = if has_ctl {
+                    None
+                } else if let Some(frag) = url.strip_prefix('#') {
+                    tree.anchors.get(frag).map(|anchor| {
+                        let tgt_off = page_offsets.get(anchor.page_index).copied().unwrap_or(0.0);
+                        Target::Destination(Destination::Xyz(XyzDestination::new(
+                            anchor.page_index,
+                            Point::from_xy(0.0, anchor.y_pt + tgt_off),
+                        )))
+                    })
+                } else {
+                    let lower = url.to_ascii_lowercase();
+                    if lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("mailto:")
+                    {
+                        Some(Target::Action(Action::Link(LinkAction::new(
+                            url.to_owned(),
+                        ))))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(target) = target {
+                    let link_rect = if rotation_deg.abs() > 0.01 {
+                        Rect::from_xywh(
+                            offset + *x - *font_size_pt * 0.5,
+                            offset + *baseline_y,
+                            *font_size_pt * 1.15,
+                            advance_pt.max(*font_size_pt * 0.5),
                         )
-                        && !glyphs.is_empty()
-                    {
-                        let kg = build_krilla_glyphs(glyphs, text, *font_size_pt, is_validated);
-                        if !kg.is_empty() {
-                            surface.set_fill(Some(to_krilla_fill(color)));
-                            surface.set_stroke(None);
-                            if rotation_deg.abs() > 0.01 {
-                                surface.push_transform(&Transform::from_rotate_at(
-                                    *rotation_deg,
-                                    *x,
-                                    *baseline_y,
-                                ));
-                                surface.draw_glyphs(
-                                    Point::from_xy(*x, *baseline_y),
-                                    &kg,
-                                    font,
-                                    text,
-                                    *font_size_pt,
-                                    false,
-                                );
-                                surface.pop();
-                            } else {
-                                surface.draw_glyphs(
-                                    Point::from_xy(*x, *baseline_y),
-                                    &kg,
-                                    font,
-                                    text,
-                                    *font_size_pt,
-                                    false,
-                                );
-                            }
-                        }
-                    }
-
-                    if options.enable_links
-                        && let Some(url) = href.as_deref()
-                    {
-                        let has_ctl = url.bytes().any(|b| b < 0x20 || b == 0x7f);
-                        let target = if has_ctl {
-                            None
-                        } else if let Some(frag) = url.strip_prefix('#') {
-                            tree.anchors.get(frag).map(|anchor| {
-                                let tgt_off =
-                                    page_offsets.get(anchor.page_index).copied().unwrap_or(0.0);
-                                Target::Destination(Destination::Xyz(XyzDestination::new(
-                                    anchor.page_index,
-                                    Point::from_xy(0.0, anchor.y_pt + tgt_off),
-                                )))
-                            })
-                        } else {
-                            let lower = url.to_ascii_lowercase();
-                            if lower.starts_with("http://")
-                                || lower.starts_with("https://")
-                                || lower.starts_with("mailto:")
-                            {
-                                Some(Target::Action(Action::Link(LinkAction::new(
-                                    url.to_owned(),
-                                ))))
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(target) = target {
-                            let link_rect = if rotation_deg.abs() > 0.01 {
-                                Rect::from_xywh(
-                                    offset + *x - *font_size_pt * 0.5,
-                                    offset + *baseline_y,
-                                    *font_size_pt * 1.15,
-                                    advance_pt.max(*font_size_pt * 0.5),
-                                )
-                            } else {
-                                Rect::from_xywh(
-                                    offset + *x,
-                                    offset + *baseline_y - *font_size_pt * 0.85,
-                                    advance_pt.max(*font_size_pt * 0.5),
-                                    *font_size_pt * 1.15,
-                                )
-                            };
-                            if let Some(rect) = link_rect {
-                                let alt = if !text.trim().is_empty() {
-                                    text.trim().to_owned()
-                                } else {
-                                    url.to_owned()
-                                };
-                                page_links.push((rect, target, alt));
-                            }
-                        }
-                    }
-                }
-                #[cfg(feature = "svg")]
-                DrawItem::Svg { rect, svg_bytes } => {
-                    let normalized = crate::svg_compat::preprocess_svg_foreign_objects(svg_bytes);
-                    let opts = crate::font::hardened_usvg_options(usvg_fontdb.clone());
-                    if let Ok(svg_tree) = usvg::Tree::from_data(&normalized, &opts)
-                        && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
-                    {
-                        surface.push_transform(&Transform::from_translate(rect.x, rect.y));
-                        surface.draw_svg(&svg_tree, size, svg_settings);
-                        surface.pop();
-                    }
-                }
-                #[cfg(not(feature = "svg"))]
-                DrawItem::Svg { .. } => {}
-                DrawItem::RasterImage { rect, data, format } => {
-                    let interpolate = !is_validated;
-                    let img = match format {
-                        ImageFormat::Png => Image::from_png(data.clone().into(), interpolate),
-                        ImageFormat::Jpeg => Image::from_jpeg(data.clone().into(), interpolate),
-                        ImageFormat::Webp => Image::from_webp(data.clone().into(), interpolate),
+                    } else {
+                        Rect::from_xywh(
+                            offset + *x,
+                            offset + *baseline_y - *font_size_pt * 0.85,
+                            advance_pt.max(*font_size_pt * 0.5),
+                            *font_size_pt * 1.15,
+                        )
                     };
-                    if let Ok(image) = img
-                        && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
-                    {
-                        surface.push_transform(&Transform::from_translate(rect.x, rect.y));
-                        surface.draw_image(image, size);
-                        surface.pop();
+                    if let Some(rect) = link_rect {
+                        let alt = if !text.trim().is_empty() {
+                            text.trim().to_owned()
+                        } else {
+                            url.to_owned()
+                        };
+                        page_links.push((rect, target, alt));
                     }
                 }
-                DrawItem::LinearGradient {
-                    rect,
-                    radius_pt,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    stops,
-                } => {
-                    if rect.w > 0.0
-                        && rect.h > 0.0
-                        && stops.len() >= 2
-                        && x1.is_finite()
-                        && y1.is_finite()
-                        && x2.is_finite()
-                        && y2.is_finite()
-                    {
-                        let mut pb = PathBuilder::new();
-                        push_rounded_rect_path(&mut pb, *rect, *radius_pt);
-                        if let Some(path) = pb.finish() {
-                            let krilla_stops: Vec<Stop> = stops
-                                .iter()
-                                .map(|s| Stop {
-                                    offset: NormalizedF32::new(s.offset.clamp(0.0, 1.0))
-                                        .unwrap_or(NormalizedF32::ZERO),
-                                    color: rgb::Color::new(s.color.r, s.color.g, s.color.b).into(),
-                                    opacity: NormalizedF32::new(f32::from(s.color.a) / 255.0)
-                                        .unwrap_or(NormalizedF32::ONE),
-                                })
-                                .collect();
-                            let grad = LinearGradient {
-                                x1: *x1,
-                                y1: *y1,
-                                x2: *x2,
-                                y2: *y2,
-                                transform: Transform::identity(),
-                                spread_method: SpreadMethod::Pad,
-                                stops: krilla_stops,
-                                anti_alias: true,
-                            };
-                            surface.set_fill(Some(Fill {
-                                paint: grad.into(),
-                                opacity: NormalizedF32::ONE,
-                                rule: FillRule::NonZero,
-                            }));
-                            surface.set_stroke(None);
-                            surface.draw_path(&path);
-                        }
-                    }
-                }
-                DrawItem::ClipPush { .. } | DrawItem::ClipPop => {}
             }
 
             if effective_tagged {
@@ -1577,15 +2227,33 @@ pub fn render_pdf_with_metadata(
                     bbox: media_bbox,
                 }));
             }
+            let page_info_slug = prepress.page_info.then(|| {
+                let title_str = effective_title.as_deref().unwrap_or("Document");
+                let w_mm = trim_w / MM_TO_PT;
+                let h_mm = trim_h / MM_TO_PT;
+                format!(
+                    "{title_str}  p.{}/{total_pages}  {w_mm:.1}x{h_mm:.1}mm  [{intent_label}]",
+                    page_idx + 1
+                )
+            });
             draw_print_marks(
                 &mut surface,
-                page_frag,
+                eff_marks,
+                eff_mark_style,
+                &page_frag.fold_marks_x_pt,
                 offset,
                 bleed,
                 trim_w,
                 trim_h,
                 media_w,
                 media_h,
+                color_ctx,
+                prepress,
+                &doc_spots,
+                page_info_slug.as_deref(),
+                fonts,
+                &krilla_fonts,
+                is_validated,
             );
             if effective_tagged {
                 surface.end_tagged();
@@ -1648,10 +2316,307 @@ pub fn render_pdf_with_metadata(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Custom CMYK");
         let title = effective_title.as_deref().unwrap_or("Untitled Document");
-        return pdfx4::append_pdfx4_output_intent(bytes, icc_bytes, intent_name, title);
+        let params = pdfx4::PdfX4Params {
+            icc_bytes,
+            intent_name,
+            title,
+            metadata,
+            trapped: false,
+        };
+        let final_bytes = pdfx4::append_prepress_and_pdfx4(bytes, &prepress_tags, Some(&params))?;
+        if prepress.strict_preflight {
+            let x4_findings = preflight::audit_pdfx4_bytes(&final_bytes);
+            if !x4_findings.is_empty() {
+                let summary: Vec<String> = x4_findings
+                    .iter()
+                    .map(|f| format!("[{}] {}", f.code, f.message))
+                    .collect();
+                return Err(TypesetError::PdfEncode(format!(
+                    "PDF/X-4 structural audit failed: {}",
+                    summary.join("; ")
+                )));
+            }
+        }
+        return Ok(final_bytes);
+    }
+
+    if !prepress_tags.is_empty() {
+        return pdfx4::append_prepress_and_pdfx4(bytes, &prepress_tags, None);
     }
 
     Ok(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_item_onto_surface(
+    surface: &mut Surface<'_>,
+    item: &DrawItem,
+    color_ctx: ColorRenderContext,
+    fonts: &FontBundle,
+    krilla_fonts: &[Font],
+    var_font_cache: &mut VarFontCache,
+    is_validated: bool,
+    #[cfg(feature = "svg")] usvg_fontdb: &std::sync::Arc<usvg::fontdb::Database>,
+    #[cfg(feature = "svg")] svg_settings: SvgSettings,
+) {
+    match item {
+        DrawItem::Rect { rect, fill, stroke } => {
+            // `krilla::surface::Surface::draw_path` falls back to a solid black fill
+            // when both `fill` and `stroke` are `None`. Skip unpainted rectangles.
+            if rect.w > 0.0 && rect.h > 0.0 && (fill.is_some() || stroke.is_some()) {
+                let mut pb = PathBuilder::new();
+                if let Some(r) = Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+                    pb.push_rect(r);
+                    if let Some(path) = pb.finish() {
+                        surface.set_fill(fill.as_ref().map(|c| to_krilla_fill(c, color_ctx)));
+                        surface.set_stroke(
+                            stroke
+                                .as_ref()
+                                .map(|(c, w)| to_krilla_stroke(c, *w, color_ctx)),
+                        );
+                        surface.draw_path(&path);
+                    }
+                }
+            }
+        }
+        DrawItem::RoundedRect {
+            rect,
+            radius_pt,
+            fill,
+            stroke,
+        } => {
+            if rect.w > 0.0 && rect.h > 0.0 && (fill.is_some() || stroke.is_some()) {
+                let mut pb = PathBuilder::new();
+                push_rounded_rect_path(&mut pb, *rect, *radius_pt);
+                if let Some(path) = pb.finish() {
+                    surface.set_fill(fill.as_ref().map(|c| to_krilla_fill(c, color_ctx)));
+                    surface.set_stroke(
+                        stroke
+                            .as_ref()
+                            .map(|(c, w)| to_krilla_stroke(c, *w, color_ctx)),
+                    );
+                    surface.draw_path(&path);
+                }
+            }
+        }
+        DrawItem::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            width_pt,
+        } => {
+            if x1.is_finite()
+                && y1.is_finite()
+                && x2.is_finite()
+                && y2.is_finite()
+                && width_pt.is_finite()
+            {
+                let mut pb = PathBuilder::new();
+                pb.move_to(*x1, *y1);
+                pb.line_to(*x2, *y2);
+                if let Some(path) = pb.finish() {
+                    surface.set_fill(None);
+                    surface.set_stroke(Some(to_krilla_stroke(color, *width_pt, color_ctx)));
+                    surface.draw_path(&path);
+                }
+            }
+        }
+        DrawItem::Path {
+            commands,
+            fill,
+            stroke,
+        } => {
+            if !commands.is_empty() && (fill.is_some() || stroke.is_some()) {
+                let mut pb = PathBuilder::new();
+                let mut all_finite = true;
+                for cmd in commands {
+                    match cmd {
+                        PathCommand::MoveTo { x, y } if x.is_finite() && y.is_finite() => {
+                            pb.move_to(*x, *y);
+                        }
+                        PathCommand::LineTo { x, y } if x.is_finite() && y.is_finite() => {
+                            pb.line_to(*x, *y);
+                        }
+                        PathCommand::CubicTo {
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                            x,
+                            y,
+                        } if cx1.is_finite()
+                            && cy1.is_finite()
+                            && cx2.is_finite()
+                            && cy2.is_finite()
+                            && x.is_finite()
+                            && y.is_finite() =>
+                        {
+                            pb.cubic_to(*cx1, *cy1, *cx2, *cy2, *x, *y);
+                        }
+                        PathCommand::Close => pb.close(),
+                        _ => {
+                            all_finite = false;
+                            break;
+                        }
+                    }
+                }
+                if all_finite && let Some(path) = pb.finish() {
+                    surface.set_fill(fill.as_ref().map(|c| to_krilla_fill(c, color_ctx)));
+                    surface.set_stroke(stroke.as_ref().map(|(c, w)| {
+                        let mut s = to_krilla_stroke(c, *w, color_ctx);
+                        s.line_cap = LineCap::Round;
+                        s.line_join = LineJoin::Miter;
+                        s.miter_limit = 4.0;
+                        s
+                    }));
+                    surface.draw_path(&path);
+                }
+            }
+        }
+        DrawItem::TextRun {
+            x,
+            baseline_y,
+            font_id,
+            font_size_pt,
+            color,
+            text,
+            glyphs,
+            rotation_deg,
+            font_variations,
+            ..
+        } => {
+            if x.is_finite()
+                && baseline_y.is_finite()
+                && font_size_pt.is_finite()
+                && *font_size_pt > 0.0
+                && rotation_deg.is_finite()
+                && let Some(font) = resolve_krilla_font(
+                    font_id.0,
+                    font_variations,
+                    fonts,
+                    krilla_fonts,
+                    var_font_cache,
+                )
+                && !glyphs.is_empty()
+            {
+                let kg = build_krilla_glyphs(glyphs, text, *font_size_pt, is_validated);
+                if !kg.is_empty() {
+                    surface.set_fill(Some(to_krilla_fill(color, color_ctx)));
+                    surface.set_stroke(None);
+                    if rotation_deg.abs() > 0.01 {
+                        surface.push_transform(&Transform::from_rotate_at(
+                            *rotation_deg,
+                            *x,
+                            *baseline_y,
+                        ));
+                        surface.draw_glyphs(
+                            Point::from_xy(*x, *baseline_y),
+                            &kg,
+                            font,
+                            text,
+                            *font_size_pt,
+                            false,
+                        );
+                        surface.pop();
+                    } else {
+                        surface.draw_glyphs(
+                            Point::from_xy(*x, *baseline_y),
+                            &kg,
+                            font,
+                            text,
+                            *font_size_pt,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "svg")]
+        DrawItem::Svg { rect, svg_bytes } => {
+            let normalized = crate::svg_compat::preprocess_svg_foreign_objects(svg_bytes);
+            let opts = crate::font::hardened_usvg_options(usvg_fontdb.clone());
+            if let Ok(svg_tree) = usvg::Tree::from_data(&normalized, &opts)
+                && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
+            {
+                surface.push_transform(&Transform::from_translate(rect.x, rect.y));
+                surface.draw_svg(&svg_tree, size, svg_settings);
+                surface.pop();
+            }
+        }
+        #[cfg(not(feature = "svg"))]
+        DrawItem::Svg { .. } => {}
+        DrawItem::RasterImage { rect, data, format } => {
+            let interpolate = !is_validated;
+            let img = match format {
+                ImageFormat::Png => Image::from_png(data.clone().into(), interpolate),
+                ImageFormat::Jpeg => Image::from_jpeg(data.clone().into(), interpolate),
+                ImageFormat::Webp => Image::from_webp(data.clone().into(), interpolate),
+            };
+            if let Ok(image) = img
+                && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
+            {
+                surface.push_transform(&Transform::from_translate(rect.x, rect.y));
+                surface.draw_image(image, size);
+                surface.pop();
+            }
+        }
+        DrawItem::LinearGradient {
+            rect,
+            radius_pt,
+            x1,
+            y1,
+            x2,
+            y2,
+            stops,
+        } => {
+            if rect.w > 0.0
+                && rect.h > 0.0
+                && stops.len() >= 2
+                && x1.is_finite()
+                && y1.is_finite()
+                && x2.is_finite()
+                && y2.is_finite()
+            {
+                let mut pb = PathBuilder::new();
+                push_rounded_rect_path(&mut pb, *rect, *radius_pt);
+                if let Some(path) = pb.finish() {
+                    let krilla_stops: Vec<Stop> = stops
+                        .iter()
+                        .map(|s| Stop {
+                            offset: NormalizedF32::new(s.offset.clamp(0.0, 1.0))
+                                .unwrap_or(NormalizedF32::ZERO),
+                            color: rgb::Color::new(s.color.r, s.color.g, s.color.b).into(),
+                            opacity: NormalizedF32::new(f32::from(s.color.a) / 255.0)
+                                .unwrap_or(NormalizedF32::ONE),
+                        })
+                        .collect();
+                    let grad = LinearGradient {
+                        x1: *x1,
+                        y1: *y1,
+                        x2: *x2,
+                        y2: *y2,
+                        transform: Transform::identity(),
+                        spread_method: SpreadMethod::Pad,
+                        stops: krilla_stops,
+                        anti_alias: true,
+                    };
+                    surface.set_fill(Some(Fill {
+                        paint: grad.into(),
+                        opacity: NormalizedF32::ONE,
+                        rule: FillRule::NonZero,
+                    }));
+                    surface.set_stroke(None);
+                    surface.draw_path(&path);
+                }
+            }
+        }
+        DrawItem::ClipPush { .. }
+        | DrawItem::ClipPop
+        | DrawItem::PrepressPush { .. }
+        | DrawItem::PrepressPop => {}
+    }
 }
 
 fn build_hierarchical_outline(entries: &[OutlineEntry], page_offsets: &[f32]) -> Outline {
