@@ -29,12 +29,79 @@ use super::{
 };
 
 impl Paginator<'_> {
-    pub(super) fn emit_shaped_line(&mut self, line: &ShapedLine, x_origin: f32, tag: &SemanticTag) {
+    /// Emit a shaped line directly at `self.current.cursor_y` without baseline-grid snapping
+    /// (used for pre-positioned table cells and internal fixtures).
+    pub(super) fn emit_shaped_line_raw(
+        &mut self,
+        line: &ShapedLine,
+        x_origin: f32,
+        tag: &SemanticTag,
+    ) {
         let baseline_y = self.current.cursor_y + line.ascent_pt;
         for run in &line.runs {
             push_decorated_run(&mut self.current.items, run, x_origin, baseline_y, tag);
         }
         self.current.cursor_y += line.line_height_pt;
+        self.current.has_content = true;
+        self.current.mark_col_progress();
+    }
+
+    /// Compute `(top_y, baseline_y, next_cursor_y)` for `line` honoring the active CSS
+    /// `line-grid` / `--sorane-baseline-grid` pitch and `line-snap` policy.
+    pub(super) fn resolve_snapped_line_y(&self, line: &ShapedLine) -> (f32, f32, f32) {
+        let natural_top = self.current.cursor_y;
+        let natural_baseline = natural_top + line.ascent_pt;
+        let natural_next = natural_top + line.line_height_pt;
+        let Some(pitch) = self.baseline_grid_pt.filter(|p| *p >= 4.0) else {
+            return (natural_top, natural_baseline, natural_next);
+        };
+        let origin_y = self.current.content_y();
+        match self.active_line_snap {
+            crate::style::LineSnap::None => (natural_top, natural_baseline, natural_next),
+            crate::style::LineSnap::Baseline => {
+                // First grid baseline sits at `origin_y + 0.75 * pitch` so typical body ascenders
+                // fit cleanly inside the top content margin while every page/column shares identical
+                // `origin_y + (0.75 + k) * pitch` registration coordinates.
+                let first_base = origin_y + pitch * 0.75;
+                let k = ((natural_baseline - first_base - 0.05) / pitch)
+                    .ceil()
+                    .max(0.0);
+                let snapped_baseline = first_base + k * pitch;
+                let snapped_top = snapped_baseline - line.ascent_pt;
+                let next_y = (snapped_top + line.line_height_pt).max(natural_next);
+                (snapped_top, snapped_baseline, next_y)
+            }
+            crate::style::LineSnap::Contain => {
+                let row_idx = ((natural_top - origin_y - 0.05) / pitch).ceil().max(0.0);
+                let row_top = origin_y + row_idx * pitch;
+                let span_rows = ((line.line_height_pt - 0.05) / pitch).ceil().max(1.0);
+                let band_h = span_rows * pitch;
+                let centered_top = row_top + (band_h - line.line_height_pt).max(0.0) * 0.5;
+                let snapped_baseline = centered_top + line.ascent_pt;
+                (centered_top, snapped_baseline, row_top + band_h)
+            }
+        }
+    }
+
+    pub(super) fn emit_shaped_line(&mut self, line: &ShapedLine, x_origin: f32, tag: &SemanticTag) {
+        let mut eff_x = x_origin;
+        let (_top_y, mut baseline_y, mut next_cursor_y) = self.resolve_snapped_line_y(line);
+        if self.baseline_grid_pt.is_some()
+            && self.active_line_snap != crate::style::LineSnap::None
+            && self.current.has_content
+            && next_cursor_y - self.current.cursor_y > self.current.remaining_h() + 0.5
+        {
+            let old_cx = self.current.content_x();
+            self.advance_column_or_page();
+            eff_x += self.current.content_x() - old_cx;
+            let (_t2, b2, n2) = self.resolve_snapped_line_y(line);
+            baseline_y = b2;
+            next_cursor_y = n2;
+        }
+        for run in &line.runs {
+            push_decorated_run(&mut self.current.items, run, eff_x, baseline_y, tag);
+        }
+        self.current.cursor_y = next_cursor_y;
         self.current.has_content = true;
         self.current.mark_col_progress();
     }
@@ -1092,6 +1159,7 @@ impl Paginator<'_> {
                 background_image: b.style.background_image.clone(),
                 background_size: b.style.background_size().map(str::to_owned),
                 background_position: b.style.background_position().map(str::to_owned),
+                box_shadow: b.style.box_shadow().map(str::to_owned),
                 stroke: Some((stroke_color, stroke_w)),
                 border_style: b.style.border_style,
                 accent_bar: None,
@@ -1248,6 +1316,7 @@ impl Paginator<'_> {
                     background_image: b.style.background_image.clone(),
                     background_size: b.style.background_size().map(str::to_owned),
                     background_position: b.style.background_position().map(str::to_owned),
+                    box_shadow: b.style.box_shadow().map(str::to_owned),
                     stroke: outer_stroke,
                     border_style: b.style.border_style,
                     accent_bar: Some((bar_color, bar_w)),
@@ -1384,6 +1453,7 @@ impl Paginator<'_> {
                     background_image: b.style.background_image.clone(),
                     background_size: b.style.background_size().map(str::to_owned),
                     background_position: b.style.background_position().map(str::to_owned),
+                    box_shadow: b.style.box_shadow().map(str::to_owned),
                     stroke,
                     border_style: b.style.border_style,
                     accent_bar,
@@ -1432,17 +1502,69 @@ impl Paginator<'_> {
                 self.current.has_content = true;
             }
         }
+        let pre_pop_len = self.current.items.len();
         if is_visible {
             self.pop_container_frame();
         }
-        if opacity < 0.999
-            && self.completed.len() == start_page_count
-            && item_start_idx < self.current.items.len()
-        {
-            super::types::apply_opacity_to_draw_items(
-                &mut self.current.items[item_start_idx..],
-                opacity,
-            );
+        let chrome_inserted = self.current.items.len().saturating_sub(pre_pop_len);
+        if self.completed.len() == start_page_count && item_start_idx < self.current.items.len() {
+            let box_h = (self.current.cursor_y - draw_start_y).max(1.0);
+            let box_rect = RectPt {
+                x: box_x,
+                y: draw_start_y,
+                w: box_w,
+                h: box_h,
+            };
+            let clip_radius = b
+                .style
+                .border_radii_pt
+                .into_iter()
+                .fold(b.style.border_radius_pt, f32::max);
+            if opacity < 0.999 {
+                super::types::apply_opacity_to_draw_items(
+                    &mut self.current.items[item_start_idx..],
+                    opacity,
+                );
+            }
+            if b.style.overflow() != crate::style::Overflow::Visible {
+                let child_start = (item_start_idx + chrome_inserted).min(self.current.items.len());
+                if child_start < self.current.items.len() {
+                    self.current.items.insert(
+                        child_start,
+                        TaggedDrawItem {
+                            tag: SemanticTag::Artifact,
+                            item: DrawItem::ClipPush {
+                                rect: box_rect,
+                                radius_pt: clip_radius,
+                            },
+                        },
+                    );
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::ClipPop,
+                    });
+                }
+            }
+            if let Some(tf_raw) = b.style.transform()
+                && let Some(matrix) = super::types::parse_css_transform_matrix(
+                    tf_raw,
+                    b.style.transform_origin(),
+                    box_rect,
+                    fs,
+                )
+            {
+                self.current.items.insert(
+                    item_start_idx,
+                    TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::TransformPush { matrix },
+                    },
+                );
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::TransformPop,
+                });
+            }
         }
         self.right_inset_pt = saved_right;
 

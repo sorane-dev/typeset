@@ -11,13 +11,13 @@ use crate::{
         values::{ContentItem, ContentValue},
     },
     font::OpenTypeFeature,
-    inline::{ColorRgba, PaintColor, layout_inline_spans, parse_css_color},
+    inline::{ColorRgba, PaintColor, layout_inline_spans, parse_css_paint_color},
     ja::parse_emphasis_mark,
     math::{
         MathEnv, is_block_math_dom, is_block_math_xml, layout_math, parse_mathml_dom,
         parse_mathml_xml,
     },
-    style::{TextAlign, TextCombineUpright, WritingMode},
+    style::{OverprintMode, ProcessingStep, TextAlign, TextCombineUpright, WritingMode},
     vertical::{
         VerticalInlineItem, VerticalLayoutOptions, VerticalShapedLine,
         layout_vertical_with_spacing_and_langs,
@@ -34,6 +34,27 @@ use super::{
     },
 };
 
+fn wrap_vertical_prepress(
+    item: VerticalInlineItem,
+    paint: &PaintColor,
+    inline_bg_paint: Option<&PaintColor>,
+    overprint: OverprintMode,
+    processing_step: Option<&ProcessingStep>,
+) -> VerticalInlineItem {
+    let custom_fg = !matches!(paint, PaintColor::Rgba(_));
+    let custom_bg = inline_bg_paint.is_some_and(|p| !matches!(p, PaintColor::Rgba(_)));
+    if !custom_fg && !custom_bg && overprint == OverprintMode::Auto && processing_step.is_none() {
+        return item;
+    }
+    VerticalInlineItem::PrepressWrapped {
+        paint: custom_fg.then(|| paint.clone()),
+        inline_bg_paint: custom_bg.then(|| inline_bg_paint.unwrap().clone()),
+        overprint,
+        processing_step: processing_step.cloned(),
+        inner: Box::new(item),
+    }
+}
+
 #[derive(Clone, Default)]
 struct VerticalStyleCtx {
     bold: bool,
@@ -45,6 +66,9 @@ struct VerticalStyleCtx {
     underline: bool,
     line_through: bool,
     inline_bg: Option<ColorRgba>,
+    inline_bg_paint: Option<PaintColor>,
+    overprint: OverprintMode,
+    processing_step: Option<ProcessingStep>,
     letter_spacing_pt: f32,
     lang: Option<String>,
 }
@@ -55,24 +79,30 @@ impl VerticalStyleCtx {
         text: &str,
         b: &LayoutBox,
         fs: f32,
-        color: ColorRgba,
+        paint: &PaintColor,
         out: &mut Vec<VerticalInlineItem>,
         item_langs: &mut Vec<Option<String>>,
     ) {
         let is_hidden = b.style.visibility() != crate::style::Visibility::Visible;
-        let color = if is_hidden {
-            ColorRgba {
+        let eff_paint = if is_hidden {
+            PaintColor::Rgba(ColorRgba {
                 r: 0,
                 g: 0,
                 b: 0,
                 a: 0,
-            }
+            })
         } else {
-            color
+            paint.clone()
         };
+        let color = eff_paint.to_rgba_fallback();
         let underline = !is_hidden && self.underline;
         let line_through = !is_hidden && self.line_through;
         let inline_bg = (!is_hidden).then_some(self.inline_bg).flatten();
+        let inline_bg_paint = if is_hidden {
+            None
+        } else {
+            self.inline_bg_paint.as_ref()
+        };
         let transformed = crate::style::apply_text_transform(text, b.style.text_transform());
         let text = transformed.as_str();
         let is_pre_line = b.style.white_space == "pre-line";
@@ -87,7 +117,7 @@ impl VerticalStyleCtx {
                         .style
                         .custom_properties
                         .remove("--sorane-text-transform");
-                    self.push_text(&collapsed, &single, fs, color, out, item_langs);
+                    self.push_text(&collapsed, &single, fs, &eff_paint, out, item_langs);
                 }
                 if segs.peek().is_some() {
                     out.push(VerticalInlineItem::LineBreak);
@@ -106,7 +136,7 @@ impl VerticalStyleCtx {
             if slice.is_empty() {
                 return;
             }
-            out.push(if combined {
+            let raw_item = if combined {
                 VerticalInlineItem::StyledTateChuYoko {
                     text: slice.into(),
                     font_size_pt: fs,
@@ -155,7 +185,14 @@ impl VerticalStyleCtx {
                     inline_bg,
                     letter_spacing_pt: self.letter_spacing_pt,
                 }
-            });
+            };
+            out.push(wrap_vertical_prepress(
+                raw_item,
+                &eff_paint,
+                inline_bg_paint,
+                self.overprint,
+                self.processing_step.as_ref(),
+            ));
             item_langs.push(self.lang.clone());
         };
         let mode = b.style.text_combine_upright;
@@ -318,8 +355,7 @@ impl Paginator<'_> {
             .style
             .background_color
             .as_deref()
-            .and_then(parse_css_color)
-            .map(PaintColor::Rgba)
+            .and_then(parse_css_paint_color)
             .unwrap_or_else(|| {
                 if is_quote {
                     PaintColor::rgb(250, 250, 252)
@@ -332,8 +368,7 @@ impl Paginator<'_> {
             .border_inline_start_color
             .as_deref()
             .or(b.style.border_color.as_deref())
-            .and_then(parse_css_color)
-            .map(PaintColor::Rgba)
+            .and_then(parse_css_paint_color)
             .unwrap_or_else(|| {
                 if is_quote {
                     PaintColor::rgb(160, 170, 185)
@@ -353,6 +388,7 @@ impl Paginator<'_> {
                 background_image: b.style.background_image.clone(),
                 background_size: b.style.background_size().map(str::to_owned),
                 background_position: b.style.background_position().map(str::to_owned),
+                box_shadow: b.style.box_shadow().map(str::to_owned),
                 stroke: None,
                 border_style: b.style.border_style,
                 accent_bar: Some((bar_color, bar_w)),
@@ -405,18 +441,20 @@ impl Paginator<'_> {
         let display_title = format!("{prefix}{plain_title}{suffix}");
         let fs = b.style.font_size_pt.clamp(6.0, 48.0);
         let heading_bold = b.style.font_weight >= 600;
-        let heading_color = b
+        let heading_paint = b
             .style
             .color
             .as_deref()
-            .and_then(parse_css_color)
-            .unwrap_or(ColorRgba::BLACK);
+            .and_then(parse_css_paint_color)
+            .unwrap_or(PaintColor::Rgba(ColorRgba::BLACK));
         let base_ctx = VerticalStyleCtx {
             bold: heading_bold,
             font_family: b.style.font_family.clone(),
             font_features: b.style.resolved_font_features(),
             letter_spacing_pt: b.style.letter_spacing_pt,
             lang: b.style.lang.clone(),
+            overprint: b.style.overprint(),
+            processing_step: b.style.processing_step(),
             ..Default::default()
         };
         self.quote_depth = 0;
@@ -430,7 +468,7 @@ impl Paginator<'_> {
                 &display_title,
                 b,
                 fs,
-                heading_color,
+                &heading_paint,
                 &mut items,
                 &mut item_langs,
             );
@@ -666,34 +704,40 @@ impl Paginator<'_> {
         } else {
             ctx.href.clone()
         };
-        let color = b
+        let paint = b
             .style
             .color
             .as_deref()
-            .and_then(parse_css_color)
-            .unwrap_or(ColorRgba::BLACK);
-        let explicit_bg = if !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+            .and_then(parse_css_paint_color)
+            .unwrap_or(PaintColor::Rgba(ColorRgba::BLACK));
+        let color = paint.to_rgba_fallback();
+        let explicit_bg_paint = if !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
             b.style
                 .background_color
                 .as_deref()
-                .and_then(parse_css_color)
+                .and_then(parse_css_paint_color)
         } else {
             None
         };
         let chip_bg = if tag == "mark" {
-            Some(ColorRgba::rgb(255, 243, 163))
+            Some(PaintColor::Rgba(ColorRgba::rgb(255, 243, 163)))
         } else if tag == "code" || tag == "kbd" {
-            Some(ColorRgba::rgb(241, 243, 246))
+            Some(PaintColor::Rgba(ColorRgba::rgb(241, 243, 246)))
         } else if tag == "ins" {
-            Some(ColorRgba::rgb(230, 246, 230))
+            Some(PaintColor::Rgba(ColorRgba::rgb(230, 246, 230)))
         } else {
             None
         };
-        let next_inline_bg = match explicit_bg {
-            Some(c) if c.a == 0 => None,
+        let next_inline_bg_paint = match explicit_bg_paint {
+            Some(c) if c.alpha() == 0 => None,
             Some(c) => Some(c),
-            None => chip_bg.or(ctx.inline_bg),
+            None => chip_bg.or_else(|| ctx.inline_bg_paint.clone()),
         };
+        let next_inline_bg = next_inline_bg_paint
+            .as_ref()
+            .map(PaintColor::to_rgba_fallback);
+        let next_overprint = b.style.overprint();
+        let next_processing_step = b.style.processing_step();
         let next_features = b.style.resolved_font_features();
         let next_ctx = VerticalStyleCtx {
             bold: next_bold,
@@ -717,6 +761,9 @@ impl Paginator<'_> {
                 || b.style.text_decoration_line_through
                 || matches!(tag, "del" | "s"),
             inline_bg: next_inline_bg,
+            inline_bg_paint: next_inline_bg_paint.clone(),
+            overprint: next_overprint,
+            processing_step: next_processing_step.clone(),
             letter_spacing_pt: if b.style.letter_spacing_pt.abs() > 0.001 {
                 b.style.letter_spacing_pt
             } else {
@@ -772,7 +819,7 @@ impl Paginator<'_> {
                     if let Some(t) = res
                         && !t.is_empty()
                     {
-                        next_ctx.push_text(&t, b, gen_fs, color, out, item_langs);
+                        next_ctx.push_text(&t, b, gen_fs, &paint, out, item_langs);
                     }
                 } else if let ContentValue::Items(ref items) = *content {
                     let mut buf_items: Vec<ContentItem> = Vec::new();
@@ -785,21 +832,27 @@ impl Paginator<'_> {
                                     None,
                                     next_ctx.href.as_deref(),
                                 );
-                                next_ctx.push_text(&text, b, gen_fs, color, out, item_langs);
+                                next_ctx.push_text(&text, b, gen_fs, &paint, out, item_langs);
                                 buf_items.clear();
                             }
-                            let leader_color = b
+                            let leader_paint = b
                                 .style
                                 .color
                                 .as_deref()
-                                .and_then(parse_css_color)
-                                .unwrap_or_else(|| ColorRgba::rgb(120, 120, 120));
-                            out.push(VerticalInlineItem::Leader {
-                                pattern: pattern.clone(),
-                                font_size_pt: gen_fs,
-                                color: leader_color,
-                                font_family: b.style.font_family.clone(),
-                            });
+                                .and_then(parse_css_paint_color)
+                                .unwrap_or_else(|| PaintColor::Rgba(ColorRgba::rgb(120, 120, 120)));
+                            out.push(wrap_vertical_prepress(
+                                VerticalInlineItem::Leader {
+                                    pattern: pattern.clone(),
+                                    font_size_pt: gen_fs,
+                                    color: leader_paint.to_rgba_fallback(),
+                                    font_family: b.style.font_family.clone(),
+                                },
+                                &leader_paint,
+                                None,
+                                next_overprint,
+                                next_processing_step.as_ref(),
+                            ));
                             item_langs.push(next_ctx.lang.clone());
                         } else {
                             buf_items.push(item.clone());
@@ -812,7 +865,7 @@ impl Paginator<'_> {
                             None,
                             next_ctx.href.as_deref(),
                         );
-                        next_ctx.push_text(&text, b, gen_fs, color, out, item_langs);
+                        next_ctx.push_text(&text, b, gen_fs, &paint, out, item_langs);
                     }
                 }
             }
@@ -825,13 +878,19 @@ impl Paginator<'_> {
         {
             let (has_bold, inline_href) =
                 collect_warichu_inline_meta(&self.doc.dom, self.tree, box_id);
-            out.push(VerticalInlineItem::Warichu {
-                text: collect_plain_text(self.tree, box_id),
-                font_size_pt: b.style.font_size_pt.clamp(6., 36.),
-                bold: next_bold || has_bold,
-                color,
-                href: inline_href.or(next_href),
-            });
+            out.push(wrap_vertical_prepress(
+                VerticalInlineItem::Warichu {
+                    text: collect_plain_text(self.tree, box_id),
+                    font_size_pt: b.style.font_size_pt.clamp(6., 36.),
+                    bold: next_bold || has_bold,
+                    color,
+                    href: inline_href.or(next_href),
+                },
+                &paint,
+                None,
+                next_overprint,
+                next_processing_step.as_ref(),
+            ));
             item_langs.push(next_ctx.lang.clone());
             return;
         }
@@ -841,7 +900,7 @@ impl Paginator<'_> {
                 text.trim(),
                 b,
                 b.style.font_size_pt.clamp(6.0, 36.0),
-                color,
+                &paint,
                 out,
                 item_langs,
             );
@@ -872,47 +931,65 @@ impl Paginator<'_> {
                 if !full_base.is_empty() {
                     if !readings.is_empty() {
                         let (sec_text, sec_pos) = rtcs.remove(0);
-                        out.push(VerticalInlineItem::DoubleRuby {
-                            base: full_base,
-                            ruby_text: readings.concat(),
-                            secondary_ruby_text: sec_text,
-                            font_size_pt: fs,
-                            bold: next_bold,
-                            color,
-                            ruby_position: b.style.ruby_position,
-                            secondary_ruby_position: sec_pos,
-                            ruby_align: b.style.ruby_align,
-                            href: next_href.clone(),
-                        });
+                        out.push(wrap_vertical_prepress(
+                            VerticalInlineItem::DoubleRuby {
+                                base: full_base,
+                                ruby_text: readings.concat(),
+                                secondary_ruby_text: sec_text,
+                                font_size_pt: fs,
+                                bold: next_bold,
+                                color,
+                                ruby_position: b.style.ruby_position,
+                                secondary_ruby_position: sec_pos,
+                                ruby_align: b.style.ruby_align,
+                                href: next_href.clone(),
+                            },
+                            &paint,
+                            None,
+                            next_overprint,
+                            next_processing_step.as_ref(),
+                        ));
                         item_langs.push(next_ctx.lang.clone());
                     } else {
                         let (pri_text, pri_pos) = rtcs.remove(0);
                         if !rtcs.is_empty() {
                             let (sec_text, sec_pos) = rtcs.remove(0);
-                            out.push(VerticalInlineItem::DoubleRuby {
-                                base: full_base,
-                                ruby_text: pri_text,
-                                secondary_ruby_text: sec_text,
-                                font_size_pt: fs,
-                                bold: next_bold,
-                                color,
-                                ruby_position: pri_pos,
-                                secondary_ruby_position: sec_pos,
-                                ruby_align: b.style.ruby_align,
-                                href: next_href.clone(),
-                            });
+                            out.push(wrap_vertical_prepress(
+                                VerticalInlineItem::DoubleRuby {
+                                    base: full_base,
+                                    ruby_text: pri_text,
+                                    secondary_ruby_text: sec_text,
+                                    font_size_pt: fs,
+                                    bold: next_bold,
+                                    color,
+                                    ruby_position: pri_pos,
+                                    secondary_ruby_position: sec_pos,
+                                    ruby_align: b.style.ruby_align,
+                                    href: next_href.clone(),
+                                },
+                                &paint,
+                                None,
+                                next_overprint,
+                                next_processing_step.as_ref(),
+                            ));
                             item_langs.push(next_ctx.lang.clone());
                         } else {
-                            out.push(VerticalInlineItem::Ruby {
-                                base: full_base,
-                                ruby_text: pri_text,
-                                font_size_pt: fs,
-                                bold: next_bold,
-                                color,
-                                ruby_position: pri_pos,
-                                ruby_align: b.style.ruby_align,
-                                href: next_href.clone(),
-                            });
+                            out.push(wrap_vertical_prepress(
+                                VerticalInlineItem::Ruby {
+                                    base: full_base,
+                                    ruby_text: pri_text,
+                                    font_size_pt: fs,
+                                    bold: next_bold,
+                                    color,
+                                    ruby_position: pri_pos,
+                                    ruby_align: b.style.ruby_align,
+                                    href: next_href.clone(),
+                                },
+                                &paint,
+                                None,
+                                next_overprint,
+                                next_processing_step.as_ref(),
+                            ));
                             item_langs.push(next_ctx.lang.clone());
                         }
                     }
@@ -926,16 +1003,22 @@ impl Paginator<'_> {
                 readings = vec![readings.concat()];
             }
             for (base, ruby_text) in bases.into_iter().zip(readings) {
-                out.push(VerticalInlineItem::Ruby {
-                    base,
-                    ruby_text,
-                    font_size_pt: b.style.font_size_pt.clamp(6.0, 36.0),
-                    bold: next_bold,
-                    color,
-                    ruby_position: b.style.ruby_position,
-                    ruby_align: b.style.ruby_align,
-                    href: next_href.clone(),
-                });
+                out.push(wrap_vertical_prepress(
+                    VerticalInlineItem::Ruby {
+                        base,
+                        ruby_text,
+                        font_size_pt: b.style.font_size_pt.clamp(6.0, 36.0),
+                        bold: next_bold,
+                        color,
+                        ruby_position: b.style.ruby_position,
+                        ruby_align: b.style.ruby_align,
+                        href: next_href.clone(),
+                    },
+                    &paint,
+                    None,
+                    next_overprint,
+                    next_processing_step.as_ref(),
+                ));
                 item_langs.push(next_ctx.lang.clone());
             }
             return;
@@ -945,7 +1028,7 @@ impl Paginator<'_> {
                 t,
                 b,
                 b.style.font_size_pt.clamp(6.0, 36.0),
-                color,
+                &paint,
                 out,
                 item_langs,
             );
@@ -1109,10 +1192,22 @@ impl Paginator<'_> {
                 } else {
                     ry
                 };
-                if run.color.a == 0 {
+                let paint = run.effective_paint();
+                if paint.alpha() == 0 {
                     continue;
                 }
-                if let Some(bg) = run.inline_bg
+                let has_prepress =
+                    run.overprint != OverprintMode::Auto || run.processing_step.is_some();
+                if has_prepress {
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::PrepressPush {
+                            overprint: run.overprint,
+                            processing_step: run.processing_step.clone(),
+                        },
+                    });
+                }
+                if let Some(bg_paint) = run.effective_inline_bg()
                     && run.advance_pt > 0.0
                 {
                     self.current.items.push(TaggedDrawItem {
@@ -1124,7 +1219,7 @@ impl Paginator<'_> {
                                 w: fs * 1.08,
                                 h: advance + 1.6,
                             },
-                            fill: Some(PaintColor::Rgba(bg)),
+                            fill: Some(bg_paint),
                             stroke: None,
                         },
                     });
@@ -1136,7 +1231,7 @@ impl Paginator<'_> {
                         baseline_y: ry,
                         font_id: run.font_id,
                         font_size_pt: run.font_size_pt,
-                        color: PaintColor::Rgba(run.color),
+                        color: paint.clone(),
                         text: run.text.clone(),
                         glyphs: run.glyphs.clone(),
                         advance_pt: run.advance_pt,
@@ -1158,7 +1253,7 @@ impl Paginator<'_> {
                                 y1: top,
                                 x2: lx,
                                 y2: top + advance,
-                                color: PaintColor::Rgba(run.color),
+                                color: paint.clone(),
                                 width_pt: stroke_w,
                             },
                         });
@@ -1171,11 +1266,17 @@ impl Paginator<'_> {
                                 y1: top,
                                 x2: col_center_x,
                                 y2: top + advance,
-                                color: PaintColor::Rgba(run.color),
+                                color: paint,
                                 width_pt: stroke_w,
                             },
                         });
                     }
+                }
+                if has_prepress {
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::PrepressPop,
+                    });
                 }
             }
             self.current.advance_vertical_cursor(pitch);

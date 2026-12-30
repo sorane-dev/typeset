@@ -1325,7 +1325,7 @@ impl Paginator<'_> {
                         line,
                     } => {
                         self.current.cursor_y = content_origin_y + *y_offset;
-                        self.emit_shaped_line(line, content_origin_x + *x_offset, &cell_tag);
+                        self.emit_shaped_line_raw(line, content_origin_x + *x_offset, &cell_tag);
                     }
                     TableCellFlowItem::Svg {
                         y_offset,

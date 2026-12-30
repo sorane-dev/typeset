@@ -1223,6 +1223,86 @@ fn apply_property(
                     .insert("--sorane-local-z-index".to_owned(), z.to_string());
             }
         }
+        "line-grid" => {
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "create" => {
+                    style
+                        .custom_properties
+                        .insert("--sorane-local-line-grid".to_owned(), "create".to_owned());
+                }
+                "match-parent" => {
+                    style.custom_properties.remove("--sorane-local-line-grid");
+                }
+                _ => {}
+            }
+        }
+        "line-snap" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "none" | "baseline" | "contain") {
+                style
+                    .custom_properties
+                    .insert("--sorane-line-snap".to_owned(), lower);
+            }
+        }
+        "overflow" => {
+            let first = trimmed
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match first.as_str() {
+                "hidden" | "clip" => {
+                    style
+                        .custom_properties
+                        .insert("--sorane-local-overflow".to_owned(), first);
+                }
+                "visible" | "auto" | "scroll" => {
+                    style.custom_properties.remove("--sorane-local-overflow");
+                }
+                _ => {}
+            }
+        }
+        "word-spacing" => {
+            if trimmed.eq_ignore_ascii_case("normal") {
+                style.custom_properties.remove("--sorane-word-spacing-pt");
+            } else if let Some(pt) = parse_length_or_math(trimmed, fs, root_fs)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+                .filter(|v| v.is_finite())
+            {
+                let clamped = pt.clamp(-fs, fs * 6.0);
+                style.custom_properties.insert(
+                    "--sorane-word-spacing-pt".to_owned(),
+                    format!("{clamped:.4}"),
+                );
+            }
+        }
+        "box-shadow" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                style.custom_properties.remove("--sorane-local-box-shadow");
+            } else if !trimmed.is_empty() {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-box-shadow".to_owned(), trimmed.to_owned());
+            }
+        }
+        "transform" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                style.custom_properties.remove("--sorane-local-transform");
+            } else if !trimmed.is_empty() {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-transform".to_owned(), trimmed.to_owned());
+            }
+        }
+        "transform-origin" => {
+            if !trimmed.is_empty() {
+                style.custom_properties.insert(
+                    "--sorane-local-transform-origin".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
+        }
         "color" => style.color = Some(trimmed.to_owned()),
 
         // Logical & physical sizing normalized to logical axes using resolved `wm`

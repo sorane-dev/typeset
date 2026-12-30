@@ -20,7 +20,7 @@ use crate::{
     dom::parse_html,
     font::FontBundle,
     layout::{FragmentTree, paginate_document},
-    pdf::{PdfMetadata, PdfOptions, render_pdf_with_metadata},
+    pdf::{PdfMetadata, PdfOptions, PrepressOptions, render_pdf_with_prepress},
     prepare_document,
 };
 
@@ -751,6 +751,29 @@ pub fn render_webpub_chapters_to_pdf_with_metadata(
     pdf_options: &PdfOptions,
     metadata: &PdfMetadata,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
+    render_webpub_chapters_to_pdf_with_prepress(
+        manifest,
+        chapters,
+        resource_css,
+        fonts,
+        pdf_options,
+        metadata,
+        &PrepressOptions::default(),
+    )
+}
+
+/// Concatenate in-memory WebPub chapters and render them into a single unified PDF with
+/// explicit [`PdfMetadata`] and commercial offset [`PrepressOptions`] (Japanese double tonbo,
+/// color bars, page info slug, overprint/OCG layers, sheetfed imposition, and strict preflight).
+pub fn render_webpub_chapters_to_pdf_with_prepress(
+    manifest: &WebPubManifest,
+    chapters: &[(String, String)],
+    resource_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+    prepress: &PrepressOptions,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
     if chapters.is_empty() {
         return Err(TypesetError::WebPub(
             "publication readingOrder contains no chapters".to_owned(),
@@ -772,8 +795,13 @@ pub fn render_webpub_chapters_to_pdf_with_metadata(
     let effective_meta = metadata
         .clone()
         .with_fallback(&PdfMetadata::from_dom(&doc.dom));
-    let pdf_bytes =
-        render_pdf_with_metadata(&tree, &effective_fonts, &effective_opts, &effective_meta)?;
+    let pdf_bytes = render_pdf_with_prepress(
+        &tree,
+        &effective_fonts,
+        &effective_opts,
+        &effective_meta,
+        prepress,
+    )?;
     Ok((tree, pdf_bytes))
 }
 
@@ -1392,6 +1420,35 @@ pub fn render_webpub_manifest_file_with_transform_and_metadata<F>(
 where
     F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
 {
+    render_webpub_manifest_file_with_transform_and_prepress(
+        manifest_path,
+        base_css,
+        extra_css,
+        fonts,
+        pdf_options,
+        metadata,
+        &PrepressOptions::default(),
+        transform_chapter,
+    )
+}
+
+/// Like [`render_webpub_manifest_file_with_transform_and_metadata`], but also applies commercial
+/// offset [`PrepressOptions`] (Japanese double tonbo, color bars, page info, overprint/OCG,
+/// sheetfed imposition, and strict preflight).
+#[allow(clippy::too_many_arguments)]
+pub fn render_webpub_manifest_file_with_transform_and_prepress<F>(
+    manifest_path: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+    prepress: &PrepressOptions,
+    transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
     let dir = manifest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1423,6 +1480,7 @@ where
         fonts,
         pdf_options,
         metadata,
+        prepress,
         transform_chapter,
     )
 }
@@ -1466,6 +1524,34 @@ pub fn render_webpub_directory_with_transform_and_metadata<F>(
 where
     F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
 {
+    render_webpub_directory_with_transform_and_prepress(
+        dir,
+        base_css,
+        extra_css,
+        fonts,
+        pdf_options,
+        metadata,
+        &PrepressOptions::default(),
+        transform_chapter,
+    )
+}
+
+/// Like [`render_webpub_directory_with_transform_and_metadata`], but also applies commercial
+/// offset [`PrepressOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_webpub_directory_with_transform_and_prepress<F>(
+    dir: &Path,
+    base_css: &[&str],
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+    prepress: &PrepressOptions,
+    transform_chapter: F,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError>
+where
+    F: FnMut(&str, &Path, &str) -> Result<String, TypesetError>,
+{
     let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
         TypesetError::WebPub(format!(
             "failed to resolve publication directory {}: {e}",
@@ -1482,6 +1568,7 @@ where
         fonts,
         pdf_options,
         metadata,
+        prepress,
         transform_chapter,
     )
 }
@@ -1496,6 +1583,7 @@ fn load_and_render_webpub_with_transform<F>(
     fonts: &FontBundle,
     pdf_options: &PdfOptions,
     metadata: &PdfMetadata,
+    prepress: &PrepressOptions,
     mut transform_chapter: F,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError>
 where
@@ -1543,13 +1631,14 @@ where
     }
 
     let css_refs: Vec<&str> = owned_css.iter().map(String::as_str).collect();
-    render_webpub_chapters_to_pdf_with_metadata(
+    render_webpub_chapters_to_pdf_with_prepress(
         &manifest,
         &chapters,
         &css_refs,
         fonts,
         pdf_options,
         metadata,
+        prepress,
     )
 }
 
@@ -1579,13 +1668,34 @@ pub fn render_webpub_directory_to_pdf_with_metadata(
     pdf_options: &PdfOptions,
     metadata: &PdfMetadata,
 ) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
-    render_webpub_directory_with_transform_and_metadata(
+    render_webpub_directory_to_pdf_with_prepress(
+        dir,
+        extra_css,
+        fonts,
+        pdf_options,
+        metadata,
+        &PrepressOptions::default(),
+    )
+}
+
+/// Like [`render_webpub_directory_to_pdf_with_metadata`], but also applies commercial offset
+/// [`PrepressOptions`].
+pub fn render_webpub_directory_to_pdf_with_prepress(
+    dir: &Path,
+    extra_css: &[&str],
+    fonts: &FontBundle,
+    pdf_options: &PdfOptions,
+    metadata: &PdfMetadata,
+    prepress: &PrepressOptions,
+) -> Result<(FragmentTree, Vec<u8>), TypesetError> {
+    render_webpub_directory_with_transform_and_prepress(
         dir,
         &[],
         extra_css,
         fonts,
         pdf_options,
         metadata,
+        prepress,
         |_url, _path, raw| Ok(raw.to_owned()),
     )
 }

@@ -309,6 +309,7 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
                 let mut page = tree.pages[src_idx].clone();
                 page.page_number = sheet_num;
                 page.display_page_number = sheet_num;
+                page.page_counter_style = None;
                 page.fold_marks_x_pt.clear();
                 page_remap[src_idx] = sheet_idx;
                 imposed_pages.push(page);
@@ -421,9 +422,13 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
                     push_clipped_half(&mut items, rp, dx, dy, right_clip);
                 }
 
+                let baseline_grid_pt = left_page
+                    .and_then(|p| p.baseline_grid_pt)
+                    .or_else(|| right_page.and_then(|p| p.baseline_grid_pt));
                 imposed_pages.push(PageFragment {
                     page_number: sheet_num,
                     display_page_number: sheet_num,
+                    page_counter_style: None,
                     page_name: None,
                     size: PageSize {
                         width_pt: sheet_w,
@@ -434,6 +439,7 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
                     marks,
                     marks_style,
                     fold_marks_x_pt,
+                    baseline_grid_pt,
                     items,
                 });
             }

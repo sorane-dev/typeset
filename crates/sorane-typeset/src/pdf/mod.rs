@@ -38,9 +38,10 @@ use krilla::{
     metadata::{DateTime, Metadata},
     num::NormalizedF32,
     outline::{Outline, OutlineNode},
-    page::PageSettings,
+    page::{NumberingStyle, PageLabel, PageSettings},
     paint::{
-        Fill, FillRule, LineCap, LineJoin, LinearGradient, SpreadMethod, Stop, Stroke, StrokeDash,
+        Fill, FillRule, LineCap, LineJoin, LinearGradient, RadialGradient, SpreadMethod, Stop,
+        Stroke, StrokeDash,
     },
     surface::Surface,
     tagging::{
@@ -432,6 +433,10 @@ pub struct PrepressOptions {
     /// with Left/Right binding, creep compensation, and spine fold marks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imposition: Option<ImpositionOptions>,
+    /// Render a non-destructive DTP visual debug overlay (margin/content frame, active baseline
+    /// grid hairlines, and magenta overflow highlights) on every page for proofing.
+    #[serde(default)]
+    pub debug_overlay: bool,
 }
 
 fn default_true() -> bool {
@@ -468,6 +473,7 @@ impl Default for PrepressOptions {
             error_image_dpi: 150.0,
             strict_preflight: false,
             imposition: None,
+            debug_overlay: false,
         }
     }
 }
@@ -525,6 +531,12 @@ impl PrepressOptions {
     /// Configure commercial sheetfed imposition (`ImpositionMode::Spread` or `ImpositionMode::Booklet`).
     pub fn with_imposition(mut self, imposition: ImpositionOptions) -> Self {
         self.imposition = Some(imposition);
+        self
+    }
+
+    /// Enable or disable the DTP visual layout debug overlay (margins, baseline grid, overflows).
+    pub fn with_debug_overlay(mut self, enabled: bool) -> Self {
+        self.debug_overlay = enabled;
         self
     }
 }
@@ -691,11 +703,14 @@ fn item_draws_content(item: &DrawItem) -> bool {
         DrawItem::RasterImage { rect, data, .. } => {
             rect.w > 0.0 && rect.h > 0.0 && !data.is_empty()
         }
-        DrawItem::LinearGradient { rect, stops, .. } => {
+        DrawItem::LinearGradient { rect, stops, .. }
+        | DrawItem::RadialGradient { rect, stops, .. } => {
             rect.w > 0.0 && rect.h > 0.0 && stops.len() >= 2
         }
         DrawItem::ClipPush { .. }
         | DrawItem::ClipPop
+        | DrawItem::TransformPush { .. }
+        | DrawItem::TransformPop
         | DrawItem::PrepressPush { .. }
         | DrawItem::PrepressPop => false,
     }
@@ -738,6 +753,25 @@ fn page_trim_offset(page: &PageFragment, prepress: &PrepressOptions) -> f32 {
         0.0
     };
     bleed + marks_pad
+}
+
+/// Map a [`PageFragment`]'s logical display page number and CSS `counter(page, <style>)` keyword
+/// into a PDF `/PageLabels` entry (`ISO 32000-1 §12.4.2`).
+fn page_label_for_fragment(page: &PageFragment) -> PageLabel {
+    let style = match page.page_counter_style.as_deref() {
+        Some("lower-roman") => NumberingStyle::LowerRoman,
+        Some("upper-roman") => NumberingStyle::UpperRoman,
+        Some("lower-alpha" | "lower-latin") => NumberingStyle::LowerAlpha,
+        Some("upper-alpha" | "upper-latin") => NumberingStyle::UpperAlpha,
+        _ => NumberingStyle::Arabic,
+    };
+    match u32::try_from(page.display_page_number)
+        .ok()
+        .and_then(NonZeroU32::new)
+    {
+        Some(offset) => PageLabel::new(Some(style), None, Some(offset)),
+        None => PageLabel::new(None, Some(page.display_page_number.to_string()), None),
+    }
 }
 
 /// Build PDF `Separation /All` registration color so printer marks appear on every separation plate.
@@ -1903,6 +1937,13 @@ pub fn render_pdf_with_prepress(
     let mut prepress_tags: Vec<pdfx4::PrepressFormTag> = Vec::new();
     let mut prepress_tag_ids: BTreeMap<pdfx4::PrepressFormTag, u32> = BTreeMap::new();
 
+    let has_custom_page_labels = tree.pages.iter().enumerate().any(|(idx, p)| {
+        p.display_page_number != idx + 1
+            || p.page_counter_style
+                .as_deref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("decimal"))
+    });
+
     for (page_idx, page_frag) in tree.pages.iter().enumerate() {
         let trim_w = page_frag.size.width_pt;
         let trim_h = page_frag.size.height_pt;
@@ -1919,6 +1960,10 @@ pub fn render_pdf_with_prepress(
                 page_idx + 1
             )));
         };
+        if has_custom_page_labels {
+            let label = page_label_for_fragment(page_frag);
+            page_settings = page_settings.with_page_label(label);
+        }
         if bleed > 0.0 || has_marks || is_pdfx4 {
             page_settings =
                 page_settings.with_trim_box(Rect::from_xywh(offset, offset, trim_w, trim_h));
@@ -1936,7 +1981,7 @@ pub fn render_pdf_with_prepress(
         let mut page = doc.start_page_with(page_settings);
         let mut surface = page.surface();
         let mut page_links: Vec<(Rect, Target, String)> = Vec::new();
-        let mut clip_stack: Vec<bool> = Vec::new();
+        let mut gfx_stack: Vec<(bool, bool)> = Vec::new(); // (is_transform, pushed)
         let mut prepress_stack: Vec<(OverprintMode, Option<ProcessingStep>)> = Vec::new();
 
         if offset > 0.0 {
@@ -1944,8 +1989,8 @@ pub fn render_pdf_with_prepress(
         }
 
         for tagged in &page_frag.items {
-            // Handle graphics-state clipping and prepress scopes outside Tagged PDF marked-content
-            // sequences so `q`/`Q` never cross `BDC`/`EMC` boundaries.
+            // Handle graphics-state clipping, 2D transforms, and prepress scopes outside Tagged PDF
+            // marked-content sequences so `q`/`Q` never cross `BDC`/`EMC` boundaries.
             match &tagged.item {
                 DrawItem::ClipPush { rect, radius_pt } => {
                     let mut pushed = false;
@@ -1957,11 +2002,34 @@ pub fn render_pdf_with_prepress(
                             pushed = true;
                         }
                     }
-                    clip_stack.push(pushed);
+                    gfx_stack.push((false, pushed));
                     continue;
                 }
                 DrawItem::ClipPop => {
-                    if clip_stack.pop() == Some(true) {
+                    if let Some((_, pushed)) = gfx_stack.pop()
+                        && pushed
+                    {
+                        surface.pop();
+                    }
+                    continue;
+                }
+                DrawItem::TransformPush { matrix } => {
+                    let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+                    let pushed = if matrix.iter().all(|v| v.is_finite()) && det.abs() >= 1e-6 {
+                        surface.push_transform(&Transform::from_row(
+                            matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
+                        ));
+                        true
+                    } else {
+                        false
+                    };
+                    gfx_stack.push((true, pushed));
+                    continue;
+                }
+                DrawItem::TransformPop => {
+                    if let Some((_, pushed)) = gfx_stack.pop()
+                        && pushed
+                    {
                         surface.pop();
                     }
                     continue;
@@ -2210,9 +2278,22 @@ pub fn render_pdf_with_prepress(
             }
         }
 
-        while let Some(pushed) = clip_stack.pop() {
+        while let Some((_, pushed)) = gfx_stack.pop() {
             if pushed {
                 surface.pop();
+            }
+        }
+
+        if prepress.debug_overlay {
+            if effective_tagged {
+                let _ = surface.start_tagged(ContentTag::Artifact(Artifact {
+                    kind: ArtifactType::Other,
+                    bbox: media_bbox,
+                }));
+            }
+            draw_layout_debug_overlay(&mut surface, page_frag, trim_w, trim_h, color_ctx);
+            if effective_tagged {
+                surface.end_tagged();
             }
         }
 
@@ -2582,16 +2663,7 @@ fn draw_item_onto_surface(
                 let mut pb = PathBuilder::new();
                 push_rounded_rect_path(&mut pb, *rect, *radius_pt);
                 if let Some(path) = pb.finish() {
-                    let krilla_stops: Vec<Stop> = stops
-                        .iter()
-                        .map(|s| Stop {
-                            offset: NormalizedF32::new(s.offset.clamp(0.0, 1.0))
-                                .unwrap_or(NormalizedF32::ZERO),
-                            color: rgb::Color::new(s.color.r, s.color.g, s.color.b).into(),
-                            opacity: NormalizedF32::new(f32::from(s.color.a) / 255.0)
-                                .unwrap_or(NormalizedF32::ONE),
-                        })
-                        .collect();
+                    let krilla_stops = build_krilla_gradient_stops(stops, color_ctx);
                     let grad = LinearGradient {
                         x1: *x1,
                         y1: *y1,
@@ -2612,10 +2684,261 @@ fn draw_item_onto_surface(
                 }
             }
         }
+        DrawItem::RadialGradient {
+            rect,
+            radius_pt,
+            fx,
+            fy,
+            fr,
+            cx,
+            cy,
+            cr,
+            stops,
+        } => {
+            if rect.w > 0.0
+                && rect.h > 0.0
+                && stops.len() >= 2
+                && fx.is_finite()
+                && fy.is_finite()
+                && fr.is_finite()
+                && cx.is_finite()
+                && cy.is_finite()
+                && cr.is_finite()
+                && *cr > 0.0
+            {
+                let mut pb = PathBuilder::new();
+                push_rounded_rect_path(&mut pb, *rect, *radius_pt);
+                if let Some(path) = pb.finish() {
+                    let krilla_stops = build_krilla_gradient_stops(stops, color_ctx);
+                    let grad = RadialGradient {
+                        fx: *fx,
+                        fy: *fy,
+                        fr: fr.max(0.0),
+                        cx: *cx,
+                        cy: *cy,
+                        cr: *cr,
+                        transform: Transform::identity(),
+                        spread_method: SpreadMethod::Pad,
+                        stops: krilla_stops,
+                        anti_alias: true,
+                    };
+                    surface.set_fill(Some(Fill {
+                        paint: grad.into(),
+                        opacity: NormalizedF32::ONE,
+                        rule: FillRule::NonZero,
+                    }));
+                    surface.set_stroke(None);
+                    surface.draw_path(&path);
+                }
+            }
+        }
         DrawItem::ClipPush { .. }
         | DrawItem::ClipPop
+        | DrawItem::TransformPush { .. }
+        | DrawItem::TransformPop
         | DrawItem::PrepressPush { .. }
         | DrawItem::PrepressPop => {}
+    }
+}
+
+fn build_krilla_gradient_stops(
+    stops: &[crate::layout::GradientStop],
+    color_ctx: ColorRenderContext,
+) -> Vec<Stop> {
+    // `krilla` requires all stops in a single gradient to share the same color space.
+    // When CMYK output is active and every stop is CMYK (or neutral gray/black with K conversion),
+    // emit a pure native DeviceCMYK shading so PDF/X-4 stays 100% CMYK with zero RGB conversion.
+    let all_cmyk = color_ctx.cmyk_capable
+        && stops.iter().all(|s| match s.effective_paint() {
+            PaintColor::Cmyk { .. } => true,
+            PaintColor::Rgba(rgba) => {
+                color_ctx.convert_neutral_black_to_k && rgba.r == rgba.g && rgba.g == rgba.b
+            }
+            PaintColor::Spot {
+                fallback_cmyk: Some(_),
+                ..
+            } => true,
+            _ => false,
+        });
+
+    stops
+        .iter()
+        .map(|s| {
+            let offset =
+                NormalizedF32::new(s.offset.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ZERO);
+            if all_cmyk {
+                let (cmyk_col, alpha) = match s.effective_paint() {
+                    PaintColor::Cmyk { c, m, y, k, a } => (cmyk::Color::new(c, m, y, k), a),
+                    PaintColor::Rgba(rgba) => {
+                        let k = 255_u8.saturating_sub(rgba.r);
+                        (cmyk::Color::new(0, 0, 0, k), rgba.a)
+                    }
+                    PaintColor::Spot {
+                        tint,
+                        fallback,
+                        fallback_cmyk: Some([c, m, y, k]),
+                        ..
+                    } => {
+                        let scale = f32::from(tint) / 255.0;
+                        (
+                            cmyk::Color::new(
+                                (f32::from(c) * scale).round() as u8,
+                                (f32::from(m) * scale).round() as u8,
+                                (f32::from(y) * scale).round() as u8,
+                                (f32::from(k) * scale).round() as u8,
+                            ),
+                            fallback.a,
+                        )
+                    }
+                    _ => (cmyk::Color::new(0, 0, 0, 255), s.color.a),
+                };
+                Stop {
+                    offset,
+                    color: cmyk_col.into(),
+                    opacity: NormalizedF32::new(f32::from(alpha) / 255.0)
+                        .unwrap_or(NormalizedF32::ONE),
+                }
+            } else {
+                Stop {
+                    offset,
+                    color: rgb::Color::new(s.color.r, s.color.g, s.color.b).into(),
+                    opacity: NormalizedF32::new(f32::from(s.color.a) / 255.0)
+                        .unwrap_or(NormalizedF32::ONE),
+                }
+            }
+        })
+        .collect()
+}
+
+fn draw_layout_debug_overlay(
+    surface: &mut Surface<'_>,
+    page_frag: &crate::layout::PageFragment,
+    trim_w: f32,
+    trim_h: f32,
+    color_ctx: ColorRenderContext,
+) {
+    use crate::{inline::ColorRgba, layout::RectPt};
+    let cyan_guide = if color_ctx.cmyk_capable {
+        PaintColor::Cmyk {
+            c: 255,
+            m: 0,
+            y: 0,
+            k: 0,
+            a: 180,
+        }
+    } else {
+        PaintColor::Rgba(ColorRgba {
+            r: 0,
+            g: 170,
+            b: 220,
+            a: 180,
+        })
+    };
+    let cyan_grid = if color_ctx.cmyk_capable {
+        PaintColor::Cmyk {
+            c: 255,
+            m: 0,
+            y: 0,
+            k: 0,
+            a: 90,
+        }
+    } else {
+        PaintColor::Rgba(ColorRgba {
+            r: 0,
+            g: 170,
+            b: 220,
+            a: 90,
+        })
+    };
+    let overflow_fill = if color_ctx.cmyk_capable {
+        PaintColor::Cmyk {
+            c: 0,
+            m: 255,
+            y: 0,
+            k: 0,
+            a: 46,
+        }
+    } else {
+        PaintColor::Rgba(ColorRgba {
+            r: 230,
+            g: 20,
+            b: 90,
+            a: 46,
+        })
+    };
+    let overflow_stroke = if color_ctx.cmyk_capable {
+        PaintColor::Cmyk {
+            c: 0,
+            m: 255,
+            y: 0,
+            k: 0,
+            a: 230,
+        }
+    } else {
+        PaintColor::Rgba(ColorRgba {
+            r: 220,
+            g: 10,
+            b: 80,
+            a: 230,
+        })
+    };
+
+    let content_x = page_frag.margin_pt.left;
+    let content_y = page_frag.margin_pt.top;
+    let content_w = (trim_w - page_frag.margin_pt.left - page_frag.margin_pt.right).max(1.0);
+    let content_h = (trim_h - page_frag.margin_pt.top - page_frag.margin_pt.bottom).max(1.0);
+
+    // 1. Margin / content area dashed frame.
+    let mut frame_pb = PathBuilder::new();
+    push_rounded_rect_path(
+        &mut frame_pb,
+        RectPt {
+            x: content_x,
+            y: content_y,
+            w: content_w,
+            h: content_h,
+        },
+        0.0,
+    );
+    if let Some(path) = frame_pb.finish() {
+        let mut stroke = to_krilla_stroke(&cyan_guide, 0.4, color_ctx);
+        stroke.dash = Some(StrokeDash {
+            array: vec![3.0, 2.0],
+            offset: 0.0,
+        });
+        surface.set_fill(None);
+        surface.set_stroke(Some(stroke));
+        surface.draw_path(&path);
+    }
+
+    // 2. Active baseline grid hairlines.
+    if let Some(pitch) = page_frag.baseline_grid_pt.filter(|p| *p >= 4.0) {
+        let mut grid_pb = PathBuilder::new();
+        let bottom = content_y + content_h;
+        let mut y = content_y + pitch * 0.75;
+        let mut guard = 0usize;
+        while y <= bottom + 0.25 && guard < 400 {
+            grid_pb.move_to(content_x, y);
+            grid_pb.line_to(content_x + content_w, y);
+            y += pitch;
+            guard += 1;
+        }
+        if let Some(path) = grid_pb.finish() {
+            surface.set_fill(None);
+            surface.set_stroke(Some(to_krilla_stroke(&cyan_grid, 0.25, color_ctx)));
+            surface.draw_path(&path);
+        }
+    }
+
+    // 3. Overflow highlight markers.
+    for rect in crate::layout::find_page_overflow_rects(page_frag) {
+        let mut pb = PathBuilder::new();
+        push_rounded_rect_path(&mut pb, rect, 0.0);
+        if let Some(path) = pb.finish() {
+            surface.set_fill(Some(to_krilla_fill(&overflow_fill, color_ctx)));
+            surface.set_stroke(Some(to_krilla_stroke(&overflow_stroke, 0.75, color_ctx)));
+            surface.draw_path(&path);
+        }
     }
 }
 

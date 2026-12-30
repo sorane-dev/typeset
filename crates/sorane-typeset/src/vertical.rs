@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::{
     box_tree::BoxId,
     font::{FontBundle, FontId, OpenTypeFeature, ShapedGlyph},
-    inline::ColorRgba,
+    inline::{ColorRgba, PaintColor},
     ja::{
         JlreqCharClass, VerticalOrientation, classify_jlreq, is_hanging_punctuation_end,
         is_inseparable_pair, is_jlreq_opening_bracket, is_kinsoku_no_end, is_kinsoku_no_start,
@@ -17,8 +17,8 @@ use crate::{
         vertical_yakumono_kerning_em,
     },
     style::{
-        HangingPunctuation, LineBreak, RubyAlign, RubyPosition, TextAutospace, TextOrientation,
-        TextSpacingTrim, TextWrap,
+        HangingPunctuation, LineBreak, OverprintMode, ProcessingStep, RubyAlign, RubyPosition,
+        TextAutospace, TextOrientation, TextSpacingTrim, TextWrap,
     },
 };
 
@@ -199,6 +199,20 @@ pub enum VerticalInlineItem {
     },
     /// Explicit line break (`<br>`).
     LineBreak,
+    /// Wrapper attaching full [`PaintColor`] (CMYK / Spot) and commercial prepress scopes
+    /// (`-sorane-overprint`, `-sorane-processing-step`) to any [`VerticalInlineItem`].
+    PrepressWrapped {
+        /// Optional full foreground paint overriding `color` on the wrapped item.
+        paint: Option<PaintColor>,
+        /// Optional full inline background paint overriding `inline_bg` on the wrapped item.
+        inline_bg_paint: Option<PaintColor>,
+        /// Effective commercial prepress overprint mode (`-sorane-overprint`).
+        overprint: OverprintMode,
+        /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
+        processing_step: Option<ProcessingStep>,
+        /// Wrapped vertical inline item.
+        inner: Box<VerticalInlineItem>,
+    },
 }
 
 /// A positioned glyph run within a [`VerticalShapedLine`].
@@ -211,8 +225,11 @@ pub struct VerticalPositionedRun {
     pub font_id: FontId,
     /// Effective font size in points (`pt`).
     pub font_size_pt: f32,
-    /// Foreground fill color.
+    /// Foreground fill color (sRGBA fallback).
     pub color: ColorRgba,
+    /// Optional full foreground paint (`DeviceCMYK` / `Separation` spot color).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<PaintColor>,
     /// Original UTF-8 text covered by this run.
     pub text: String,
     /// Shaped glyph sequence.
@@ -232,8 +249,31 @@ pub struct VerticalPositionedRun {
     pub underline: bool,
     /// Draw vertical strikethrough line through column center.
     pub line_through: bool,
-    /// Optional highlight background behind the vertical run.
+    /// Optional highlight background behind the vertical run (sRGBA fallback).
     pub inline_bg: Option<ColorRgba>,
+    /// Optional full highlight background paint (`DeviceCMYK` / `Separation` spot color).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_bg_paint: Option<PaintColor>,
+    /// Effective commercial prepress overprint mode (`-sorane-overprint`).
+    #[serde(default, skip_serializing_if = "OverprintMode::is_auto")]
+    pub overprint: OverprintMode,
+    /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_step: Option<ProcessingStep>,
+}
+
+impl VerticalPositionedRun {
+    /// Return the effective foreground [`PaintColor`], preserving CMYK/Spot when present.
+    pub fn effective_paint(&self) -> PaintColor {
+        self.paint.clone().unwrap_or(PaintColor::Rgba(self.color))
+    }
+
+    /// Return the effective inline background [`PaintColor`], preserving CMYK/Spot when present.
+    pub fn effective_inline_bg(&self) -> Option<PaintColor> {
+        self.inline_bg_paint
+            .clone()
+            .or_else(|| self.inline_bg.map(PaintColor::Rgba))
+    }
 }
 
 /// One laid-out vertical line (column) running top-to-bottom.
@@ -329,6 +369,48 @@ struct VAtom {
     has_side_annotation: bool,
     has_ruby: bool,
     lang: Option<String>,
+    paint: Option<PaintColor>,
+    inline_bg_paint: Option<PaintColor>,
+    overprint: OverprintMode,
+    processing_step: Option<ProcessingStep>,
+}
+
+fn unwrap_prepress(
+    mut item: &VerticalInlineItem,
+) -> (
+    &VerticalInlineItem,
+    Option<&PaintColor>,
+    Option<&PaintColor>,
+    OverprintMode,
+    Option<&ProcessingStep>,
+) {
+    let mut paint: Option<&PaintColor> = None;
+    let mut inline_bg_paint: Option<&PaintColor> = None;
+    let mut overprint = OverprintMode::Auto;
+    let mut processing_step: Option<&ProcessingStep> = None;
+    while let VerticalInlineItem::PrepressWrapped {
+        paint: p,
+        inline_bg_paint: bg,
+        overprint: op,
+        processing_step: ps,
+        inner,
+    } = item
+    {
+        if paint.is_none() {
+            paint = p.as_ref();
+        }
+        if inline_bg_paint.is_none() {
+            inline_bg_paint = bg.as_ref();
+        }
+        if overprint == OverprintMode::Auto && *op != OverprintMode::Auto {
+            overprint = *op;
+        }
+        if processing_step.is_none() {
+            processing_step = ps.as_ref();
+        }
+        item = inner.as_ref();
+    }
+    (item, paint, inline_bg_paint, overprint, processing_step)
 }
 
 /// Extended layout options for vertical (`vertical-rl`) inline flow.
@@ -547,11 +629,11 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
     };
     if let Some(leader_idx) = items
         .iter()
-        .position(|it| matches!(it, VerticalInlineItem::Leader { .. }))
+        .position(|it| matches!(unwrap_prepress(it).0, VerticalInlineItem::Leader { .. }))
     {
         let bottom_clean: Vec<VerticalInlineItem> = items[leader_idx + 1..]
             .iter()
-            .filter(|it| !matches!(it, VerticalInlineItem::Leader { .. }))
+            .filter(|it| !matches!(unwrap_prepress(it).0, VerticalInlineItem::Leader { .. }))
             .cloned()
             .collect();
         let lines = layout_vertical_leader_items(
@@ -898,6 +980,10 @@ fn build_vertical_ruby_atom(
         has_side_annotation: true,
         has_ruby: true,
         lang: None,
+        paint: None,
+        inline_bg_paint: None,
+        overprint: OverprintMode::Auto,
+        processing_step: None,
     }
 }
 
@@ -941,6 +1027,10 @@ fn split_vertical_ruby_atom(atom: &VAtom, fonts: &FontBundle) -> Option<Vec<VAto
                     fonts,
                 );
                 sub.lang = atom.lang.clone();
+                sub.paint = atom.paint.clone();
+                sub.inline_bg_paint = atom.inline_bg_paint.clone();
+                sub.overprint = atom.overprint;
+                sub.processing_step = atom.processing_step.clone();
                 sub
             })
             .collect(),
@@ -1059,12 +1149,14 @@ fn layout_vertical_leader_items(
     opts: VerticalLayoutOptions,
     fonts: &FontBundle,
 ) -> Vec<VerticalShapedLine> {
+    let (raw_leader, leader_paint, leader_bg_paint, leader_overprint, leader_step) =
+        unwrap_prepress(leader_item);
     let VerticalInlineItem::Leader {
         pattern,
         font_size_pt,
         color,
         font_family,
-    } = leader_item
+    } = raw_leader
     else {
         return Vec::new();
     };
@@ -1123,7 +1215,7 @@ fn layout_vertical_leader_items(
     } else {
         pattern.as_str()
     };
-    let unit_item = VerticalInlineItem::Text {
+    let raw_unit = VerticalInlineItem::Text {
         text: unit_str.to_owned(),
         font_size_pt: *font_size_pt,
         bold: false,
@@ -1138,6 +1230,21 @@ fn layout_vertical_leader_items(
         line_through: false,
         inline_bg: None,
         letter_spacing_pt: 0.0,
+    };
+    let unit_item = if leader_paint.is_some()
+        || leader_bg_paint.is_some()
+        || leader_overprint != OverprintMode::Auto
+        || leader_step.is_some()
+    {
+        VerticalInlineItem::PrepressWrapped {
+            paint: leader_paint.cloned(),
+            inline_bg_paint: leader_bg_paint.cloned(),
+            overprint: leader_overprint,
+            processing_step: leader_step.cloned(),
+            inner: Box::new(raw_unit),
+        }
+    } else {
+        raw_unit
     };
     let unit_lines = layout_vertical_with_spacing(
         &[unit_item],
@@ -1196,10 +1303,13 @@ fn atomize_items(
     max_h: f32,
 ) -> Vec<VAtom> {
     let mut out = Vec::new();
-    for (item_idx, item) in items.iter().enumerate() {
+    for (item_idx, raw_item) in items.iter().enumerate() {
         let item_lang = item_langs.get(item_idx).and_then(|l| l.as_ref());
+        let (item, item_paint, item_bg_paint, item_overprint, item_step) =
+            unwrap_prepress(raw_item);
         let atom_start = out.len();
         match item {
+            VerticalInlineItem::PrepressWrapped { .. } => {}
             VerticalInlineItem::Warichu {
                 text,
                 font_size_pt,
@@ -1262,6 +1372,10 @@ fn atomize_items(
                         has_side_annotation: false,
                         has_ruby: false,
                         lang: None,
+                        paint: None,
+                        inline_bg_paint: None,
+                        overprint: OverprintMode::Auto,
+                        processing_step: None,
                     });
                     start = end;
                 }
@@ -1280,6 +1394,10 @@ fn atomize_items(
                     has_side_annotation: false,
                     has_ruby: false,
                     lang: None,
+                    paint: None,
+                    inline_bg_paint: None,
+                    overprint: OverprintMode::Auto,
+                    processing_step: None,
                 });
             }
             VerticalInlineItem::TateChuYoko {
@@ -1357,6 +1475,10 @@ fn atomize_items(
                     has_side_annotation: emphasis.is_some(),
                     has_ruby: false,
                     lang: None,
+                    paint: None,
+                    inline_bg_paint: None,
+                    overprint: OverprintMode::Auto,
+                    processing_step: None,
                 });
             }
             VerticalInlineItem::Ruby {
@@ -1472,6 +1594,10 @@ fn atomize_items(
                             has_side_annotation: false,
                             has_ruby: false,
                             lang: None,
+                            paint: None,
+                            inline_bg_paint: None,
+                            overprint: OverprintMode::Auto,
+                            processing_step: None,
                         });
                         i += 1;
                         continue;
@@ -1519,6 +1645,10 @@ fn atomize_items(
                                 has_side_annotation: false,
                                 has_ruby: false,
                                 lang: None,
+                                paint: None,
+                                inline_bg_paint: None,
+                                overprint: OverprintMode::Auto,
+                                processing_step: None,
                             });
                             i += 1;
                             continue;
@@ -1597,6 +1727,10 @@ fn atomize_items(
                             has_side_annotation: false,
                             has_ruby: false,
                             lang: None,
+                            paint: None,
+                            inline_bg_paint: None,
+                            overprint: OverprintMode::Auto,
+                            processing_step: None,
                         });
                     } else {
                         let fid = fonts
@@ -1655,15 +1789,38 @@ fn atomize_items(
                             has_side_annotation: emphasis.is_some(),
                             has_ruby: false,
                             lang: None,
+                            paint: None,
+                            inline_bg_paint: None,
+                            overprint: OverprintMode::Auto,
+                            processing_step: None,
                         });
                         i += 1;
                     }
                 }
             }
         }
-        if let Some(lang) = item_lang {
+        if item_lang.is_some()
+            || item_paint.is_some()
+            || item_bg_paint.is_some()
+            || item_overprint != OverprintMode::Auto
+            || item_step.is_some()
+        {
             for atom in &mut out[atom_start..] {
-                atom.lang = Some(lang.clone());
+                if let Some(lang) = item_lang {
+                    atom.lang = Some(lang.clone());
+                }
+                if let Some(p) = item_paint {
+                    atom.paint = Some(p.clone());
+                }
+                if let Some(bg) = item_bg_paint {
+                    atom.inline_bg_paint = Some(bg.clone());
+                }
+                if item_overprint != OverprintMode::Auto {
+                    atom.overprint = item_overprint;
+                }
+                if let Some(ps) = item_step {
+                    atom.processing_step = Some(ps.clone());
+                }
             }
         }
     }
@@ -1776,6 +1933,10 @@ fn finish_vertical_line(
                         && *nbg == *inline_bg
                         && (*nls - *letter_spacing_pt).abs() < 0.001
                         && atoms[j].lang == atom.lang
+                        && atoms[j].paint == atom.paint
+                        && atoms[j].inline_bg_paint == atom.inline_bg_paint
+                        && atoms[j].overprint == atom.overprint
+                        && atoms[j].processing_step == atom.processing_step
                     {
                         if let Some(m) = *ne {
                             has_side = true;
@@ -1868,6 +2029,7 @@ fn finish_vertical_line(
                     font_id: *font_id,
                     font_size_pt: *font_size_pt,
                     color: *color,
+                    paint: atom.paint.clone(),
                     text: combined,
                     glyphs: shaped.glyphs,
                     inline_offset_pt: start_y,
@@ -1878,6 +2040,9 @@ fn finish_vertical_line(
                     underline: *underline,
                     line_through: *line_through,
                     inline_bg: *inline_bg,
+                    inline_bg_paint: atom.inline_bg_paint.clone(),
+                    overprint: atom.overprint,
+                    processing_step: atom.processing_step.clone(),
                 });
                 run_langs.push(atom.lang.clone());
 
@@ -1903,6 +2068,7 @@ fn finish_vertical_line(
                             font_id: m_fid,
                             font_size_pt: em_fs,
                             color: *color,
+                            paint: atom.paint.clone(),
                             text: m_str.to_owned(),
                             glyphs: m_shaped.glyphs,
                             inline_offset_pt: my + (*font_size_pt - em_fs) * 0.5,
@@ -1913,6 +2079,9 @@ fn finish_vertical_line(
                             underline: false,
                             line_through: false,
                             inline_bg: None,
+                            inline_bg_paint: None,
+                            overprint: atom.overprint,
+                            processing_step: atom.processing_step.clone(),
                         });
                         run_langs.push(atom.lang.clone());
                     }
@@ -1944,6 +2113,7 @@ fn finish_vertical_line(
                     font_id: *font_id,
                     font_size_pt: *font_size_pt,
                     color: *color,
+                    paint: atom.paint.clone(),
                     text: text.clone(),
                     glyphs: glyphs.clone(),
                     inline_offset_pt: cursor_y,
@@ -1954,6 +2124,9 @@ fn finish_vertical_line(
                     underline: *underline,
                     line_through: *line_through,
                     inline_bg: *inline_bg,
+                    inline_bg_paint: atom.inline_bg_paint.clone(),
+                    overprint: atom.overprint,
+                    processing_step: atom.processing_step.clone(),
                 });
                 run_langs.push(atom.lang.clone());
                 cursor_y += atom.advance_pt;
@@ -1977,6 +2150,7 @@ fn finish_vertical_line(
                     font_id: *font_id,
                     font_size_pt: *eff_font_size_pt,
                     color: *color,
+                    paint: atom.paint.clone(),
                     text: text.clone(),
                     glyphs: glyphs.clone(),
                     inline_offset_pt: cursor_y
@@ -1988,6 +2162,9 @@ fn finish_vertical_line(
                     underline: *underline,
                     line_through: *line_through,
                     inline_bg: *inline_bg,
+                    inline_bg_paint: atom.inline_bg_paint.clone(),
+                    overprint: atom.overprint,
+                    processing_step: atom.processing_step.clone(),
                 });
                 run_langs.push(atom.lang.clone());
                 if let Some(m_ch) = *emphasis {
@@ -2004,6 +2181,7 @@ fn finish_vertical_line(
                         font_id: m_fid,
                         font_size_pt: em_fs,
                         color: *color,
+                        paint: atom.paint.clone(),
                         text: m_str.to_owned(),
                         glyphs: m_shaped.glyphs,
                         inline_offset_pt: cursor_y + (*base_font_size_pt - em_fs) * 0.5,
@@ -2014,6 +2192,9 @@ fn finish_vertical_line(
                         underline: false,
                         line_through: false,
                         inline_bg: None,
+                        inline_bg_paint: None,
+                        overprint: atom.overprint,
+                        processing_step: atom.processing_step.clone(),
                     });
                     run_langs.push(atom.lang.clone());
                 }
@@ -2096,6 +2277,7 @@ fn finish_vertical_line(
                         font_id: *fid,
                         font_size_pt: *base_font_size_pt,
                         color: *color,
+                        paint: atom.paint.clone(),
                         text: txt.clone(),
                         glyphs: g_vec,
                         inline_offset_pt: by,
@@ -2106,6 +2288,9 @@ fn finish_vertical_line(
                         underline: false,
                         line_through: false,
                         inline_bg: None,
+                        inline_bg_paint: None,
+                        overprint: atom.overprint,
+                        processing_step: atom.processing_step.clone(),
                     });
                     run_langs.push(atom.lang.clone());
                     by += run_adv;
@@ -2165,6 +2350,7 @@ fn finish_vertical_line(
                             font_id: *fid,
                             font_size_pt: ruby_fs,
                             color: *color,
+                            paint: atom.paint.clone(),
                             text: txt.clone(),
                             glyphs: g_vec,
                             inline_offset_pt: ry,
@@ -2175,6 +2361,9 @@ fn finish_vertical_line(
                             underline: false,
                             line_through: false,
                             inline_bg: None,
+                            inline_bg_paint: None,
+                            overprint: atom.overprint,
+                            processing_step: atom.processing_step.clone(),
                         });
                         out_langs.push(lang.clone());
                         ry += run_adv;
@@ -2215,6 +2404,7 @@ fn finish_vertical_line(
                             font_id: *fid,
                             font_size_pt: atom.font_size_pt * 0.5,
                             color: *color,
+                            paint: atom.paint.clone(),
                             text: text.clone(),
                             glyphs: glyphs.clone(),
                             inline_offset_pt: y,
@@ -2226,6 +2416,9 @@ fn finish_vertical_line(
                             underline: false,
                             line_through: false,
                             inline_bg: None,
+                            inline_bg_paint: None,
+                            overprint: atom.overprint,
+                            processing_step: atom.processing_step.clone(),
                         });
                         run_langs.push(atom.lang.clone());
                         y += adv;

@@ -45,6 +45,7 @@ pub(super) struct InlineStyleCtx {
     pub(super) inline_bg: Option<PaintColor>,
     pub(super) inline_border: Option<PaintColor>,
     pub(super) letter_spacing_pt: f32,
+    pub(super) word_spacing_pt: f32,
     pub(super) underline_offset_pt: Option<f32>,
     pub(super) decoration_thickness_pt: Option<f32>,
     pub(super) no_wrap: bool,
@@ -74,6 +75,7 @@ impl Default for InlineStyleCtx {
             inline_bg: None,
             inline_border: None,
             letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
             no_wrap: false,
@@ -102,6 +104,7 @@ impl InlineStyleCtx {
             underline: style.text_decoration_underline,
             line_through: style.text_decoration_line_through,
             letter_spacing_pt: style.letter_spacing_pt,
+            word_spacing_pt: style.word_spacing_pt(),
             underline_offset_pt: style.text_underline_offset_pt,
             decoration_thickness_pt: style.text_decoration_thickness_pt,
             ..Default::default()
@@ -416,6 +419,7 @@ impl Paginator<'_> {
                             inline_bg: inline_bg.clone(),
                             inline_border: inline_border.clone(),
                             letter_spacing_pt: ctx.letter_spacing_pt,
+                            word_spacing_pt: ctx.word_spacing_pt,
                             underline_offset_pt: ctx.underline_offset_pt,
                             decoration_thickness_pt: ctx.decoration_thickness_pt,
                             overprint,
@@ -465,6 +469,7 @@ impl Paginator<'_> {
                 inline_bg,
                 inline_border,
                 letter_spacing_pt: ctx.letter_spacing_pt,
+                word_spacing_pt: ctx.word_spacing_pt,
                 underline_offset_pt: ctx.underline_offset_pt,
                 decoration_thickness_pt: ctx.decoration_thickness_pt,
                 overprint,
@@ -585,6 +590,14 @@ impl Paginator<'_> {
                 b.style.letter_spacing_pt
             } else {
                 ctx.letter_spacing_pt
+            },
+            word_spacing_pt: {
+                let ws = b.style.word_spacing_pt();
+                if ws.abs() > 0.001 {
+                    ws
+                } else {
+                    ctx.word_spacing_pt
+                }
             },
             underline_offset_pt: b.style.text_underline_offset_pt.or(ctx.underline_offset_pt),
             decoration_thickness_pt: b

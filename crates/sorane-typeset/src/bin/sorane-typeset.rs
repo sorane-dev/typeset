@@ -45,8 +45,8 @@ use sorane_typeset::{
     wasm::{parse_epub_writing_mode, parse_pdf_standard},
     webpub::{
         WebPubLink, WebPubManifest, inline_local_images_in_html, parse_webpub_manifest,
-        render_webpub_chapters_to_pdf_with_metadata,
-        render_webpub_manifest_file_with_transform_and_metadata, resolve_contained_file_under,
+        render_webpub_chapters_to_pdf_with_prepress,
+        render_webpub_manifest_file_with_transform_and_prepress, resolve_contained_file_under,
         resolve_css_imports_from_file,
     },
 };
@@ -135,6 +135,7 @@ CSS, PDF & EPUB options:
       --preflight                   Print commercial offset preflight summary to stderr
       --preflight-json PATH         Write JSON prepress preflight report (ISO 15930-7 + GWG 2022)
       --strict-preflight            Fail export if any prepress preflight error is detected
+      --debug-layout                Overlay DTP proofing guides (margins, baseline grid, overflows)
       --cover PATH                  EPUB cover image file (PNG, JPEG, WebP, SVG; max 16 MiB)
       --publisher TEXT              EPUB dc:publisher metadata
       --rights TEXT                 EPUB dc:rights copyright/license statement
@@ -598,6 +599,7 @@ where
             }
             "--color-bars" => cfg.prepress.color_bars = true,
             "--page-info" => cfg.prepress.page_info = true,
+            "--debug-layout" => cfg.prepress.debug_overlay = true,
             "--preserve-rgb-black" => cfg.prepress.convert_neutral_black_to_k = false,
             "--no-overprint-black" => cfg.prepress.overprint_black_text = false,
             "--overprint-black-max-pt" => {
@@ -1455,13 +1457,14 @@ fn run_webpub_mode(
     };
     let manifest_lang = manifest.in_language.clone();
 
-    render_webpub_manifest_file_with_transform_and_metadata(
+    render_webpub_manifest_file_with_transform_and_prepress(
         &canon_manifest,
         &base_css_refs,
         css_refs,
         fonts,
         &cfg.pdf,
         &cfg.pdf_metadata,
+        &cfg.prepress,
         |url, _path, raw| {
             if is_markdown_path(url) {
                 let ch =
@@ -1787,13 +1790,14 @@ fn run_project_config_mode(
         effective_meta.authors.push(author);
     }
 
-    render_webpub_chapters_to_pdf_with_metadata(
+    render_webpub_chapters_to_pdf_with_prepress(
         &manifest,
         &chapters,
         &merged_css_refs,
         fonts,
         &cfg.pdf,
         &effective_meta,
+        &cfg.prepress,
     )
     .map_err(|e| e.to_string())
 }

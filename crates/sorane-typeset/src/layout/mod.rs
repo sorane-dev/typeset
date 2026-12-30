@@ -10,6 +10,8 @@ mod taffy_bridge;
 mod types;
 mod vertical;
 
+pub(crate) use diagnostics::find_page_overflow_rects;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::types::{DecodedImageData, decode_image_data_uri};
@@ -40,10 +42,11 @@ use types::{
     ActiveContainerAxis, ActiveContainerFrame, ActiveInlineFloat, AnchorText, ContainerChromeSpec,
     CounterState, PreparedFootnote, PreparedPageFloat, RunningElementData, RunningEntry,
     SavedColumnState, SvgFontDb, apply_opacity_to_draw_items, contains_replaced,
-    emit_css_background_image_in_box, eval_margin_box_spans, make_box_chrome_items,
-    make_box_chrome_items_with_bg, make_rect_item, parse_column_rule, push_decorated_run,
-    push_styled_line, resolve_horizontal_box_bounds, resolve_target_id, shift_draw_items_xy,
-    shift_draw_items_y, split_top_level_commas,
+    emit_box_drop_shadows, emit_box_inset_shadows, emit_css_background_image_in_box,
+    eval_margin_box_spans, make_box_chrome_items, make_box_chrome_items_with_bg, make_rect_item,
+    parse_column_rule, parse_css_transform_matrix, push_decorated_run, push_styled_line,
+    resolve_horizontal_box_bounds, resolve_target_id, shift_draw_items_xy, shift_draw_items_y,
+    split_top_level_commas,
 };
 pub use types::{
     AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, GradientStop, HeaderScope, ImageFormat,
@@ -129,6 +132,7 @@ struct ActivePage {
     sidenote_next_y_right: f32,
     sidenote_top_next_right_x: f32,
     sidenote_top_next_left_x: f32,
+    baseline_grid_pt: Option<f32>,
     has_content: bool,
 }
 
@@ -302,11 +306,14 @@ impl ActivePage {
     }
 
     fn grid_pitch(&self, natural: f32) -> f32 {
-        let Some(n) = self.grid.lines else {
-            return natural;
-        };
-        let unit = self.page_content_w() / f32::from(n);
-        ((natural / unit - 0.0001).ceil().max(1.)) * unit
+        if let Some(n) = self.grid.lines {
+            let unit = self.page_content_w() / f32::from(n);
+            return ((natural / unit - 0.0001).ceil().max(1.)) * unit;
+        }
+        if let Some(unit) = self.baseline_grid_pt.filter(|p| *p >= 4.0) {
+            return ((natural / unit - 0.0001).ceil().max(1.)) * unit;
+        }
+        natural
     }
     fn footnote_can_inline(note: &PreparedFootnote, content_w: f32) -> bool {
         if note.lines.len() != 1 {
@@ -500,6 +507,7 @@ impl ActivePage {
         let frag = PageFragment {
             page_number: self.page_number,
             display_page_number: self.display_page_number,
+            page_counter_style: None,
             page_name: self.page_name,
             size: self.master.size,
             margin_pt: self.master.margin_pt,
@@ -507,6 +515,7 @@ impl ActivePage {
             marks: self.master.marks,
             marks_style: self.master.marks_style,
             fold_marks_x_pt: Vec::new(),
+            baseline_grid_pt: self.baseline_grid_pt,
             items: self.items,
         };
         CompletedPage {
@@ -576,6 +585,8 @@ struct Paginator<'a> {
     deferred_bottom_floats: Vec<PreparedPageFloat>,
     active_frames: Vec<ActiveContainerFrame>,
     prepress_stack: Vec<(OverprintMode, Option<ProcessingStep>)>,
+    baseline_grid_pt: Option<f32>,
+    active_line_snap: crate::style::LineSnap,
     right_inset_pt: f32,
     in_avoid_retry: bool,
     layout_depth: usize,
@@ -614,6 +625,8 @@ struct PaginatorSnapshot {
     deferred_bottom_floats: Vec<PreparedPageFloat>,
     active_frames: Vec<ActiveContainerFrame>,
     prepress_stack: Vec<(OverprintMode, Option<ProcessingStep>)>,
+    baseline_grid_pt: Option<f32>,
+    active_line_snap: crate::style::LineSnap,
     right_inset_pt: f32,
 }
 
@@ -645,6 +658,22 @@ impl<'a> Paginator<'a> {
         let usvg_fontdb = fonts.build_usvg_fontdb();
         #[cfg(not(feature = "svg"))]
         let usvg_fontdb = ();
+        let root_style = &doc.box_tree.get(doc.box_tree.root).style;
+        let root_baseline_grid = root_style.baseline_grid_pt().or_else(|| {
+            (root_style.line_grid() == crate::style::LineGrid::Create).then(|| {
+                let fs = root_style.font_size_pt.clamp(6.0, 48.0);
+                let lh_mult =
+                    types::resolve_line_height_mult(root_style.line_height.as_deref(), fs, 1.5);
+                (fs * lh_mult).clamp(4.0, 144.0)
+            })
+        });
+        let root_line_snap = root_style.explicit_line_snap().unwrap_or_else(|| {
+            if root_style.baseline_grid_pt().is_some() {
+                crate::style::LineSnap::Baseline
+            } else {
+                crate::style::LineSnap::None
+            }
+        });
         Self {
             doc,
             tree: &doc.box_tree,
@@ -687,6 +716,7 @@ impl<'a> Paginator<'a> {
                 sidenote_next_y_right: cursor_y,
                 sidenote_top_next_right_x,
                 sidenote_top_next_left_x,
+                baseline_grid_pt: root_baseline_grid,
                 has_content: false,
             },
             running_strings: BTreeMap::new(),
@@ -723,6 +753,8 @@ impl<'a> Paginator<'a> {
             deferred_bottom_floats: Vec::new(),
             active_frames: Vec::new(),
             prepress_stack: Vec::new(),
+            baseline_grid_pt: root_baseline_grid,
+            active_line_snap: root_line_snap,
             right_inset_pt: 0.0,
             in_avoid_retry: false,
             layout_depth: 0,
@@ -843,6 +875,8 @@ impl<'a> Paginator<'a> {
             deferred_bottom_floats: self.deferred_bottom_floats.clone(),
             active_frames: self.active_frames.clone(),
             prepress_stack: self.prepress_stack.clone(),
+            baseline_grid_pt: self.baseline_grid_pt,
+            active_line_snap: self.active_line_snap,
             right_inset_pt: self.right_inset_pt,
         }
     }
@@ -921,6 +955,8 @@ impl<'a> Paginator<'a> {
         self.deferred_bottom_floats = snap.deferred_bottom_floats;
         self.active_frames = snap.active_frames;
         self.prepress_stack = snap.prepress_stack;
+        self.baseline_grid_pt = snap.baseline_grid_pt;
+        self.active_line_snap = snap.active_line_snap;
         self.right_inset_pt = snap.right_inset_pt;
     }
 
@@ -979,15 +1015,26 @@ impl<'a> Paginator<'a> {
                 if frame.spec.fill.is_some()
                     || frame.spec.background_image.is_some()
                     || frame.spec.stroke.is_some()
+                    || frame.spec.box_shadow.is_some()
                 {
                     let idx = frame.bg_insert_idx.min(self.current.items.len());
-                    let chrome_items = make_box_chrome_items_with_bg(
-                        RectPt {
-                            x,
-                            y: *start_y,
-                            w,
-                            h,
-                        },
+                    let frame_rect = RectPt {
+                        x,
+                        y: *start_y,
+                        w,
+                        h,
+                    };
+                    let uniform_r = radii.into_iter().fold(0.0_f32, f32::max);
+                    let mut chrome_items = Vec::new();
+                    emit_box_drop_shadows(
+                        &mut chrome_items,
+                        frame_rect,
+                        uniform_r,
+                        frame.spec.box_shadow.as_deref(),
+                        12.0,
+                    );
+                    chrome_items.extend(make_box_chrome_items_with_bg(
+                        frame_rect,
                         radii,
                         frame.spec.fill.clone(),
                         frame.spec.background_image.as_deref(),
@@ -995,6 +1042,13 @@ impl<'a> Paginator<'a> {
                         frame.spec.background_position.as_deref(),
                         frame.spec.stroke.clone(),
                         frame.spec.border_style,
+                    ));
+                    emit_box_inset_shadows(
+                        &mut chrome_items,
+                        frame_rect,
+                        uniform_r,
+                        frame.spec.box_shadow.as_deref(),
+                        12.0,
                     );
                     for (off, item) in chrome_items.into_iter().enumerate() {
                         self.current.items.insert(
@@ -1061,10 +1115,21 @@ impl<'a> Paginator<'a> {
                 if frame.spec.fill.is_some()
                     || frame.spec.background_image.is_some()
                     || frame.spec.stroke.is_some()
+                    || frame.spec.box_shadow.is_some()
                 {
                     let idx = frame.bg_insert_idx.min(self.current.items.len());
-                    let chrome_items = make_box_chrome_items_with_bg(
-                        RectPt { x, y, w, h },
+                    let frame_rect = RectPt { x, y, w, h };
+                    let uniform_r = radii.into_iter().fold(0.0_f32, f32::max);
+                    let mut chrome_items = Vec::new();
+                    emit_box_drop_shadows(
+                        &mut chrome_items,
+                        frame_rect,
+                        uniform_r,
+                        frame.spec.box_shadow.as_deref(),
+                        12.0,
+                    );
+                    chrome_items.extend(make_box_chrome_items_with_bg(
+                        frame_rect,
                         radii,
                         frame.spec.fill.clone(),
                         frame.spec.background_image.as_deref(),
@@ -1072,6 +1137,13 @@ impl<'a> Paginator<'a> {
                         frame.spec.background_position.as_deref(),
                         frame.spec.stroke.clone(),
                         frame.spec.border_style,
+                    ));
+                    emit_box_inset_shadows(
+                        &mut chrome_items,
+                        frame_rect,
+                        uniform_r,
+                        frame.spec.box_shadow.as_deref(),
+                        12.0,
                     );
                     for (off, item) in chrome_items.into_iter().enumerate() {
                         self.current.items.insert(
@@ -1233,6 +1305,7 @@ impl<'a> Paginator<'a> {
                 sidenote_next_y_right: next_y,
                 sidenote_top_next_right_x,
                 sidenote_top_next_left_x,
+                baseline_grid_pt: self.baseline_grid_pt,
                 has_content: false,
             },
         );
@@ -2451,7 +2524,34 @@ impl<'a> Paginator<'a> {
             });
             self.prepress_stack.push(target_prepress);
         }
+        let prev_baseline_grid = self.baseline_grid_pt;
+        let prev_line_snap = self.active_line_snap;
+        if let Some(explicit_pitch) = b.style.baseline_grid_pt() {
+            self.baseline_grid_pt = Some(explicit_pitch);
+            if self.current.baseline_grid_pt.is_none() {
+                self.current.baseline_grid_pt = Some(explicit_pitch);
+            }
+        } else if b.style.line_grid() == crate::style::LineGrid::Create {
+            let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+            let lh_mult = types::resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.5);
+            let pitch = (fs * lh_mult).clamp(4.0, 144.0);
+            self.baseline_grid_pt = Some(pitch);
+            if self.current.baseline_grid_pt.is_none() {
+                self.current.baseline_grid_pt = Some(pitch);
+            }
+        }
+        if let Some(explicit_snap) = b.style.explicit_line_snap() {
+            self.active_line_snap = explicit_snap;
+        } else if b.style.baseline_grid_pt().is_some()
+            && self.active_line_snap == crate::style::LineSnap::None
+        {
+            self.active_line_snap = crate::style::LineSnap::Baseline;
+        }
+
         self.layout_box_with_counters(b, indent_pt);
+
+        self.baseline_grid_pt = prev_baseline_grid;
+        self.active_line_snap = prev_line_snap;
         if pushed_prepress {
             self.prepress_stack.pop();
             self.current.items.push(TaggedDrawItem {
@@ -2898,6 +2998,9 @@ impl<'a> Paginator<'a> {
                             }
                             let has_explicit_box_style = b.style.background_color.is_some()
                                 || b.style.background_image.is_some()
+                                || b.style.box_shadow().is_some()
+                                || b.style.transform().is_some()
+                                || b.style.overflow() != crate::style::Overflow::Visible
                                 || b.style.border_radius_pt > 0.0
                                 || b.style.border_width.block_start > 0.0
                                 || b.style.border_width.block_end > 0.0
@@ -3332,19 +3435,34 @@ impl<'a> Paginator<'a> {
         if let Some(mh) = min_h {
             box_h = box_h.max(mh);
         }
-        if fill.is_some() || b.style.background_image.is_some() || stroke.is_some() {
-            let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
-                b.style.border_radii_pt
-            } else {
-                [b.style.border_radius_pt; 4]
-            };
-            let chrome = make_box_chrome_items_with_bg(
-                RectPt {
-                    x: 0.0,
-                    y: 0.0,
-                    w: box_w,
-                    h: box_h,
-                },
+        let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {
+            b.style.border_radii_pt
+        } else {
+            [b.style.border_radius_pt; 4]
+        };
+        let uniform_r = radii.into_iter().fold(0.0_f32, f32::max);
+        let box_local_rect = RectPt {
+            x: 0.0,
+            y: 0.0,
+            w: box_w,
+            h: box_h,
+        };
+        let mut chrome_count = 0usize;
+        if fill.is_some()
+            || b.style.background_image.is_some()
+            || stroke.is_some()
+            || b.style.box_shadow().is_some()
+        {
+            let mut chrome = Vec::new();
+            emit_box_drop_shadows(
+                &mut chrome,
+                box_local_rect,
+                uniform_r,
+                b.style.box_shadow(),
+                fs,
+            );
+            chrome.extend(make_box_chrome_items_with_bg(
+                box_local_rect,
                 radii,
                 fill,
                 b.style.background_image.as_deref(),
@@ -3352,7 +3470,15 @@ impl<'a> Paginator<'a> {
                 b.style.background_position(),
                 stroke,
                 b.style.border_style,
+            ));
+            emit_box_inset_shadows(
+                &mut chrome,
+                box_local_rect,
+                uniform_r,
+                b.style.box_shadow(),
+                fs,
             );
+            chrome_count = chrome.len();
             for (off, item) in chrome.into_iter().enumerate() {
                 items.insert(
                     off,
@@ -3362,6 +3488,22 @@ impl<'a> Paginator<'a> {
                     },
                 );
             }
+        }
+        if b.style.overflow() != crate::style::Overflow::Visible && chrome_count < items.len() {
+            items.insert(
+                chrome_count,
+                TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPush {
+                        rect: box_local_rect,
+                        radius_pt: uniform_r,
+                    },
+                },
+            );
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::ClipPop,
+            });
         }
 
         let abs_x = if let Some(l) = left_inset {
@@ -3380,6 +3522,32 @@ impl<'a> Paginator<'a> {
         };
         apply_opacity_to_draw_items(&mut items, b.style.opacity());
         shift_draw_items_xy(&mut items, abs_x, abs_y);
+        if let Some(tf_raw) = b.style.transform()
+            && let Some(matrix) = parse_css_transform_matrix(
+                tf_raw,
+                b.style.transform_origin(),
+                RectPt {
+                    x: abs_x,
+                    y: abs_y,
+                    w: box_w,
+                    h: box_h,
+                },
+                fs,
+            )
+            && !items.is_empty()
+        {
+            items.insert(
+                0,
+                TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::TransformPush { matrix },
+                },
+            );
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::TransformPop,
+            });
+        }
         if b.style.z_index().is_some_and(|z| z < 0) {
             items.extend(std::mem::take(&mut self.current.items));
             self.current.items = items;
@@ -3571,6 +3739,30 @@ impl<'a> Paginator<'a> {
                 self.rtl_progression,
             );
             let default_deco = MarginBoxDecorations::default();
+
+            if page.page_counter_style.is_none() {
+                for mb in master.margin_boxes.values() {
+                    if let crate::css::values::ContentValue::Items(ref items) = mb.content {
+                        for item in items {
+                            if let ContentItem::Counter {
+                                name,
+                                style: Some(style),
+                            } = item
+                                && name == "page"
+                            {
+                                let trimmed = style.trim().to_ascii_lowercase();
+                                if !trimmed.is_empty() {
+                                    page.page_counter_style = Some(trimmed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if page.page_counter_style.is_some() {
+                        break;
+                    }
+                }
+            }
 
             for (box_type, mb) in &master.margin_boxes {
                 let deco = box_decos.get(box_type).unwrap_or(&default_deco);

@@ -85,6 +85,9 @@ pub struct InlineSpan {
     pub inline_border: Option<PaintColor>,
     /// Additional horizontal glyph tracking in points (`letter-spacing`).
     pub letter_spacing_pt: f32,
+    /// Additional horizontal word-separator advance in points (`word-spacing`).
+    #[serde(default)]
+    pub word_spacing_pt: f32,
     /// Optional underline offset in points (`text-underline-offset`).
     pub underline_offset_pt: Option<f32>,
     /// Optional decoration stroke thickness in points (`text-decoration-thickness`).
@@ -143,6 +146,7 @@ impl InlineSpan {
             inline_bg: None,
             inline_border: None,
             letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
             footnote_call: None,
@@ -191,6 +195,7 @@ impl InlineSpan {
             inline_bg: None,
             inline_border: None,
             letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
             footnote_call: None,
@@ -258,6 +263,9 @@ pub struct PositionedRun {
     pub inline_border: Option<PaintColor>,
     /// Additional horizontal glyph tracking in points (`letter-spacing`).
     pub letter_spacing_pt: f32,
+    /// Additional horizontal word-separator advance in points (`word-spacing`).
+    #[serde(default)]
+    pub word_spacing_pt: f32,
     /// Optional laid-out inline 2D math expression.
     pub inline_math: Option<crate::math::MathBox>,
     /// Optional laid-out horizontal 2-tier ruby annotation.
@@ -735,19 +743,51 @@ struct PendingLine {
     has_preserve_ws: bool,
 }
 
+fn word_spacing_delta(text: &str, word_spacing_pt: f32) -> f32 {
+    if word_spacing_pt.abs() <= 0.001 {
+        return 0.0;
+    }
+    let spaces = text
+        .chars()
+        .filter(|&c| c == ' ' || c == '\u{00A0}')
+        .count();
+    spaces as f32 * word_spacing_pt
+}
+
 fn apply_letter_spacing(
     glyphs: &mut [ShapedGlyph],
     base_advance: f32,
     letter_spacing_pt: f32,
 ) -> f32 {
-    if letter_spacing_pt.abs() <= 0.001 || glyphs.is_empty() {
+    apply_letter_and_word_spacing("", glyphs, base_advance, letter_spacing_pt, 0.0)
+}
+
+fn apply_letter_and_word_spacing(
+    text: &str,
+    glyphs: &mut [ShapedGlyph],
+    base_advance: f32,
+    letter_spacing_pt: f32,
+    word_spacing_pt: f32,
+) -> f32 {
+    if (letter_spacing_pt.abs() <= 0.001 && word_spacing_pt.abs() <= 0.001) || glyphs.is_empty() {
         return base_advance;
     }
     let mut adv = base_advance;
     for g in glyphs.iter_mut() {
-        let next = (g.x_advance_pt + letter_spacing_pt).max(0.0);
-        adv += next - g.x_advance_pt;
-        g.x_advance_pt = next;
+        let mut delta = letter_spacing_pt;
+        if word_spacing_pt.abs() > 0.001
+            && let Some(ch) = text
+                .get(g.cluster as usize..)
+                .and_then(|s| s.chars().next())
+            && (ch == ' ' || ch == '\u{00A0}')
+        {
+            delta += word_spacing_pt;
+        }
+        if delta.abs() > 0.001 {
+            let next = (g.x_advance_pt + delta).max(0.0);
+            adv += next - g.x_advance_pt;
+            g.x_advance_pt = next;
+        }
     }
     adv.max(0.0)
 }
@@ -818,7 +858,7 @@ impl PendingLine {
         );
         let is_rtl = span.bidi_level % 2 == 1;
         let adv = premeasured_adv.unwrap_or_else(|| {
-            session.measure_run_advance_full(
+            (session.measure_run_advance_full(
                 font_id,
                 run_text,
                 span.font_size_pt,
@@ -827,7 +867,8 @@ impl PendingLine {
                 &resolved_vars,
                 span.lang.as_deref(),
                 span.letter_spacing_pt,
-            )
+            ) + word_spacing_delta(run_text, span.word_spacing_pt))
+            .max(0.0)
         });
         let m = fonts.metrics(font_id, span.font_size_pt);
         self.ascent_pt = self.ascent_pt.max(m.ascent_pt);
@@ -870,6 +911,7 @@ impl PendingLine {
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: span.letter_spacing_pt,
+            word_spacing_pt: span.word_spacing_pt,
             inline_math: None,
             inline_ruby: None,
             overprint: span.overprint,
@@ -921,6 +963,7 @@ impl PendingLine {
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
             inline_math: Some(math),
             inline_ruby: None,
             overprint: span.overprint,
@@ -972,6 +1015,7 @@ impl PendingLine {
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
             inline_math: None,
             inline_ruby: Some(ruby),
             overprint: span.overprint,
@@ -1019,6 +1063,7 @@ impl PendingLine {
                 && last.lang == run.lang
                 && (last.baseline_shift_pt - run.baseline_shift_pt).abs() < 0.01
                 && (last.letter_spacing_pt - run.letter_spacing_pt).abs() < 0.001
+                && (last.word_spacing_pt - run.word_spacing_pt).abs() < 0.001
                 && last.color == run.color
                 && last.paint == run.paint
                 && last.href == run.href
@@ -1048,10 +1093,12 @@ impl PendingLine {
                     &run.font_variations,
                     run.lang.as_deref(),
                 );
-                run.advance_pt = apply_letter_spacing(
+                run.advance_pt = apply_letter_and_word_spacing(
+                    &run.text,
                     &mut shaped.glyphs,
                     shaped.advance_pt,
                     run.letter_spacing_pt,
+                    run.word_spacing_pt,
                 );
                 run.glyphs = shaped.glyphs;
             }
@@ -1217,6 +1264,7 @@ fn layout_leader_spans(
             inline_bg: None,
             inline_border: None,
             letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
             inline_math: None,
             inline_ruby: None,
             overprint: leader_span.overprint,
@@ -1946,7 +1994,7 @@ fn measure_run_width(
         &span.font_variations,
     );
     let is_rtl = span.bidi_level % 2 == 1;
-    session.measure_run_advance_full(
+    (session.measure_run_advance_full(
         fid,
         text,
         span.font_size_pt,
@@ -1955,7 +2003,8 @@ fn measure_run_width(
         &resolved_vars,
         span.lang.as_deref(),
         span.letter_spacing_pt,
-    )
+    ) + word_spacing_delta(text, span.word_spacing_pt))
+    .max(0.0)
 }
 
 /// Find candidate hyphenation splits for a single-font token under `hyphens`, returning

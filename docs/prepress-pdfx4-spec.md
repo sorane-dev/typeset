@@ -53,15 +53,18 @@ This document specifies the normative commercial offset printing capabilities of
 
 Supported `-sorane-processing-step` values include standard shortcuts (`structural-cutting`, `structural-creasing`, `structural-folding`, `structural-perforating`, `structural-partial-cutting`, `structural-gluing`, `structural-foil-stamping`, `structural-embossing`, `structural-debossing`, `structural-drilling`, `structural-bleed`, `structural-varnish-free`, `structural-ink-free`, `braille`, `dimensions`, `legend`, `white`, `varnish`, `primer`, `positions-hologram`, `positions-barcode`, `positions-content-area`, `positions-coding-marking`, `positions-imprinting`), explicit `Group/Type` syntax (e.g. `Structural/Cutting`), and `none` to clear an inherited layer.
 
-### 2.2 Rust API
+### 2.2 Rust, WebPub, and WASM APIs
 
 - `sorane_typeset::style::{MarkStyle, OverprintMode, ProcessingStep}`
-- `sorane_typeset::inline::PaintColor::spot_cmyk(name, tint, c, m, y, k)`
+- `sorane_typeset::inline::PaintColor::spot_cmyk(name, tint, c, m, y, k)` (supported in both horizontal and `vertical-rl` / `vertical-lr` writing modes, including ruby, tate-chu-yoko, warichu, and leaders)
 - `sorane_typeset::layout::{BindingSide, ImpositionMode, ImpositionOptions, impose_fragment_tree}`
 - `sorane_typeset::pdf::PrepressOptions` (builder methods: `.with_marks_style()`, `.with_color_bars()`, `.with_page_info()`, `.with_convert_neutral_black_to_k()`, `.with_overprint_black_text()`, `.with_overprint_black_max_size_pt()`, `.with_imposition()`, `.with_strict_preflight()`)
 - `sorane_typeset::pdf::render_pdf_with_prepress(...)`
 - `sorane_typeset::render_html_to_pdf_with_prepress(...)`
+- `sorane_typeset::webpub::{render_webpub_chapters_to_pdf_with_prepress, render_webpub_manifest_file_with_transform_and_prepress, render_webpub_directory_with_transform_and_prepress, render_webpub_directory_to_pdf_with_prepress}` (also wired through CLI WebPub and `sorane-mark.toml` project builds)
+- `sorane_typeset::wasm::{parse_pdf_options_metadata_and_prepress_json, preflight_html_to_json_js}` and JS/TS `@sorane/typeset` `options.prepress` / `preflightHtmlToJson(...)`
 - `sorane_typeset::pdf::{preflight_fragment_tree, audit_pdfx4_bytes, preflight_pdf, PreflightReport, PreflightFinding, PreflightSeverity}`
+- Automatic PDF `/Catalog /PageLabels` synchronization (`ISO 32000-1 §12.4.2`) whenever pages use `counter-reset: page` or non-decimal `@page` margin-box styles (`lower-roman`, `upper-roman`, `lower-alpha`, `upper-alpha`).
 
 ### 2.3 CLI Options
 
@@ -209,9 +212,10 @@ With $D_c = B + L / 2$, $S_{\text{long}} = \min(12.0\text{ mm},\; \max(3.0\text{
 | **PF-01** | Effective raster image DPI | `< 150 dpi` Error / `< 300 dpi` Warning | Error / Warning |
 | **PF-02** | CMYK total ink coverage (TAC) | `> 320%` Error / `> 300%` Warning | Error / Warning |
 | **PF-03** | Hairline strokes / rules | `< 0.25 pt` | Warning |
-| **PF-04** | Non-neutral sRGB vector/raster objects in PDF/X-4 | Colored sRGB fill/stroke/gradient or RGB raster image (native CMYK JPEG & Grayscale pass cleanly) | Warning |
+| **PF-04** | Non-neutral sRGB vector/raster objects in PDF/X-4 | Colored sRGB fill/stroke/gradient or RGB raster image (native CMYK JPEG, Grayscale, and all-CMYK linear/radial gradients pass cleanly) | Warning |
 | **PF-05** | Multi-plate rich-black small text | `font_size <= 12 pt` with `>= 2` CMYK plates | Warning |
 | **PF-06** | Spot colorant alternate inconsistency | Conflicting fallbacks for same spot name | Error |
 | **PF-07** | Trim-touching objects lacking full bleed | Within `1 mm` of trim without reaching bleed | Warning |
 | **PF-08** | White object overprint request | `CMYK(0,0,0,0)` / `RGB(255,255,255)` / `0%` spot tint with overprint (suppressed in PDF) | Error |
 | **PF-09** | ISO 19593-1 processing step interaction | Non-spot color on overlapping step (`Warning`); explicit `-sorane-overprint: none` knockout (`Error`) | Error / Warning |
+| **PF-10** | Visual layout debug overlay enabled in PDF/X-4 | `PrepressOptions::debug_overlay` (`--debug-layout`) active on PDF/X-4 export | Warning |
