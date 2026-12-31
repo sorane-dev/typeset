@@ -227,7 +227,7 @@ blockquote p, figcaption p, li p, td p, th p, .no-indent {
 }
 
 /* Tate-chu-yoko (縦中横): 2-digit numbers or short Latin tokens upright in vertical lines */
-.tcy, .tate-chu-yoko, span.tcy {
+.tcy, .tate-chu-yoko, .sorane-tcy, span.tcy {
   text-combine-upright: all;
   -epub-text-combine: horizontal;
   -webkit-text-combine: horizontal;
@@ -248,7 +248,7 @@ blockquote p, figcaption p, li p, td p, th p, .no-indent {
 }
 
 /* Bouten / Kenten (傍点・圏点) */
-.bouten, .kenten, .emphasis-dot, em.sesame {
+.bouten, .kenten, .emphasis-dot, .sorane-emphasis, em.sesame {
   font-style: normal;
   text-emphasis-style: filled sesame;
   -epub-text-emphasis-style: filled sesame;
@@ -259,6 +259,17 @@ blockquote p, figcaption p, li p, td p, th p, .no-indent {
 
 .bousen, .sideline {
   text-decoration: overline;
+}
+
+/* Warichu (割注) and Kanbun Kundoku (漢文訓点) reflowable fallbacks */
+.sorane-warichu, .warichu {
+  font-size: 0.72em;
+}
+
+.sorane-kaeriten, .kaeriten,
+.sorane-okurigana, .okurigana,
+.sorane-tateten, .tateten {
+  font-size: 0.55em;
 }
 
 ruby {

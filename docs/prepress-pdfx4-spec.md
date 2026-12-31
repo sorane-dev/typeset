@@ -84,6 +84,8 @@ Supported `-sorane-processing-step` values include standard shortcuts (`structur
 | `--creep-mm MM` | Total outer-to-inner booklet shingling / creep compensation in `mm` (ノド補正, default `0`) |
 | `--spine-width-mm MM` | Optional spine / gutter width in `mm` between left & right halves (背幅, default `0`) |
 | `--no-first-page-alone` | Pair pages sequentially `(1,2), (3,4)` in `spread` mode (e.g. wrap-around covers) |
+| `--signature-pages N` | Pages per booklet signature / 折り丁 (multiple of 4, e.g. `16`; splits large books into sequential signatures) |
+| `--collation-marks` | Emit registration-color stepped spine collation marks (背丁) on the outer sheet of each signature |
 | `--preflight` | Print commercial offset preflight summary to stderr |
 | `--preflight-json PATH` | Write structured JSON `PreflightReport` |
 | `--strict-preflight` | Abort export when any preflight `Error` is detected |
@@ -202,6 +204,9 @@ With $D_c = B + L / 2$, $S_{\text{long}} = \min(12.0\text{ mm},\; \max(3.0\text{
 - **Spine Bleed Clipping & Registration-Color Dashed Fold Marks (折りトンボ)**:
   - Left half content is clipped at `x <= slot_w` and right half content at `x >= slot_w + spine_width_pt`, preventing inner bleed crossover while preserving full 3-edge outer bleed.
   - Registration-color (`Separation /All`) dashed fold/crease marks (`[3pt, 2pt]`) are rendered strictly outside `/BleedBox` at each X coordinate in `PageFragment::fold_marks_x_pt` (`[slot_w]` or `[slot_w, slot_w + spine_width_pt]`).
+- **Multi-Signature Booklets & Stepped Collation Marks (折り丁・背丁)**:
+  - Setting `signature_pages: Some(N)` (`--signature-pages N`, rounded up to a multiple of 4) partitions long books into sequential saddle-stitch signatures (`0..N`, `N..2N`, ...) rather than one oversized nested stack.
+  - Setting `collation_marks: true` (`--collation-marks`) prints a stepped registration-color (`Separation /All`) bar along the outer sheet spine of each signature so bindery gatherers can verify signature order at a glance.
 
 ---
 
