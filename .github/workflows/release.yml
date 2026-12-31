@@ -22,6 +22,10 @@ jobs:
   verify:
     name: Verify release tag and main CI
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
@@ -76,6 +80,7 @@ jobs:
     needs: verify
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -105,16 +110,20 @@ jobs:
           ref: ${{ needs.verify.outputs.commit }}
       - name: Install Rust target
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          rustup toolchain install 1.96.0 --profile minimal --target "${{ matrix.target }}"
+          rustup toolchain install 1.96.0 --profile minimal --target "$TARGET"
           rustup override set 1.96.0
       - name: Build sorane-typeset CLI binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
           repo_dir="$(pwd)"
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
+          if [[ "$TARGET" == *windows* ]]; then
             home_win="${USERPROFILE:-$(cygpath -w "$HOME")}"
             cargo_win="$(cygpath -w "$cargo_home")"
             rustup_win="$(cygpath -w "$rustup_home")"
@@ -124,35 +133,38 @@ jobs:
             remap="--remap-path-prefix=${HOME}=HOME --remap-path-prefix=${cargo_home}/registry/src=crates.io --remap-path-prefix=${cargo_home}/git/checkouts=git --remap-path-prefix=${rustup_home}=rustup --remap-path-prefix=${repo_dir}=."
           fi
           export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap}"
-          cargo build --locked --release --target "${{ matrix.target }}" -p sorane-typeset --features cli --bin sorane-typeset
+          cargo build --locked --release --target "$TARGET" -p sorane-typeset --features cli --bin sorane-typeset
       - name: Check release binary for leaked host paths
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          target="${{ matrix.target }}"
           exe=""
-          if [[ "$target" == *windows* ]]; then
+          if [[ "$TARGET" == *windows* ]]; then
             exe=".exe"
           fi
           scripts/check-binary-paths.sh --self-test
-          scripts/check-binary-paths.sh "target/${target}/release/sorane-typeset${exe}"
+          scripts/check-binary-paths.sh "target/${TARGET}/release/sorane-typeset${exe}"
       - name: Package release archive
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.ext }}
         run: |
-          version="${{ needs.verify.outputs.version }}"
-          target="${{ matrix.target }}"
           exe=""
-          if [[ "$target" == *windows* ]]; then
+          if [[ "$TARGET" == *windows* ]]; then
             exe=".exe"
           fi
           mkdir -p "$RUNNER_TEMP/artifacts"
-          dir_name="sorane-typeset-${version}-${target}"
+          dir_name="sorane-typeset-${RELEASE_VERSION}-${TARGET}"
           stage="$RUNNER_TEMP/stage/$dir_name"
           mkdir -p "$stage"
-          cp "target/${target}/release/sorane-typeset${exe}" "$stage/"
+          cp "target/${TARGET}/release/sorane-typeset${exe}" "$stage/"
           cp README.md crates/sorane-typeset/README.md LICENSE-MIT LICENSE-APACHE "$stage/" 2>/dev/null || true
           cp crates/sorane-typeset/README.md "$stage/TYPESET_README.md"
-          archive="$RUNNER_TEMP/artifacts/${dir_name}.${{ matrix.ext }}"
-          if [[ "${{ matrix.ext }}" == "tar.gz" ]]; then
+          archive="$RUNNER_TEMP/artifacts/${dir_name}.${ARCHIVE_EXT}"
+          if [[ "$ARCHIVE_EXT" == "tar.gz" ]]; then
             tar -C "$RUNNER_TEMP/stage" -czf "$archive" "$dir_name"
           else
             (cd "$RUNNER_TEMP/stage" && 7z a -tzip "$archive" "$dir_name")
@@ -166,6 +178,7 @@ jobs:
     name: Build @sorane/typeset npm/Wasm package
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -185,20 +198,21 @@ jobs:
       - name: Install wasm-bindgen-cli
         run: cargo install --locked --force wasm-bindgen-cli --version 0.2.131
       - name: Build Wasm bundle and SBOM
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
           repo_dir="$(pwd)"
           remap="--remap-path-prefix=${HOME}=HOME --remap-path-prefix=${cargo_home}/registry/src=crates.io --remap-path-prefix=${cargo_home}/git/checkouts=git --remap-path-prefix=${rustup_home}=rustup --remap-path-prefix=${repo_dir}=."
           export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap}"
-          version="${{ needs.verify.outputs.version }}"
           mkdir -p "$RUNNER_TEMP/wasm-pack"
           scripts/check-binary-paths.sh --self-test
           crates/sorane-typeset/wasm/build.sh "$RUNNER_TEMP/sorane-typeset-wasm"
           scripts/check-binary-paths.sh "$RUNNER_TEMP/sorane-typeset-wasm"
           (cd "$RUNNER_TEMP/sorane-typeset-wasm" && npm pack --pack-destination "$RUNNER_TEMP/wasm-pack")
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/wasm-pack/sorane-typeset-${version}-wasm.tar.gz" sorane-typeset-wasm
-          node scripts/generate-sbom.mjs --package sorane-typeset "$RUNNER_TEMP/wasm-pack/sorane-typeset-${version}.cdx.json"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/wasm-pack/sorane-typeset-${RELEASE_VERSION}-wasm.tar.gz" sorane-typeset-wasm
+          node scripts/generate-sbom.mjs --package sorane-typeset --all-features "$RUNNER_TEMP/wasm-pack/sorane-typeset-${RELEASE_VERSION}.cdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm-package
@@ -207,16 +221,37 @@ jobs:
             ${{ runner.temp }}/wasm-pack/sorane-*-wasm.tar.gz
             ${{ runner.temp }}/wasm-pack/sorane-*.cdx.json
 
+  slsa-l3-provenance:
+    name: Isolated SLSA L3 provenance observer
+    needs: [build-wasm]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: slsa-framework/actions/.github/workflows/attest_actions.yml@319b4deaa17afa912337a6f797b78fbe611eaf0a # v0.2.3
+    with:
+      watch-jobs: Build @sorane/typeset npm/Wasm package
+      collect-artifacts: true
+      expand-artifacts: true
+      artifacts-filter: wasm-package
+      build-from-source: false
+      version: v0.1.2
+      verify: true
+      artifact-name: slsa-l3-attestations
+
   release:
     name: Publish GitHub Release assets
-    needs: [verify, build-binaries, build-wasm]
+    needs: [verify, build-binaries, build-wasm, slsa-l3-provenance]
     if: >-
       needs.verify.outputs.tag != '' &&
       github.repository == 'sorane-dev/typeset' &&
       !(github.event_name == 'workflow_dispatch' && inputs.npm_only)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,10 +261,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate checksums and upload release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      - name: Download isolated SLSA L3 attestations
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slsa-l3-attestations
+          path: slsa-dist
+      - name: Generate unified SHA-256 and SHA-384 checksums
+        id: sums
         run: |
           cd dist
           shopt -s nullglob
@@ -239,14 +277,38 @@ jobs:
             exit 1
           fi
           sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha384sum "${files[@]}" > SHA384SUMS.txt
+          sbom_file=$(find . -maxdepth 1 -name 'sorane-typeset-*.cdx.json' -printf '%f\n' | head -n 1)
+          echo "sbom_file=${sbom_file}" >> "$GITHUB_OUTPUT"
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/SHA256SUMS.txt
+            dist/SHA384SUMS.txt
+      - name: Attest CycloneDX SBOM
+        if: steps.sums.outputs.sbom_file != ''
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/SHA384SUMS.txt
+          sbom-path: dist/${{ steps.sums.outputs.sbom_file }}
+      - name: Upload release assets and SLSA L3 attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          cp -a slsa-dist/* dist/ 2>/dev/null || true
+          cd dist
+          shopt -s nullglob
+          files=(sorane-typeset-* *.intoto.json* SHA256SUMS.txt SHA384SUMS.txt)
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}" SHA256SUMS.txt
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           else
             prerelease_args=()
             if [[ "$RELEASE_TAG" == *-* ]]; then
               prerelease_args+=(--prerelease)
             fi
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${prerelease_args[@]}" "${files[@]}" SHA256SUMS.txt
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${prerelease_args[@]}" "${files[@]}"
           fi
 
   publish-npm:
@@ -262,6 +324,7 @@ jobs:
       github.repository == 'sorane-dev/typeset' &&
       vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: npm
     permissions:
       contents: read
@@ -277,17 +340,32 @@ jobs:
           name: wasm-package
           path: dist
       - name: Publish package with provenance
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          for pkg in "$PWD"/dist/*.tgz; do
-            pkg_name=$(tar -xOf "$pkg" package/package.json | jq -r '.name')
-            pkg_version=$(tar -xOf "$pkg" package/package.json | jq -r '.version')
-            if npm view "${pkg_name}@${pkg_version}" version >/dev/null 2>&1; then
-              echo "::notice::${pkg_name}@${pkg_version} is already published on npm; skipping"
-              continue
-            fi
-            dist_tag_args=()
-            if [[ "$pkg_version" == *-* ]]; then
-              dist_tag_args+=(--tag next)
-            fi
-            npm publish --provenance --access public "${dist_tag_args[@]}" "$pkg"
-          done
+          shopt -s nullglob
+          pkgs=("$PWD"/dist/*.tgz)
+          if [[ ${#pkgs[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 npm tarball in dist, found ${#pkgs[@]}"
+            exit 1
+          fi
+          pkg="${pkgs[0]}"
+          pkg_name=$(tar -xOf "$pkg" package/package.json | jq -er '.name')
+          pkg_version=$(tar -xOf "$pkg" package/package.json | jq -er '.version')
+          if [[ "$pkg_name" != "@sorane/typeset" ]]; then
+            echo "::error::Unexpected npm package name: $pkg_name"
+            exit 1
+          fi
+          if [[ "$pkg_version" != "$EXPECTED_VERSION" ]]; then
+            echo "::error::npm tarball version ($pkg_version) does not match verified release ($EXPECTED_VERSION)"
+            exit 1
+          fi
+          if npm view "${pkg_name}@${pkg_version}" version >/dev/null 2>&1; then
+            echo "::notice::${pkg_name}@${pkg_version} is already published on npm; skipping"
+            exit 0
+          fi
+          dist_tag_args=()
+          if [[ "$pkg_version" == *-* ]]; then
+            dist_tag_args+=(--tag next)
+          fi
+          npm publish --provenance --access public "${dist_tag_args[@]}" "$pkg"

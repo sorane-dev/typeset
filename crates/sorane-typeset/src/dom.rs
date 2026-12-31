@@ -71,10 +71,33 @@ impl ElementData {
 
     fn refresh_caches(&mut self) {
         self.id = self.attr("id").filter(|s| !s.is_empty()).map(str::to_owned);
-        self.classes = self
-            .attr("class")
-            .map(|s| s.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default();
+        const MAX_CLASSES_PER_ELEMENT: usize = 256;
+        let classes = if let Some(raw) = self.attr("class") {
+            let mut toks: Vec<&str> = Vec::new();
+            let mut seen: Option<std::collections::HashSet<&str>> = None;
+            for tok in raw.split_whitespace() {
+                if toks.len() >= MAX_CLASSES_PER_ELEMENT {
+                    break;
+                }
+                if let Some(ref mut set) = seen {
+                    if set.insert(tok) {
+                        toks.push(tok);
+                    }
+                } else if toks.len() >= 16 {
+                    let mut set: std::collections::HashSet<&str> = toks.iter().copied().collect();
+                    if set.insert(tok) {
+                        toks.push(tok);
+                    }
+                    seen = Some(set);
+                } else if !toks.contains(&tok) {
+                    toks.push(tok);
+                }
+            }
+            toks.into_iter().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
+        self.classes = classes;
     }
 }
 
@@ -273,17 +296,23 @@ impl Dom {
         let node = &self.nodes[id.0];
         match &node.kind {
             NodeKind::Text(t) => push_xml_escaped(t, out),
-            NodeKind::Comment(c) => {
-                out.push_str("<!--");
-                out.push_str(c);
-                out.push_str("-->");
+            NodeKind::Comment(_) => {
+                // Omit HTML comments when serializing embedded SVG/MathML XML so HTML5 bogus
+                // comments or `--` sequences cannot break XML well-formedness or smuggle elements.
             }
             NodeKind::Element(el) => {
+                if !is_valid_xml_name(&el.tag) {
+                    return;
+                }
                 out.push('<');
                 out.push_str(&el.tag);
                 for (k, v) in &el.attrs {
+                    let key = k.trim();
+                    if !is_valid_xml_name(key) {
+                        continue;
+                    }
                     out.push(' ');
-                    out.push_str(k);
+                    out.push_str(key);
                     out.push_str("=\"");
                     push_xml_escaped(v, out);
                     out.push('"');
@@ -322,13 +351,28 @@ impl Dom {
     }
 }
 
+fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
 fn push_xml_escaped(raw: &str, out: &mut String) {
     for ch in raw.chars() {
+        if !crate::svg_compat::is_valid_xml_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             other => out.push(other),
         }
     }
@@ -401,14 +445,21 @@ impl SinkState {
             NodeOrText::AppendNode(node_id) => {
                 self.detach(node_id);
                 if let Some(&last_id) = self.nodes[parent.0].children.last()
-                    && let (NodeKind::Text(prev_text), NodeKind::Text(new_text)) = (
-                        self.nodes[last_id.0].kind.clone(),
-                        &self.nodes[node_id.0].kind,
+                    && last_id != node_id
+                    && matches!(
+                        (&self.nodes[last_id.0].kind, &self.nodes[node_id.0].kind),
+                        (NodeKind::Text(_), NodeKind::Text(_))
                     )
                 {
-                    let mut merged = prev_text;
-                    merged.push_str(new_text);
-                    self.nodes[last_id.0].kind = NodeKind::Text(merged);
+                    let extra = if let NodeKind::Text(ref mut new_text) = self.nodes[node_id.0].kind
+                    {
+                        std::mem::take(new_text)
+                    } else {
+                        String::new()
+                    };
+                    if let NodeKind::Text(ref mut prev_text) = self.nodes[last_id.0].kind {
+                        prev_text.push_str(&extra);
+                    }
                     return;
                 }
                 self.nodes[node_id.0].parent = Some(parent);
@@ -465,7 +516,7 @@ impl TreeSink for DomSink {
         let state = self.state.borrow();
         let qn = state.qual_names[target.0]
             .clone()
-            .expect("elem_name called on non-element node");
+            .unwrap_or_else(|| QualName::new(None, Namespace::from(""), LocalName::from("")));
         OwnedElemName(qn)
     }
 
@@ -549,7 +600,7 @@ impl TreeSink for DomSink {
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
         let state = self.state.borrow();
-        state.template_contents[target.0].expect("get_template_contents called on non-template")
+        state.template_contents[target.0].unwrap_or(self.root)
     }
 
     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
@@ -565,15 +616,15 @@ impl TreeSink for DomSink {
         let Some(parent) = state.nodes[sibling.0].parent else {
             return;
         };
-        let Some(pos) = state.nodes[parent.0]
-            .children
-            .iter()
-            .position(|&c| c == *sibling)
-        else {
-            return;
-        };
         match new_node {
             NodeOrText::AppendText(text) => {
+                let Some(pos) = state.nodes[parent.0]
+                    .children
+                    .iter()
+                    .position(|&c| c == *sibling)
+                else {
+                    return;
+                };
                 if pos > 0 {
                     let prev_id = state.nodes[parent.0].children[pos - 1];
                     if let NodeKind::Text(existing) = &mut state.nodes[prev_id.0].kind {
@@ -596,13 +647,21 @@ impl TreeSink for DomSink {
                 };
                 if pos > 0 {
                     let prev_id = state.nodes[parent.0].children[pos - 1];
-                    if let (NodeKind::Text(prev_text), NodeKind::Text(new_text)) = (
-                        state.nodes[prev_id.0].kind.clone(),
-                        &state.nodes[node_id.0].kind,
-                    ) {
-                        let mut merged = prev_text;
-                        merged.push_str(new_text);
-                        state.nodes[prev_id.0].kind = NodeKind::Text(merged);
+                    if prev_id != node_id
+                        && matches!(
+                            (&state.nodes[prev_id.0].kind, &state.nodes[node_id.0].kind),
+                            (NodeKind::Text(_), NodeKind::Text(_))
+                        )
+                    {
+                        let extra =
+                            if let NodeKind::Text(ref mut new_text) = state.nodes[node_id.0].kind {
+                                std::mem::take(new_text)
+                            } else {
+                                String::new()
+                            };
+                        if let NodeKind::Text(ref mut prev_text) = state.nodes[prev_id.0].kind {
+                            prev_text.push_str(&extra);
+                        }
                         return;
                     }
                 }

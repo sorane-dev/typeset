@@ -1693,6 +1693,27 @@ fn normalize_leader_unit(raw: &str) -> &str {
     }
 }
 
+pub(crate) fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    if end == 0 {
+        s.char_indices()
+            .next()
+            .map_or("", |(_, ch)| &s[..ch.len_utf8()])
+    } else {
+        &s[..end]
+    }
+}
+
 fn layout_leader_spans(
     left_spans: &[InlineSpan],
     leader_span: &InlineSpan,
@@ -1708,8 +1729,13 @@ fn layout_leader_spans(
         line_height_override,
         fonts,
     );
+    let filtered_right: Vec<InlineSpan> = right_spans
+        .iter()
+        .filter(|s| s.leader_pattern.is_none())
+        .cloned()
+        .collect();
     let right_lines = layout_inline_spans(
-        right_spans,
+        &filtered_right,
         max_w,
         TextAlign::Left,
         line_height_override,
@@ -1731,7 +1757,7 @@ fn layout_leader_spans(
         });
     }
 
-    let gap = max_w - left_lines.last().unwrap().inline_size_pt - right_w;
+    let gap = max_w - left_lines.last().map_or(0.0, |l| l.inline_size_pt) - right_w;
     if gap < 10.0 {
         left_lines.push(ShapedLine {
             runs: Vec::new(),
@@ -1743,11 +1769,15 @@ fn layout_leader_spans(
         });
     }
 
-    let last = left_lines.last_mut().unwrap();
+    let Some(last) = left_lines.last_mut() else {
+        return left_lines;
+    };
     let pad = 4.0_f32;
     let avail_leader = (max_w - last.inline_size_pt - right_w - pad * 2.0).max(0.0);
 
-    let unit = normalize_leader_unit(leader_span.leader_pattern.as_deref().unwrap_or("."));
+    let raw_unit = normalize_leader_unit(leader_span.leader_pattern.as_deref().unwrap_or("."));
+    let unit = truncate_str_bytes(raw_unit, 64);
+    let unit = if unit.is_empty() { "." } else { unit };
     let leader_font = unit
         .chars()
         .next()
@@ -1757,8 +1787,9 @@ fn layout_leader_spans(
         .shape_run(leader_font, unit, leader_span.font_size_pt)
         .advance_pt
         .max(1.0);
+    let max_repeats = (8192usize / unit.len().max(1)).clamp(1, 4096);
     let repeat_count = if avail_leader.is_finite() && avail_leader > 0.0 {
-        ((avail_leader / unit_w).floor() as usize).min(4096)
+        ((avail_leader / unit_w).floor() as usize).min(max_repeats)
     } else {
         0
     };
@@ -2699,8 +2730,11 @@ pub(super) fn finalize_horizontal_lines(
 ) {
     let last_idx = lines.len().saturating_sub(1);
     for (idx, line) in lines.iter_mut().enumerate() {
-        let is_last = idx == last_idx || forced_break_indices.contains(&idx);
-        let is_para_start = idx == 0 || forced_break_indices.contains(&(idx.saturating_sub(1)));
+        let is_last = idx == last_idx || forced_break_indices.binary_search(&idx).is_ok();
+        let is_para_start = idx == 0
+            || forced_break_indices
+                .binary_search(&idx.saturating_sub(1))
+                .is_ok();
         let eff_align = if is_last {
             resolve_last_line_align(align, align_last)
         } else {
@@ -2802,6 +2836,8 @@ fn measure_run_width(
     .max(0.0)
 }
 
+const MAX_HYPHEN_BREAKS_PER_TOKEN: usize = 64;
+
 /// Find candidate hyphenation splits for a single-font token under `hyphens`, returning
 /// `(clean_text_without_shy, sorted_break_byte_offsets_in_clean_text)`.
 fn greedy_hyphen_candidates(raw: &str, hyphens: Hyphens) -> (String, Vec<usize>) {
@@ -2809,7 +2845,10 @@ fn greedy_hyphen_candidates(raw: &str, hyphens: Hyphens) -> (String, Vec<usize>)
     let mut manual_breaks = Vec::new();
     for ch in raw.chars() {
         if ch == '\u{00AD}' {
-            if !clean.is_empty() && manual_breaks.last().copied() != Some(clean.len()) {
+            if !clean.is_empty()
+                && manual_breaks.len() < MAX_HYPHEN_BREAKS_PER_TOKEN
+                && manual_breaks.last().copied() != Some(clean.len())
+            {
                 manual_breaks.push(clean.len());
             }
         } else {
@@ -2824,7 +2863,8 @@ fn greedy_hyphen_candidates(raw: &str, hyphens: Hyphens) -> (String, Vec<usize>)
                 (clean, manual_breaks)
             } else {
                 let trimmed = clean.trim_end_matches(' ');
-                let auto_breaks = crate::linebreak::hyphen::hyphenate_word(trimmed);
+                let mut auto_breaks = crate::linebreak::hyphen::hyphenate_word(trimmed);
+                auto_breaks.truncate(MAX_HYPHEN_BREAKS_PER_TOKEN);
                 (clean, auto_breaks)
             }
         }
@@ -3062,43 +3102,82 @@ fn place_text_chunk(
                 continue;
             }
             // Emergency wrapping for oversized words must preserve IVS and combining marks.
-            let mut chunk_start = 0;
-            let mut ci = 0;
-            for next_end in icu_segmenter::GraphemeClusterSegmenter::new()
+            // Use galloping + binary search over grapheme boundaries to keep worst-case O(N log N).
+            let boundaries: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new()
                 .segment_str(s)
-                .skip(1)
-            {
+                .collect();
+            let mut start_idx = 0usize;
+            while start_idx + 1 < boundaries.len() {
                 let limit = if lines.is_empty() { first_max_w } else { max_w };
-                let candidate = &s[chunk_start..next_end];
-                if cur.cursor_x + measure_run_width(fid, candidate, span, session) > limit
-                    && (ci > chunk_start || !cur.is_empty())
-                {
-                    if ci > chunk_start {
-                        cur.push_run(
-                            &s[chunk_start..ci],
-                            fid,
-                            span,
-                            session,
-                            line_height_override,
-                            None,
-                        );
-                        chunk_start = ci;
-                    }
+                let chunk_start = boundaries[start_idx];
+                let remainder = &s[chunk_start..];
+                let rem_w = measure_run_width(fid, remainder, span, session);
+                if cur.cursor_x + rem_w <= limit {
+                    cur.push_run(
+                        remainder,
+                        fid,
+                        span,
+                        session,
+                        line_height_override,
+                        Some(rem_w),
+                    );
+                    break;
+                }
+                let first_end = boundaries[start_idx + 1];
+                let first_w = measure_run_width(fid, &s[chunk_start..first_end], span, session);
+                if cur.cursor_x + first_w > limit && !cur.is_empty() {
                     let next = cur.next_line(max_w);
                     let finished = std::mem::replace(cur, next);
                     lines.push(finished.finish(false, session));
+                    continue;
                 }
-                ci = next_end;
-            }
-            if chunk_start < s.len() {
+                // Find the widest prefix [start_idx..end_idx] that fits on the current line.
+                let last_valid = boundaries.len() - 1;
+                let mut lo = start_idx + 1;
+                if cur.cursor_x + first_w <= limit && lo < last_valid {
+                    let mut step = 1usize;
+                    let mut hi = last_valid;
+                    while lo + step < last_valid {
+                        let probe = lo + step;
+                        let w = measure_run_width(
+                            fid,
+                            &s[chunk_start..boundaries[probe]],
+                            span,
+                            session,
+                        );
+                        if cur.cursor_x + w <= limit {
+                            lo = probe;
+                            step = step.saturating_mul(2);
+                        } else {
+                            hi = probe;
+                            break;
+                        }
+                    }
+                    while lo + 1 < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let w =
+                            measure_run_width(fid, &s[chunk_start..boundaries[mid]], span, session);
+                        if cur.cursor_x + w <= limit {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
                 cur.push_run(
-                    &s[chunk_start..],
+                    &s[chunk_start..boundaries[lo]],
                     fid,
                     span,
                     session,
                     line_height_override,
                     None,
                 );
+                start_idx = lo;
+                if start_idx + 1 < boundaries.len() {
+                    let next = cur.next_line(max_w);
+                    let finished = std::mem::replace(cur, next);
+                    lines.push(finished.finish(false, session));
+                }
             }
         }
     }

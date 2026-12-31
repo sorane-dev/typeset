@@ -44,12 +44,24 @@ export interface NamedFontOptions {
   faceIndex?: number;
 }
 
+export type ByteInput = Uint8Array | ArrayBuffer | ArrayBufferView | string;
+
 export interface InitOptions {
   variant?: TypesetVariant;
   moduleUrl?: string | URL;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array | ArrayBuffer | WebAssembly.Module;
+  wasmIntegrity?: string;
+  manifestUrl?: string | URL;
+  allowUnverified?: boolean;
 }
+
+export function computeBytesSha384Sri(input: ByteInput): Promise<string>;
+export function verifyBytesSha384(
+  input: ByteInput,
+  expectedSri: string,
+  label?: string,
+): Promise<string>;
 
 export interface ImpositionOptions {
   mode?: "none" | "spread" | "booklet";
@@ -87,6 +99,7 @@ export interface PrepressOptions {
 }
 
 export interface RenderPdfOptions extends InitOptions {
+  variant?: TypesetVariant;
   extraCss?: string;
   title?: string;
   lang?: string;
@@ -111,7 +124,11 @@ export interface RenderPdfOptions extends InitOptions {
   prepress?: PrepressOptions;
 }
 
-export interface RenderFragmentOptions extends InitOptions {
+export interface RenderFragmentOptions {
+  variant?: TypesetVariant;
+  wasmIntegrity?: string;
+  manifestUrl?: string | URL;
+  allowUnverified?: boolean;
   extraCss?: string;
 }
 
@@ -200,7 +217,11 @@ export type EpubWritingMode =
   | "vertical-rl"
   | "vertical-lr";
 
-export interface RenderEpubOptions extends InitOptions {
+export interface RenderEpubOptions {
+  variant?: TypesetVariant;
+  wasmIntegrity?: string;
+  manifestUrl?: string | URL;
+  allowUnverified?: boolean;
   extraCss?: string;
   title?: string;
   lang?: string;

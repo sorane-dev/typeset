@@ -3010,10 +3010,14 @@ impl<'a> Paginator<'a> {
                 i += 1;
                 let mut lit = String::new();
                 while i < bytes.len() {
-                    let c = raw_expr[i..].chars().next().unwrap();
+                    let Some(c) = raw_expr[i..].chars().next() else {
+                        break;
+                    };
                     i += c.len_utf8();
                     if c == '\\' && i < bytes.len() {
-                        let esc = raw_expr[i..].chars().next().unwrap();
+                        let Some(esc) = raw_expr[i..].chars().next() else {
+                            break;
+                        };
                         i += esc.len_utf8();
                         lit.push(esc);
                     } else if c == quote {
@@ -5223,7 +5227,11 @@ pub fn paginate_document(
         final_tree = Some(tree);
     }
 
-    let mut tree = final_tree.expect("at least one pagination pass runs");
+    let Some(mut tree) = final_tree else {
+        return Err(TypesetError::PdfEncode(
+            "pagination produced no layout tree".to_owned(),
+        ));
+    };
     tree.convergence = ConvergenceInfo {
         passes: passes_run,
         converged,

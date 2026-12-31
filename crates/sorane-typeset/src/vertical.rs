@@ -1858,8 +1858,13 @@ fn layout_vertical_leader_items(
         opts,
         fonts,
     );
+    let filtered_bottom: Vec<VerticalInlineItem> = bottom_items
+        .iter()
+        .filter(|it| !matches!(it, VerticalInlineItem::Leader { .. }))
+        .cloned()
+        .collect();
     let bottom_lines = layout_vertical_with_spacing(
-        bottom_items,
+        &filtered_bottom,
         max_h,
         spacing,
         hanging,
@@ -1882,7 +1887,7 @@ fn layout_vertical_leader_items(
         });
     }
 
-    let gap = max_h - top_lines.last().unwrap().inline_size_pt - bottom_h;
+    let gap = max_h - top_lines.last().map_or(0.0, |l| l.inline_size_pt) - bottom_h;
     if gap < 10.0 {
         top_lines.push(VerticalShapedLine {
             runs: Vec::new(),
@@ -1893,16 +1898,20 @@ fn layout_vertical_leader_items(
         });
     }
 
-    let last = top_lines.last_mut().unwrap();
+    let Some(last) = top_lines.last_mut() else {
+        return top_lines;
+    };
     let pad = 4.0_f32;
     let top_used = last.inline_size_pt;
     let avail_leader = (max_h - top_used - bottom_h - pad * 2.0).max(0.0);
 
-    let unit_str = if pattern.is_empty() {
+    let raw_unit = if pattern.is_empty() {
         "."
     } else {
         pattern.as_str()
     };
+    let unit_str = crate::inline::truncate_str_bytes(raw_unit, 64);
+    let unit_str = if unit_str.is_empty() { "." } else { unit_str };
     let raw_unit = VerticalInlineItem::Text {
         text: unit_str.to_owned(),
         font_size_pt: *font_size_pt,
@@ -1953,10 +1962,12 @@ fn layout_vertical_leader_items(
     );
     if let Some(unit_line) = unit_lines.into_iter().next() {
         let unit_h = unit_line.inline_size_pt;
+        let runs_per_rep = unit_line.runs.len().max(1);
+        let max_repeats = (4096usize / runs_per_rep).max(1);
         let repeat_count =
             if avail_leader.is_finite() && avail_leader > 0.0 && unit_h.is_finite() && unit_h > 0.0
             {
-                ((avail_leader / unit_h.max(1.0)).floor() as usize).min(4096)
+                ((avail_leader / unit_h.max(1.0)).floor() as usize).min(max_repeats)
             } else {
                 0
             };

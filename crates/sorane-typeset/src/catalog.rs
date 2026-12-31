@@ -368,9 +368,9 @@ fn split_ivs_clusters(text: &str) -> Vec<(char, Option<char>, usize, usize)> {
         if let Some(&(_, next_ch)) = iter.peek()
             && is_variation_selector(next_ch)
         {
-            let (_, vs) = iter.next().expect("peeked");
-            end += vs.len_utf8();
-            selector = Some(vs);
+            end += next_ch.len_utf8();
+            selector = Some(next_ch);
+            let _ = iter.next();
         }
         out.push((ch, selector, start, end));
     }
@@ -1573,14 +1573,16 @@ fn tokenize_for_wrap(line: &str) -> Vec<String> {
             tok.push(ch);
             while let Some(&next) = chars.peek() {
                 if is_ascii_word_char(next) {
-                    tok.push(chars.next().expect("peeked"));
+                    tok.push(next);
+                    let _ = chars.next();
                 } else {
                     break;
                 }
             }
             while let Some(&next) = chars.peek() {
                 if next == ' ' {
-                    tok.push(chars.next().expect("peeked"));
+                    tok.push(next);
+                    let _ = chars.next();
                 } else {
                     break;
                 }
@@ -1590,7 +1592,8 @@ fn tokenize_for_wrap(line: &str) -> Vec<String> {
             let mut tok = String::from(' ');
             while let Some(&next) = chars.peek() {
                 if next == ' ' {
-                    tok.push(chars.next().expect("peeked"));
+                    tok.push(next);
+                    let _ = chars.next();
                 } else {
                     break;
                 }
@@ -1602,7 +1605,8 @@ fn tokenize_for_wrap(line: &str) -> Vec<String> {
             if let Some(&next) = chars.peek()
                 && is_variation_selector(next)
             {
-                tok.push(chars.next().expect("peeked"));
+                tok.push(next);
+                let _ = chars.next();
             }
             tokens.push(tok);
         }
@@ -1635,8 +1639,10 @@ fn wrap_text_to_width(
             candidate.push_str(trimmed_tok);
             let width = measure_mixed_text(matcher, session, role, &candidate, font_size_pt);
             if width > max_width_pt && !cur_tokens.is_empty() {
-                if is_kinsoku_head(trimmed_tok) && cur_tokens.len() > 1 {
-                    let carried = cur_tokens.pop().expect("len > 1");
+                if is_kinsoku_head(trimmed_tok)
+                    && cur_tokens.len() > 1
+                    && let Some(carried) = cur_tokens.pop()
+                {
                     let finished: String = cur_tokens.drain(..).collect();
                     let finished = finished.trim_end().to_owned();
                     if !finished.is_empty() {

@@ -16,6 +16,7 @@
 //! 10. [`wasm`]: `wasm-bindgen` bindings and option parsers for browser/edge execution.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod bidi;
 pub mod box_tree;

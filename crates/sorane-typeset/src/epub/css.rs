@@ -430,11 +430,15 @@ pub(crate) fn sanitize_css_for_epub(css: &str) -> String {
             continue;
         }
 
-        // Detect `@page` and `@media print` at-rules.
+        // Detect `@page`, `@import`, `@charset`, and `@media print` at-rules.
         if bytes[i] == b'@' {
             let rest = &css[i..];
             if starts_with_at_keyword(rest, "@page") {
                 i = skip_at_rule_block(bytes, i);
+                continue;
+            }
+            if starts_with_at_keyword(rest, "@import") {
+                i = skip_at_rule_semicolon(bytes, i);
                 continue;
             }
             if starts_with_at_keyword(rest, "@media")
@@ -454,8 +458,30 @@ pub(crate) fn sanitize_css_for_epub(css: &str) -> String {
             }
         }
 
+        // Neutralize remote or active `url(...)` references inside EPUB CSS.
+        if bytes[i..]
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"url("))
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+        {
+            let close_end = skip_balanced_parens(bytes, i + 3);
+            let inner = css[i + 4..close_end.saturating_sub(1)].trim();
+            if is_safe_epub_css_url(inner) {
+                out.push_str(&css[i..close_end]);
+            } else {
+                out.push_str("none");
+            }
+            i = close_end;
+            continue;
+        }
+
         // Advance one UTF-8 character safely.
-        let ch = css[i..].chars().next().unwrap();
+        let Some(ch) = css[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -490,7 +516,11 @@ fn strip_shadow_host_selectors(css: &str) -> String {
             i = end;
             continue;
         }
-        if bytes[i] == b':' && css[i..].len() >= 5 && css[i..i + 5].eq_ignore_ascii_case(":host") {
+        if bytes[i] == b':'
+            && bytes[i..]
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b":host"))
+        {
             let next = bytes.get(i + 5).copied();
             let end = if next == Some(b'(') {
                 Some(skip_balanced_parens(bytes, i + 5))
@@ -526,7 +556,9 @@ fn strip_shadow_host_selectors(css: &str) -> String {
                 continue;
             }
         }
-        let ch = css[i..].chars().next().unwrap();
+        let Some(ch) = css[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -581,13 +613,119 @@ pub(crate) fn detect_writing_mode_from_css(
 }
 
 fn starts_with_at_keyword(s: &str, kw: &str) -> bool {
-    if s.len() < kw.len() || !s[..kw.len()].eq_ignore_ascii_case(kw) {
+    if !s
+        .as_bytes()
+        .get(..kw.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(kw.as_bytes()))
+    {
         return false;
     }
     match s.as_bytes().get(kw.len()) {
         None => true,
         Some(b) => !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_',
     }
+}
+
+fn is_safe_epub_css_url(raw_inner: &str) -> bool {
+    let trimmed = raw_inner.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    let compact: String = unquoted
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.is_empty() || compact.starts_with("//") {
+        return false;
+    }
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return lower.starts_with("data:image/png;base64,")
+            || lower.starts_with("data:image/jpeg;base64,")
+            || lower.starts_with("data:image/jpg;base64,")
+            || lower.starts_with("data:image/gif;base64,")
+            || lower.starts_with("data:image/webp;base64,");
+    }
+    // Reject external/active schemes (http:, https:, javascript:, vbscript:, file:, etc.);
+    // allow only fragment (`#id`) or relative in-container package references.
+    if lower.starts_with('#') {
+        return true;
+    }
+    !matches!(lower.find([':', '/', '?', '#']), Some(idx) if lower.as_bytes()[idx] == b':')
+}
+
+/// Sanitize an inline `style="..."` attribute for EPUB 3.3 output, neutralizing legacy script
+/// constructs and unsafe/remote `url(...)` references.
+#[allow(dead_code)]
+pub(crate) fn sanitize_inline_style_for_epub(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let end = skip_css_string(bytes, i);
+            out.push_str(&raw[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..]
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"url("))
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+        {
+            let close_end = skip_balanced_parens(bytes, i + 3);
+            let inner = raw[i + 4..close_end.saturating_sub(1)].trim();
+            if is_safe_epub_css_url(inner) {
+                out.push_str(&raw[i..close_end]);
+            } else {
+                out.push_str("none");
+            }
+            i = close_end;
+            continue;
+        }
+        if bytes[i..]
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"expression("))
+        {
+            i = skip_balanced_parens(bytes, i + 10);
+            out.push_str("none");
+            continue;
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let lowered = out.to_ascii_lowercase();
+    if lowered.contains("-moz-binding") || lowered.contains("behavior:") {
+        let kept: Vec<&str> = out
+            .split(';')
+            .filter(|decl| {
+                let d = decl.trim().to_ascii_lowercase();
+                !d.starts_with("-moz-binding") && !d.starts_with("behavior")
+            })
+            .collect();
+        return kept.join(";").trim().to_owned();
+    }
+    out.trim().to_owned()
 }
 
 fn is_print_only_media_query(prelude: &str) -> bool {

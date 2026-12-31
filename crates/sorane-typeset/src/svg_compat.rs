@@ -12,6 +12,17 @@ use std::borrow::Cow;
 
 mod css_vars;
 
+/// Maximum SVG payload size accepted before parsing/rasterization (8 MiB).
+pub(crate) const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+
+/// Returns `true` if `c` is a legal XML 1.0 character.
+pub(crate) fn is_valid_xml_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 /// Resolve Mermaid v13 CSS custom properties / CSS Color 5 functions and convert HTML
 /// `<foreignObject>` labels inside `svg_bytes` into standard static SVG elements.
 pub(crate) fn preprocess_svg_foreign_objects(svg_bytes: &[u8]) -> Cow<'_, [u8]> {
