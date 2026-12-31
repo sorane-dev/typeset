@@ -34,6 +34,7 @@ fn page_texts(page: &sorane_typeset::layout::PageFragment) -> Vec<String> {
 
 fn load_test_font() -> Vec<u8> {
     for path in [
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/Users/masanork/Library/Fonts/IBMPlexSansJP-Regular.otf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
