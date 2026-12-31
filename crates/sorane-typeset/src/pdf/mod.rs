@@ -24,6 +24,7 @@ use krilla::{
     Document, SerializeSettings,
     action::{Action, LinkAction},
     annotation::{Annotation, LinkAnnotation, Target},
+    blend::BlendMode as KrillaBlendMode,
     color::{
         Color, cmyk, rgb,
         separation::{self, SeparationColorant, SeparationSpace},
@@ -35,7 +36,7 @@ use krilla::{
     graphic::Graphic,
     icc::ICCProfile,
     image::Image,
-    metadata::{DateTime, Metadata},
+    metadata::{DateTime, Metadata, PageLayout, TextDirection},
     num::NormalizedF32,
     outline::{Outline, OutlineNode},
     page::{NumberingStyle, PageLabel, PageSettings},
@@ -61,7 +62,7 @@ use crate::{
         DrawItem, FragmentTree, HeaderScope, ImageFormat, ImpositionMode, ImpositionOptions,
         OutlineEntry, PageFragment, PathCommand, SemanticTag, TableCellTag, impose_fragment_tree,
     },
-    style::{MarkStyle, OverprintMode, ProcessingStep},
+    style::{BlendMode, MarkStyle, OverprintMode, ProcessingStep},
 };
 
 /// Conversion factor from millimeters to PDF points (`72 / 25.4`).
@@ -253,6 +254,56 @@ pub struct PdfMetadata {
     /// Optional embedded file attachments (`/Names /EmbeddedFiles`, supported in Default, PDF/UA-1, and PDF/A-3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PdfAttachment>,
+    /// Optional initial PDF viewer `/Catalog /PageLayout` (e.g. `TwoPageRight` for cover + spreads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_layout: Option<PdfPageLayout>,
+}
+
+/// Initial PDF viewer page display mode written to `/Catalog /PageLayout` (ISO 32000-1 §7.7.2).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdfPageLayout {
+    /// Display one page at a time (`/SinglePage`).
+    SinglePage,
+    /// Display pages in one continuous scrolling column (`/OneColumn`).
+    OneColumn,
+    /// Display pages in two continuous columns with odd pages on the left (`/TwoColumnLeft`).
+    TwoColumnLeft,
+    /// Display pages in two continuous columns with odd pages on the right (`/TwoColumnRight`).
+    TwoColumnRight,
+    /// Display two pages at a time (spread) with odd pages on the left (`/TwoPageLeft`).
+    TwoPageLeft,
+    /// Display two pages at a time (spread) with odd pages on the right — standard book cover layout (`/TwoPageRight`).
+    TwoPageRight,
+}
+
+impl PdfPageLayout {
+    /// Parse a CLI/JSON page layout name (case-insensitive, `-` / `_` interchangeable).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "single" | "single-page" | "singlepage" => Ok(Self::SinglePage),
+            "one-column" | "onecolumn" | "continuous" => Ok(Self::OneColumn),
+            "two-column-left" | "twocolumnleft" => Ok(Self::TwoColumnLeft),
+            "two-column-right" | "twocolumnright" => Ok(Self::TwoColumnRight),
+            "two-page-left" | "twopageleft" => Ok(Self::TwoPageLeft),
+            "two-page-right" | "twopageright" | "spread" | "book" => Ok(Self::TwoPageRight),
+            other => Err(format!(
+                "unknown PDF page layout {other:?}; expected single-page, one-column, two-column-left, two-column-right, two-page-left, or two-page-right"
+            )),
+        }
+    }
+
+    fn to_krilla(self) -> PageLayout {
+        match self {
+            Self::SinglePage => PageLayout::SinglePage,
+            Self::OneColumn => PageLayout::OneColumn,
+            Self::TwoColumnLeft => PageLayout::TwoColumnLeft,
+            Self::TwoColumnRight => PageLayout::TwoColumnRight,
+            Self::TwoPageLeft => PageLayout::TwoPageLeft,
+            Self::TwoPageRight => PageLayout::TwoPageRight,
+        }
+    }
 }
 
 impl PdfMetadata {
@@ -297,6 +348,7 @@ impl PdfMetadata {
             creator,
             document_id,
             attachments: Vec::new(),
+            page_layout: None,
         }
     }
 
@@ -323,6 +375,9 @@ impl PdfMetadata {
         }
         if self.attachments.is_empty() {
             self.attachments = fallback.attachments.clone();
+        }
+        if self.page_layout.is_none() {
+            self.page_layout = fallback.page_layout;
         }
         self
     }
@@ -381,6 +436,12 @@ impl PdfMetadata {
     /// Append a PDF/A-3 embedded file attachment.
     pub fn with_attachment(mut self, attachment: PdfAttachment) -> Self {
         self.attachments.push(attachment);
+        self
+    }
+
+    /// Set the initial PDF viewer `/Catalog /PageLayout` mode (e.g. `TwoPageRight` for books).
+    pub fn with_page_layout(mut self, layout: PdfPageLayout) -> Self {
+        self.page_layout = Some(layout);
         self
     }
 }
@@ -708,9 +769,12 @@ fn item_draws_content(item: &DrawItem) -> bool {
             rect.w > 0.0 && rect.h > 0.0 && stops.len() >= 2
         }
         DrawItem::ClipPush { .. }
+        | DrawItem::ClipPathPush { .. }
         | DrawItem::ClipPop
         | DrawItem::TransformPush { .. }
         | DrawItem::TransformPop
+        | DrawItem::BlendModePush { .. }
+        | DrawItem::BlendModePop
         | DrawItem::PrepressPush { .. }
         | DrawItem::PrepressPop => false,
     }
@@ -1829,6 +1893,16 @@ pub fn render_pdf_with_prepress(
     {
         meta = meta.document_id(document_id.to_owned());
     }
+    let is_r2l = tree.reading_progression == crate::style::WritingMode::VerticalRl
+        || prepress.imposition.as_ref().is_some_and(|imp| {
+            imp.mode != ImpositionMode::None && imp.binding == crate::layout::BindingSide::Right
+        });
+    if is_r2l {
+        meta = meta.text_direction(TextDirection::RightToLeft);
+    }
+    if let Some(layout) = metadata.page_layout {
+        meta = meta.page_layout(layout.to_krilla());
+    }
     if is_validated {
         // Fixed deterministic date (zero wall-clock dependency) required by PDF/A and PDF/X.
         meta = meta.creation_date(DateTime::new(2026).month(1).day(1));
@@ -2005,6 +2079,55 @@ pub fn render_pdf_with_prepress(
                     gfx_stack.push((false, pushed));
                     continue;
                 }
+                DrawItem::ClipPathPush { commands, even_odd } => {
+                    let mut pushed = false;
+                    if !commands.is_empty() {
+                        let mut pb = PathBuilder::new();
+                        let mut all_finite = true;
+                        for cmd in commands {
+                            match cmd {
+                                PathCommand::MoveTo { x, y } if x.is_finite() && y.is_finite() => {
+                                    pb.move_to(*x, *y);
+                                }
+                                PathCommand::LineTo { x, y } if x.is_finite() && y.is_finite() => {
+                                    pb.line_to(*x, *y);
+                                }
+                                PathCommand::CubicTo {
+                                    cx1,
+                                    cy1,
+                                    cx2,
+                                    cy2,
+                                    x,
+                                    y,
+                                } if cx1.is_finite()
+                                    && cy1.is_finite()
+                                    && cx2.is_finite()
+                                    && cy2.is_finite()
+                                    && x.is_finite()
+                                    && y.is_finite() =>
+                                {
+                                    pb.cubic_to(*cx1, *cy1, *cx2, *cy2, *x, *y);
+                                }
+                                PathCommand::Close => pb.close(),
+                                _ => {
+                                    all_finite = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_finite && let Some(path) = pb.finish() {
+                            let rule = if *even_odd {
+                                FillRule::EvenOdd
+                            } else {
+                                FillRule::NonZero
+                            };
+                            surface.push_clip_path(&path, &rule);
+                            pushed = true;
+                        }
+                    }
+                    gfx_stack.push((false, pushed));
+                    continue;
+                }
                 DrawItem::ClipPop => {
                     if let Some((_, pushed)) = gfx_stack.pop()
                         && pushed
@@ -2027,6 +2150,24 @@ pub fn render_pdf_with_prepress(
                     continue;
                 }
                 DrawItem::TransformPop => {
+                    if let Some((_, pushed)) = gfx_stack.pop()
+                        && pushed
+                    {
+                        surface.pop();
+                    }
+                    continue;
+                }
+                DrawItem::BlendModePush { mode } => {
+                    let pushed = if *mode != BlendMode::Normal {
+                        surface.push_blend_mode(to_krilla_blend_mode(*mode));
+                        true
+                    } else {
+                        false
+                    };
+                    gfx_stack.push((false, pushed));
+                    continue;
+                }
+                DrawItem::BlendModePop => {
                     if let Some((_, pushed)) = gfx_stack.pop()
                         && pushed
                     {
@@ -2733,11 +2874,35 @@ fn draw_item_onto_surface(
             }
         }
         DrawItem::ClipPush { .. }
+        | DrawItem::ClipPathPush { .. }
         | DrawItem::ClipPop
         | DrawItem::TransformPush { .. }
         | DrawItem::TransformPop
+        | DrawItem::BlendModePush { .. }
+        | DrawItem::BlendModePop
         | DrawItem::PrepressPush { .. }
         | DrawItem::PrepressPop => {}
+    }
+}
+
+fn to_krilla_blend_mode(mode: BlendMode) -> KrillaBlendMode {
+    match mode {
+        BlendMode::Normal => KrillaBlendMode::Normal,
+        BlendMode::Multiply => KrillaBlendMode::Multiply,
+        BlendMode::Screen => KrillaBlendMode::Screen,
+        BlendMode::Overlay => KrillaBlendMode::Overlay,
+        BlendMode::Darken => KrillaBlendMode::Darken,
+        BlendMode::Lighten => KrillaBlendMode::Lighten,
+        BlendMode::ColorDodge => KrillaBlendMode::ColorDodge,
+        BlendMode::ColorBurn => KrillaBlendMode::ColorBurn,
+        BlendMode::HardLight => KrillaBlendMode::HardLight,
+        BlendMode::SoftLight => KrillaBlendMode::SoftLight,
+        BlendMode::Difference => KrillaBlendMode::Difference,
+        BlendMode::Exclusion => KrillaBlendMode::Exclusion,
+        BlendMode::Hue => KrillaBlendMode::Hue,
+        BlendMode::Saturation => KrillaBlendMode::Saturation,
+        BlendMode::Color => KrillaBlendMode::Color,
+        BlendMode::Luminosity => KrillaBlendMode::Luminosity,
     }
 }
 
@@ -2949,7 +3114,8 @@ fn build_hierarchical_outline(entries: &[OutlineEntry], page_offsets: &[f32]) ->
     for entry in entries {
         let off = page_offsets.get(entry.page_index).copied().unwrap_or(0.0);
         let dest = XyzDestination::new(entry.page_index, Point::from_xy(off, entry.y_pt + off));
-        let node = OutlineNode::new(entry.title.clone(), dest).with_open(entry.level <= 1);
+        let is_open = entry.open.unwrap_or(entry.level <= 1);
+        let node = OutlineNode::new(entry.title.clone(), dest).with_open(is_open);
         while let Some(&(top_level, _)) = stack.last() {
             if top_level >= entry.level
                 && let Some((_, finished)) = stack.pop()

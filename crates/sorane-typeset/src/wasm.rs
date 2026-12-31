@@ -76,6 +76,8 @@ struct WasmPdfOptionsPayload {
     #[serde(default)]
     document_id: Option<String>,
     #[serde(default)]
+    page_layout: Option<String>,
+    #[serde(default)]
     prepress: Option<PrepressOptions>,
 }
 
@@ -192,6 +194,15 @@ pub fn parse_pdf_options_metadata_and_prepress_json(
     }
     if let Some(d) = payload.document_id {
         meta = meta.with_document_id(d);
+    }
+    if let Some(pl) = payload
+        .page_layout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed_pl = crate::pdf::PdfPageLayout::parse(pl)?;
+        meta = meta.with_page_layout(parsed_pl);
     }
     let prepress = payload.prepress.unwrap_or_default();
     Ok((opts, meta, prepress))

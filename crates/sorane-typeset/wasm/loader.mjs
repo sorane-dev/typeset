@@ -92,6 +92,7 @@ function toPdfOptionsJson(options) {
     const view = toUint8Array(options.cmykProfile, "options.cmykProfile");
     payload.cmyk_profile_base64 = bytesToBase64(view);
   }
+  if (options.pageLayout !== undefined) payload.page_layout = options.pageLayout;
   if (options.prepress !== undefined) payload.prepress = options.prepress;
   return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined;
 }

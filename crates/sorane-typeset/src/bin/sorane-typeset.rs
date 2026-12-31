@@ -117,6 +117,7 @@ CSS, PDF & EPUB options:
       --no-tagged                   Disable Tagged PDF (/StructTreeRoot)
       --no-links                    Disable clickable PDF link annotations
       --pdf-standard default|pdf-a2b|pdf-a3b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1|pdf-a3b-ua1
+      --pdf-page-layout MODE        Initial PDF viewer layout (single-page, one-column, two-page-left, two-page-right, etc.)
       --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4)
       --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4 /OutputIntents
       --marks-style western|japanese
@@ -584,6 +585,13 @@ where
                     return Err("--output-intent-name must not be empty".to_owned());
                 }
                 cfg.pdf.output_intent_name = Some(val);
+            }
+            "--pdf-page-layout" => {
+                let val = next_value(&mut args, "--pdf-page-layout")?;
+                cfg.pdf_metadata.page_layout = Some(
+                    sorane_typeset::pdf::PdfPageLayout::parse(&val)
+                        .map_err(|e| format!("invalid --pdf-page-layout: {e}"))?,
+                );
             }
             "--marks-style" => {
                 let val = next_value(&mut args, "--marks-style")?;

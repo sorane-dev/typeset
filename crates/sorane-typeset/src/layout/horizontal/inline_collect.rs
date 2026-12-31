@@ -50,6 +50,7 @@ pub(super) struct InlineStyleCtx {
     pub(super) decoration_thickness_pt: Option<f32>,
     pub(super) no_wrap: bool,
     pub(super) footnote_seq: Option<usize>,
+    pub(super) text_shadow: Option<String>,
 }
 
 impl Default for InlineStyleCtx {
@@ -80,6 +81,7 @@ impl Default for InlineStyleCtx {
             decoration_thickness_pt: None,
             no_wrap: false,
             footnote_seq: None,
+            text_shadow: None,
         }
     }
 }
@@ -107,6 +109,7 @@ impl InlineStyleCtx {
             word_spacing_pt: style.word_spacing_pt(),
             underline_offset_pt: style.text_underline_offset_pt,
             decoration_thickness_pt: style.text_decoration_thickness_pt,
+            text_shadow: style.text_shadow().map(str::to_owned),
             ..Default::default()
         }
     }
@@ -394,6 +397,14 @@ impl Paginator<'_> {
 
             let overprint = b.style.overprint();
             let processing_step = b.style.processing_step();
+            let text_shadow = (!is_hidden)
+                .then(|| {
+                    b.style
+                        .text_shadow()
+                        .map(str::to_owned)
+                        .or_else(|| ctx.text_shadow.clone())
+                })
+                .flatten();
 
             if is_pre_line && text.contains('\n') {
                 let mut segs = text.split('\n').peekable();
@@ -424,6 +435,7 @@ impl Paginator<'_> {
                             decoration_thickness_pt: ctx.decoration_thickness_pt,
                             overprint,
                             processing_step: processing_step.clone(),
+                            text_shadow: text_shadow.clone(),
                             ..InlineSpan::plain_paint(
                                 seg.to_owned(),
                                 font_size_pt,
@@ -474,6 +486,7 @@ impl Paginator<'_> {
                 decoration_thickness_pt: ctx.decoration_thickness_pt,
                 overprint,
                 processing_step,
+                text_shadow,
                 ..InlineSpan::plain_paint(text, font_size_pt, ctx.bold, ctx.mono, paint)
             });
             return;
@@ -606,6 +619,7 @@ impl Paginator<'_> {
                 .or(ctx.decoration_thickness_pt),
             no_wrap: ctx.no_wrap || b.style.white_space == "nowrap",
             footnote_seq: ctx.footnote_seq,
+            text_shadow: b.style.text_shadow().map(str::to_owned),
         };
 
         if matches!(b.kind, BoxKind::Ruby) {

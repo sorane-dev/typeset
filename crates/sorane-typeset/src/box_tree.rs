@@ -149,6 +149,12 @@ pub struct LogicalBoxTree {
     pub boxes: Vec<LayoutBox>,
     /// Root layout box identifier.
     pub root: BoxId,
+    /// Resolved `::first-letter` styles keyed by [`BoxId`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub first_letter_styles: std::collections::BTreeMap<BoxId, ComputedStyle>,
+    /// Resolved `::first-line` styles keyed by [`BoxId`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub first_line_styles: std::collections::BTreeMap<BoxId, ComputedStyle>,
 }
 
 /// Aggregate box counts for diagnostics and conformance assertions.
@@ -229,6 +235,8 @@ pub fn build_box_tree(dom: &Dom, styled: &StyledTree) -> LogicalBoxTree {
         dom,
         styled,
         boxes: Vec::new(),
+        first_letter_styles: std::collections::BTreeMap::new(),
+        first_line_styles: std::collections::BTreeMap::new(),
     };
     let root_dom = dom
         .body_element()
@@ -252,6 +260,8 @@ pub fn build_box_tree(dom: &Dom, styled: &StyledTree) -> LogicalBoxTree {
     LogicalBoxTree {
         boxes: builder.boxes,
         root,
+        first_letter_styles: builder.first_letter_styles,
+        first_line_styles: builder.first_line_styles,
     }
 }
 
@@ -288,6 +298,8 @@ struct BoxBuilder<'a> {
     dom: &'a Dom,
     styled: &'a StyledTree,
     boxes: Vec<LayoutBox>,
+    first_letter_styles: std::collections::BTreeMap<BoxId, ComputedStyle>,
+    first_line_styles: std::collections::BTreeMap<BoxId, ComputedStyle>,
 }
 
 impl BoxBuilder<'_> {
@@ -573,7 +585,7 @@ impl BoxBuilder<'_> {
                     _ => raw_children,
                 };
 
-                Some(self.alloc(LayoutBox {
+                let box_id = self.alloc(LayoutBox {
                     id: BoxId(0),
                     dom_node: Some(node_id),
                     tag,
@@ -582,7 +594,14 @@ impl BoxBuilder<'_> {
                     kind,
                     style,
                     children,
-                }))
+                });
+                if let Some(ref fl) = pseudo_set.first_letter {
+                    self.first_letter_styles.insert(box_id, fl.clone());
+                }
+                if let Some(ref fline) = pseudo_set.first_line {
+                    self.first_line_styles.insert(box_id, fline.clone());
+                }
+                Some(box_id)
             }
             NodeKind::Document | NodeKind::Doctype { .. } | NodeKind::Comment(_) => None,
         }

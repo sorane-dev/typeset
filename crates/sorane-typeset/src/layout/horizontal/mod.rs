@@ -21,9 +21,9 @@ use inline_collect::InlineStyleCtx;
 use super::{
     MAX_PAGES, Paginator,
     types::{
-        ActiveContainerAxis, ContainerChromeSpec, DrawItem, OutlineEntry, PreparedFootnote, RectPt,
-        SemanticTag, TaggedDrawItem, collect_plain_text, make_box_chrome_items_with_bg,
-        make_rect_item, push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
+        ActiveContainerAxis, ContainerChromeSpec, DrawItem, PreparedFootnote, RectPt, SemanticTag,
+        TaggedDrawItem, collect_plain_text, make_box_chrome_items_with_bg, make_rect_item,
+        push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
         resolve_line_height_mult,
     },
 };
@@ -314,13 +314,7 @@ impl Paginator<'_> {
         self.apply_string_set(b, Some(&plain_title));
 
         let box_top_y = self.current.cursor_y;
-        self.outlines.push(OutlineEntry {
-            level,
-            title: display_title,
-            page_index: self.current.page_number - 1,
-            y_pt: box_top_y,
-            html_id: b.html_id.clone(),
-        });
+        self.record_bookmark_if_needed(b, Some(level), &plain_title, &prefix, &suffix, box_top_y);
 
         let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
         let bg_fill = b
@@ -530,7 +524,7 @@ impl Paginator<'_> {
             .and_then(|l| l.to_pt(fs, 12.0, Some(max_w)))
             .unwrap_or(0.0);
         let first_line_indent_pt = raw_first_indent.max(indent_pt - eff_indent);
-        let mt = b
+        let mut mt = b
             .style
             .margin
             .block_start
@@ -545,7 +539,164 @@ impl Paginator<'_> {
             .unwrap_or(0.0)
             .max(0.0);
 
-        // True L-shaped wraparound when `float: left | right` overlaps the current Y band.
+        let first_line_style = self.tree.first_line_styles.get(&b.id).cloned();
+        let first_letter_style = self.tree.first_letter_styles.get(&b.id).cloned();
+
+        if let Some(ref fl_style) = first_letter_style
+            && let Some((span_idx, start_b, end_b)) = find_first_letter_span(&spans)
+        {
+            let fl_fs = fl_style.font_size_pt.clamp(6.0, 96.0);
+            let raw_prefix = spans[span_idx].text[start_b..end_b].to_owned();
+            let fl_text =
+                crate::style::apply_text_transform(&raw_prefix, fl_style.text_transform());
+            let fl_paint = fl_style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or_else(|| spans[span_idx].effective_paint());
+            let fl_bold = fl_style.font_weight >= 600;
+            let fl_italic = matches!(fl_style.font_style.as_str(), "italic" | "oblique");
+            let mut fl_span =
+                InlineSpan::plain_paint(fl_text, fl_fs, fl_bold, spans[span_idx].mono, fl_paint);
+            fl_span.font_weight = fl_style.font_weight;
+            fl_span.italic = fl_italic;
+            fl_span.font_family = fl_style
+                .font_family
+                .clone()
+                .or_else(|| spans[span_idx].font_family.clone());
+            fl_span.font_features = fl_style.resolved_font_features();
+            fl_span.font_variations = fl_style.font_variation_settings.clone();
+            fl_span.letter_spacing_pt = fl_style.letter_spacing_pt;
+            fl_span.inline_bg = fl_style
+                .background_color
+                .as_deref()
+                .and_then(parse_css_paint_color);
+            fl_span.overprint = fl_style.overprint();
+            fl_span.processing_step = fl_style.processing_step();
+
+            let trailing = spans[span_idx].text[end_b..].to_owned();
+            let is_drop_cap = matches!(
+                fl_style.float,
+                crate::style::FloatValue::Left | crate::style::FloatValue::InlineStart
+            );
+            if is_drop_cap {
+                spans[span_idx].text = trailing;
+                if spans[span_idx].text.is_empty() {
+                    spans.remove(span_idx);
+                }
+                let cap_lines = crate::inline::layout_inline_spans_with_policy_session(
+                    std::slice::from_ref(&fl_span),
+                    max_w,
+                    InlineLayoutOptions {
+                        align: TextAlign::Left,
+                        align_last: crate::style::TextAlignLast::Auto,
+                        line_height_override: Some(1.0),
+                        first_line_indent_pt: 0.0,
+                    },
+                    HorizontalTextPolicy::from(fl_style),
+                    &mut self.shaping.borrow_mut(),
+                );
+                if let Some(cap_line) = cap_lines.first() {
+                    let pad_t = fl_style
+                        .padding
+                        .block_start
+                        .to_pt(fl_fs, 12.0, None)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let pad_b = fl_style
+                        .padding
+                        .block_end
+                        .to_pt(fl_fs, 12.0, None)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let pad_l = fl_style
+                        .padding
+                        .inline_start
+                        .to_pt(fl_fs, 12.0, None)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let pad_r = fl_style
+                        .padding
+                        .inline_end
+                        .to_pt(fl_fs, 12.0, None)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let mr = fl_style
+                        .margin
+                        .inline_end
+                        .to_pt(fl_fs, 12.0, None)
+                        .unwrap_or(4.0)
+                        .max(0.0);
+                    let mb_cap = fl_style
+                        .margin
+                        .block_end
+                        .to_pt(fl_fs, 12.0, None)
+                        .unwrap_or(2.0)
+                        .max(0.0);
+                    let cap_w = cap_line.inline_size_pt + pad_l + pad_r;
+                    let cap_h = (cap_line.ascent_pt + cap_line.descent_pt).max(fl_fs * 0.95)
+                        + pad_t
+                        + pad_b;
+                    if mt > 0.0 && self.current.has_content {
+                        self.current.cursor_y += mt;
+                    }
+                    mt = 0.0;
+                    if cap_h > self.current.remaining_h() && self.current.has_content {
+                        self.advance_column_or_page();
+                    }
+                    let cap_x = self.current.content_x() + eff_indent;
+                    let cap_y = self.current.cursor_y;
+                    if let Some(ref bg) = fl_span.inline_bg {
+                        self.current.items.push(TaggedDrawItem {
+                            tag: SemanticTag::Artifact,
+                            item: make_rect_item(
+                                RectPt {
+                                    x: cap_x,
+                                    y: cap_y,
+                                    w: cap_w,
+                                    h: cap_h,
+                                },
+                                fl_style.border_radius_pt,
+                                Some(bg.clone()),
+                                None,
+                            ),
+                        });
+                    }
+                    let mut cap_no_bg = cap_line.clone();
+                    for r in &mut cap_no_bg.runs {
+                        r.inline_bg = None;
+                    }
+                    let cap_baseline_y = cap_y + pad_t + cap_line.ascent_pt;
+                    for run in &cap_no_bg.runs {
+                        push_decorated_run(
+                            &mut self.current.items,
+                            run,
+                            cap_x + pad_l,
+                            cap_baseline_y,
+                            &tag,
+                        );
+                    }
+                    self.current.has_content = true;
+                    self.current
+                        .inline_floats
+                        .push(super::types::ActiveInlineFloat {
+                            top_y: cap_y,
+                            bottom_y: cap_y + cap_h + mb_cap,
+                            width_pt: cap_w + mr,
+                            is_right: false,
+                        });
+                }
+            } else {
+                spans[span_idx].text = trailing;
+                if spans[span_idx].text.is_empty() {
+                    spans[span_idx] = fl_span;
+                } else {
+                    spans.insert(span_idx, fl_span);
+                }
+            }
+        }
+
+        // True L-shaped wraparound when `float: left | right` (including drop caps) overlaps the current Y band.
         if !self.current.inline_floats.is_empty() {
             let probe_y = if mt > 0.0 && self.current.has_content {
                 self.current.cursor_y + mt
@@ -558,7 +709,7 @@ impl Paginator<'_> {
             {
                 let narrow_w = (max_w - fl_left - fl_right).max(48.0);
                 let policy = HorizontalTextPolicy::from(&b.style);
-                let narrow_lines = crate::inline::layout_inline_spans_with_policy_session(
+                let mut narrow_lines = crate::inline::layout_inline_spans_with_policy_session(
                     &spans,
                     narrow_w,
                     InlineLayoutOptions {
@@ -572,6 +723,13 @@ impl Paginator<'_> {
                 );
                 if narrow_lines.is_empty() {
                     return;
+                }
+                if let Some(ref fline) = first_line_style {
+                    apply_first_line_style(
+                        &mut narrow_lines[0],
+                        fline,
+                        &mut self.shaping.borrow_mut(),
+                    );
                 }
                 if mt > 0.0 && self.current.has_content {
                     self.current.cursor_y += mt;
@@ -658,7 +816,7 @@ impl Paginator<'_> {
             }
         }
 
-        let lines = crate::inline::layout_inline_spans_with_policy_session(
+        let mut lines = crate::inline::layout_inline_spans_with_policy_session(
             &spans,
             max_w,
             InlineLayoutOptions {
@@ -672,6 +830,9 @@ impl Paginator<'_> {
         );
         if lines.is_empty() {
             return;
+        }
+        if let Some(ref fline) = first_line_style {
+            apply_first_line_style(&mut lines[0], fline, &mut self.shaping.borrow_mut());
         }
         if mt > 0.0 && self.current.has_content {
             self.current.cursor_y += mt;
@@ -1545,6 +1706,22 @@ impl Paginator<'_> {
                     });
                 }
             }
+            if let Some(cp_raw) = b.style.clip_path()
+                && let Some((commands, even_odd)) =
+                    super::types::parse_css_clip_path(cp_raw, box_rect, fs)
+            {
+                self.current.items.insert(
+                    item_start_idx,
+                    TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::ClipPathPush { commands, even_odd },
+                    },
+                );
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPop,
+                });
+            }
             if let Some(tf_raw) = b.style.transform()
                 && let Some(matrix) = super::types::parse_css_transform_matrix(
                     tf_raw,
@@ -1563,6 +1740,20 @@ impl Paginator<'_> {
                 self.current.items.push(TaggedDrawItem {
                     tag: SemanticTag::Artifact,
                     item: DrawItem::TransformPop,
+                });
+            }
+            let blend_mode = b.style.mix_blend_mode();
+            if blend_mode != crate::style::BlendMode::Normal {
+                self.current.items.insert(
+                    item_start_idx,
+                    TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::BlendModePush { mode: blend_mode },
+                    },
+                );
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::BlendModePop,
                 });
             }
         }
@@ -1585,22 +1776,34 @@ impl Paginator<'_> {
                 .list_style_type
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("none"));
-        let (marker_w, marker_lines) = if suppress_marker {
-            (0.0_f32, Vec::new())
+        let is_inside = b.style.list_style_position() == crate::style::ListStylePosition::Inside;
+        let bullet_text = if suppress_marker {
+            None
         } else {
-            let bullet = if let Some(ref lst) = b.style.list_style_type {
+            let b_str = if let Some(ref lst) = b.style.list_style_type {
                 self.counter_styles.format_marker(index as i32, Some(lst))
             } else if ordered {
                 format!("{index}. ")
             } else {
                 "•".to_owned()
             };
-            let marker_span = InlineSpan::plain(
-                bullet,
+            Some(b_str)
+        };
+        let marker_paint = b
+            .style
+            .color
+            .as_deref()
+            .and_then(parse_css_paint_color)
+            .unwrap_or(PaintColor::Rgba(ColorRgba::BLACK));
+        let (marker_w, marker_lines) = if is_inside || bullet_text.is_none() {
+            (0.0_f32, Vec::new())
+        } else {
+            let marker_span = InlineSpan::plain_paint(
+                bullet_text.clone().unwrap_or_default(),
                 b.style.font_size_pt.clamp(8.0, 14.0),
                 false,
                 false,
-                ColorRgba::BLACK,
+                marker_paint.clone(),
             );
             let lines = layout_inline_spans(
                 &[marker_span],
@@ -1614,6 +1817,18 @@ impl Paginator<'_> {
             (width, lines)
         };
         let mut spans = Vec::new();
+        if is_inside && let Some(mut b_str) = bullet_text {
+            if !b_str.ends_with(' ') {
+                b_str.push(' ');
+            }
+            spans.push(InlineSpan::plain_paint(
+                b_str,
+                b.style.font_size_pt.clamp(8.0, 14.0),
+                false,
+                false,
+                marker_paint,
+            ));
+        }
         let mut nested_blocks = Vec::new();
         for &cid in &b.children {
             let child = self.tree.get(cid);
@@ -1623,8 +1838,12 @@ impl Paginator<'_> {
                 self.collect_inline_spans(cid, &mut spans, false, false, None, false);
             }
         }
-        let body_indent = indent_pt + marker_w;
-        let nested_indent = if suppress_marker {
+        let body_indent = if is_inside {
+            indent_pt
+        } else {
+            indent_pt + marker_w
+        };
+        let nested_indent = if suppress_marker || is_inside {
             indent_pt + 14.0
         } else {
             body_indent
@@ -1727,4 +1946,133 @@ impl Paginator<'_> {
         }
         self.current.has_content = true;
     }
+}
+
+fn is_first_letter_opening_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | '[' | '{' | '"' | '\'' | '\u{201C}' | '\u{2018}' | '「' | '『' | '（' | '《' | '«'
+    )
+}
+
+fn find_first_letter_span(spans: &[InlineSpan]) -> Option<(usize, usize, usize)> {
+    for (idx, sp) in spans.iter().enumerate() {
+        if sp.inline_math.is_some() || sp.inline_ruby.is_some() || sp.leader_pattern.is_some() {
+            continue;
+        }
+        let mut iter = sp.text.char_indices().peekable();
+        while let Some(&(_, c)) = iter.peek() {
+            if c.is_whitespace() {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let &(start_b, first_c) = iter.peek()?;
+        let mut end_b = start_b + first_c.len_utf8();
+        iter.next();
+        if is_first_letter_opening_punct(first_c) {
+            while let Some(&(pos, c)) = iter.peek() {
+                end_b = pos + c.len_utf8();
+                iter.next();
+                if !is_first_letter_opening_punct(c) {
+                    break;
+                }
+            }
+        }
+        return Some((idx, start_b, end_b));
+    }
+    None
+}
+
+fn apply_first_line_style(
+    line: &mut ShapedLine,
+    fline: &crate::style::ComputedStyle,
+    session: &mut crate::font::ShapingSession<'_>,
+) {
+    let fonts = session.bundle();
+    let fl_paint = fline.color.as_deref().and_then(parse_css_paint_color);
+    let fl_tf = fline.text_transform();
+    let fl_features = fline.resolved_font_features();
+    let fl_bold = fline.font_weight >= 600;
+    let fl_italic = matches!(fline.font_style.as_str(), "italic" | "oblique");
+    let fl_fs = fline.font_size_pt.clamp(6.0, 96.0);
+    let fl_ls = fline.letter_spacing_pt;
+
+    let mut cursor_x = line.runs.first().map_or(0.0, |r| r.inline_offset_pt);
+    for run in &mut line.runs {
+        if run.inline_math.is_some() || run.inline_ruby.is_some() || run.text.is_empty() {
+            run.inline_offset_pt = cursor_x;
+            cursor_x += run.advance_pt;
+            continue;
+        }
+        if let Some(ref p) = fl_paint {
+            run.paint = Some(p.clone());
+            run.color = p.to_rgba_fallback();
+        }
+        let next_text = if fl_tf != crate::style::TextTransform::None {
+            crate::style::apply_text_transform(&run.text, fl_tf)
+        } else {
+            run.text.clone()
+        };
+        let first_ch = next_text
+            .chars()
+            .find(|c| !c.is_whitespace())
+            .unwrap_or('A');
+        let next_font = fonts
+            .select_font_for_char_family(
+                first_ch,
+                fline.font_family.as_deref(),
+                fl_bold,
+                fl_italic,
+                false,
+            )
+            .unwrap_or(run.font_id);
+        let next_features = if !fl_features.is_empty() {
+            fl_features.clone()
+        } else {
+            run.font_features.clone()
+        };
+        let next_ls = if fl_ls.abs() > 0.001 {
+            fl_ls
+        } else {
+            run.letter_spacing_pt
+        };
+        let needs_reshape = next_text != run.text
+            || next_font != run.font_id
+            || (fl_fs - run.font_size_pt).abs() > 0.05
+            || next_features != run.font_features
+            || (next_ls - run.letter_spacing_pt).abs() > 0.001;
+        run.inline_offset_pt = cursor_x;
+        if needs_reshape {
+            run.text = next_text;
+            run.font_id = next_font;
+            run.font_size_pt = fl_fs;
+            run.font_features = next_features;
+            run.letter_spacing_pt = next_ls;
+            let is_rtl = run.bidi_level % 2 == 1;
+            let mut shaped = session.shape_run_full(
+                run.font_id,
+                &run.text,
+                run.font_size_pt,
+                is_rtl,
+                &run.font_features,
+                &run.font_variations,
+                run.lang.as_deref(),
+            );
+            if next_ls.abs() > 0.001 {
+                let mut adv = shaped.advance_pt;
+                for g in &mut shaped.glyphs {
+                    let n = (g.x_advance_pt + next_ls).max(0.0);
+                    adv += n - g.x_advance_pt;
+                    g.x_advance_pt = n;
+                }
+                shaped.advance_pt = adv.max(0.0);
+            }
+            run.advance_pt = shaped.advance_pt;
+            run.glyphs = shaped.glyphs;
+        }
+        cursor_x += run.advance_pt;
+    }
+    line.inline_size_pt = cursor_x;
 }

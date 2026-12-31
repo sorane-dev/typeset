@@ -376,10 +376,28 @@ impl Paginator<'_> {
         let x = self.current.content_x() + indent_pt + x_off;
         let y = self.current.cursor_y;
         if style.visibility() == crate::style::Visibility::Visible {
+            let fs = style.font_size_pt.clamp(6.0, 48.0);
             let frame = RectPt { x, y, w, h };
             let radius_pt = Self::effective_replaced_radius(style);
             let (draw_rect, fit_clips) = Self::compute_replaced_draw_rect(style, frame, iw, ih);
             let needs_clip = fit_clips || radius_pt > 0.05;
+            let clip_path = style
+                .clip_path()
+                .and_then(|raw| crate::layout::types::parse_css_clip_path(raw, frame, fs));
+            let blend_mode = style.mix_blend_mode();
+            let has_blend = blend_mode != crate::style::BlendMode::Normal;
+            if has_blend {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::BlendModePush { mode: blend_mode },
+                });
+            }
+            if let Some((commands, even_odd)) = clip_path.clone() {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPathPush { commands, even_odd },
+                });
+            }
             if needs_clip {
                 self.current.items.push(TaggedDrawItem {
                     tag: SemanticTag::Artifact,
@@ -402,6 +420,18 @@ impl Paginator<'_> {
                 self.current.items.push(TaggedDrawItem {
                     tag: SemanticTag::Artifact,
                     item: DrawItem::ClipPop,
+                });
+            }
+            if clip_path.is_some() {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPop,
+                });
+            }
+            if has_blend {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::BlendModePop,
                 });
             }
         }
@@ -437,10 +467,28 @@ impl Paginator<'_> {
         let x = self.current.content_x() + indent_pt + x_off;
         let y = self.current.cursor_y;
         if style.visibility() == crate::style::Visibility::Visible {
+            let fs = style.font_size_pt.clamp(6.0, 48.0);
             let frame = RectPt { x, y, w, h };
             let radius_pt = Self::effective_replaced_radius(style);
             let (draw_rect, fit_clips) = Self::compute_replaced_draw_rect(style, frame, iw, ih);
             let needs_clip = fit_clips || radius_pt > 0.05;
+            let clip_path = style
+                .clip_path()
+                .and_then(|raw| crate::layout::types::parse_css_clip_path(raw, frame, fs));
+            let blend_mode = style.mix_blend_mode();
+            let has_blend = blend_mode != crate::style::BlendMode::Normal;
+            if has_blend {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::BlendModePush { mode: blend_mode },
+                });
+            }
+            if let Some((commands, even_odd)) = clip_path.clone() {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPathPush { commands, even_odd },
+                });
+            }
             if needs_clip {
                 self.current.items.push(TaggedDrawItem {
                     tag: SemanticTag::Artifact,
@@ -464,6 +512,18 @@ impl Paginator<'_> {
                 self.current.items.push(TaggedDrawItem {
                     tag: SemanticTag::Artifact,
                     item: DrawItem::ClipPop,
+                });
+            }
+            if clip_path.is_some() {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPop,
+                });
+            }
+            if has_blend {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::BlendModePop,
                 });
             }
         }

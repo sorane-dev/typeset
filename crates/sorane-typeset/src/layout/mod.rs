@@ -768,6 +768,29 @@ impl<'a> Paginator<'a> {
         (self.current.content_w() - self.right_inset_pt).max(48.0)
     }
 
+    /// Resolve effective multi-column count (`2..=6`) from `column-count` and/or `column-width`
+    /// per CSS Multi-column Layout Level 1 §3.4. Returns `None` when already inside columns or single-column.
+    pub(super) fn resolve_effective_column_count(
+        &self,
+        style: &crate::style::ComputedStyle,
+    ) -> Option<u8> {
+        if self.current.col_count > 1 {
+            return None;
+        }
+        let gap = style.column_gap_pt.unwrap_or(18.0).max(0.0);
+        let avail_w = self.current.page_content_w();
+        let from_width = style
+            .column_width_pt()
+            .map(|cw| (((avail_w + gap) / (cw + gap)).floor().clamp(1.0, 6.0)) as u8);
+        let cols = match (style.column_count, from_width) {
+            (Some(cc), Some(fw)) => cc.min(fw),
+            (Some(cc), None) => cc,
+            (None, Some(fw)) => fw,
+            (None, None) => return None,
+        };
+        (cols >= 2).then_some(cols.min(6))
+    }
+
     fn set_anchor(&mut self, id: String, target: AnchorTarget, overwrite: bool) {
         if !overwrite && self.anchors.contains_key(&id) {
             return;
@@ -1878,12 +1901,8 @@ impl<'a> Paginator<'a> {
             return;
         }
 
-        let enter_cols = b
-            .style
-            .column_count
-            .filter(|&c| c >= 2 && self.current.col_count == 1);
+        let enter_cols = self.resolve_effective_column_count(&b.style);
         if let Some(cols) = enter_cols {
-            let cols = cols.min(6);
             self.current.col_count = cols;
             self.current.col_gap_pt = b.style.column_gap_pt.unwrap_or(18.0);
             self.current.col_rule = b.style.column_rule.as_deref().and_then(parse_column_rule);
@@ -2566,9 +2585,154 @@ impl<'a> Paginator<'a> {
         }
     }
 
+    pub(super) fn eval_bookmark_label(
+        &self,
+        b: &LayoutBox,
+        raw_expr: &str,
+        plain_text: &str,
+        prefix: &str,
+        suffix: &str,
+    ) -> String {
+        let mut out = String::new();
+        let bytes = raw_expr.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let ch = bytes[i] as char;
+            if ch == '"' || ch == '\'' {
+                let quote = ch;
+                i += 1;
+                let mut lit = String::new();
+                while i < bytes.len() {
+                    let c = raw_expr[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if c == '\\' && i < bytes.len() {
+                        let esc = raw_expr[i..].chars().next().unwrap();
+                        i += esc.len_utf8();
+                        lit.push(esc);
+                    } else if c == quote {
+                        break;
+                    } else {
+                        lit.push(c);
+                    }
+                }
+                out.push_str(&lit);
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' {
+                i += 1;
+            }
+            let ident = raw_expr[start..i].trim().to_ascii_lowercase();
+            if i < bytes.len() && bytes[i] == b'(' {
+                let open = i;
+                let mut depth = 0usize;
+                let mut close = None;
+                for (off, c) in raw_expr[open..].char_indices() {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close = Some(open + off);
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = close else {
+                    break;
+                };
+                let arg = raw_expr[open + 1..end].trim();
+                i = end + 1;
+                match ident.as_str() {
+                    "content" => match arg.to_ascii_lowercase().as_str() {
+                        "" | "text" => out.push_str(plain_text),
+                        "before" => out.push_str(prefix),
+                        "after" => out.push_str(suffix),
+                        "first-letter" => {
+                            if let Some(first_ch) = plain_text.chars().next() {
+                                out.push(first_ch);
+                            }
+                        }
+                        _ => out.push_str(plain_text),
+                    },
+                    "attr" => {
+                        let attr_name = arg.trim_matches('"').trim_matches('\'');
+                        if let Some(nid) = b.dom_node
+                            && let Some(val) = self.doc.dom.attr(nid, attr_name)
+                        {
+                            out.push_str(val);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.trim().to_owned()
+    }
+
+    pub(super) fn record_bookmark_if_needed(
+        &mut self,
+        b: &LayoutBox,
+        default_level: Option<u8>,
+        plain_title: &str,
+        prefix: &str,
+        suffix: &str,
+        y_pt: f32,
+    ) {
+        let level = match b.style.bookmark_level() {
+            Some(crate::style::BookmarkLevel::None) => return,
+            Some(crate::style::BookmarkLevel::Level(lvl)) => lvl,
+            None => match default_level {
+                Some(lvl) => lvl,
+                None => return,
+            },
+        };
+        let title = if let Some(label_expr) = b.style.bookmark_label() {
+            self.eval_bookmark_label(b, label_expr, plain_title, prefix, suffix)
+        } else {
+            format!("{prefix}{plain_title}{suffix}").trim().to_owned()
+        };
+        if title.is_empty() {
+            return;
+        }
+        let open = b.style.bookmark_state().map(|st| match st {
+            crate::style::BookmarkState::Open => true,
+            crate::style::BookmarkState::Closed => false,
+        });
+        self.outlines.push(OutlineEntry {
+            level,
+            title,
+            page_index: self.current.page_number - 1,
+            y_pt,
+            html_id: b.html_id.clone(),
+            open,
+        });
+    }
+
     fn layout_box_with_counters(&mut self, b: &LayoutBox, indent_pt: f32) {
         self.record_anchor(b);
         self.record_index_marker(b);
+        if matches!(
+            b.style.bookmark_level(),
+            Some(crate::style::BookmarkLevel::Level(_))
+        ) && !matches!(
+            b.tag.as_deref(),
+            Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        ) {
+            let plain = types::collect_plain_text(self.tree, b.id).trim().to_owned();
+            let y_pt = if self.doc.reading_progression.is_vertical() {
+                self.current.vertical_top()
+            } else {
+                self.current.cursor_y
+            };
+            self.record_bookmark_if_needed(b, None, &plain, "", "", y_pt);
+        }
 
         // Handle explicit column break (`break-before: column`, e.g. `<hr class="sorane-columnbreak">`).
         if b.style.break_before == BreakValue::Column {
@@ -2847,11 +3011,7 @@ impl<'a> Paginator<'a> {
                 }
                 "ul" | "ol" => {
                     let ordered = tag == "ol";
-                    let enter_cols = b
-                        .style
-                        .column_count
-                        .filter(|&c| c >= 2 && self.current.col_count == 1)
-                        .map(|c| c.min(6));
+                    let enter_cols = self.resolve_effective_column_count(&b.style);
                     if let Some(cols) = enter_cols {
                         self.current.col_count = cols;
                         self.current.col_gap_pt = b.style.column_gap_pt.unwrap_or(18.0);
@@ -2974,12 +3134,8 @@ impl<'a> Paginator<'a> {
                                 false,
                             );
                         } else {
-                            let enter_cols = b
-                                .style
-                                .column_count
-                                .filter(|&c| c >= 2 && self.current.col_count == 1);
+                            let enter_cols = self.resolve_effective_column_count(&b.style);
                             if let Some(cols) = enter_cols {
-                                let cols = cols.min(6);
                                 let gap = b.style.column_gap_pt.unwrap_or(18.0);
                                 let rule =
                                     b.style.column_rule.as_deref().and_then(parse_column_rule);
@@ -3000,6 +3156,8 @@ impl<'a> Paginator<'a> {
                                 || b.style.background_image.is_some()
                                 || b.style.box_shadow().is_some()
                                 || b.style.transform().is_some()
+                                || b.style.clip_path().is_some()
+                                || b.style.mix_blend_mode() != crate::style::BlendMode::Normal
                                 || b.style.overflow() != crate::style::Overflow::Visible
                                 || b.style.border_radius_pt > 0.0
                                 || b.style.border_width.block_start > 0.0
@@ -3520,20 +3678,33 @@ impl<'a> Paginator<'a> {
         } else {
             self.current.cursor_y
         };
+        let abs_rect = RectPt {
+            x: abs_x,
+            y: abs_y,
+            w: box_w,
+            h: box_h,
+        };
         apply_opacity_to_draw_items(&mut items, b.style.opacity());
         shift_draw_items_xy(&mut items, abs_x, abs_y);
-        if let Some(tf_raw) = b.style.transform()
-            && let Some(matrix) = parse_css_transform_matrix(
-                tf_raw,
-                b.style.transform_origin(),
-                RectPt {
-                    x: abs_x,
-                    y: abs_y,
-                    w: box_w,
-                    h: box_h,
+        if let Some(cp_raw) = b.style.clip_path()
+            && let Some((commands, even_odd)) = types::parse_css_clip_path(cp_raw, abs_rect, fs)
+            && !items.is_empty()
+        {
+            items.insert(
+                0,
+                TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::ClipPathPush { commands, even_odd },
                 },
-                fs,
-            )
+            );
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::ClipPop,
+            });
+        }
+        if let Some(tf_raw) = b.style.transform()
+            && let Some(matrix) =
+                parse_css_transform_matrix(tf_raw, b.style.transform_origin(), abs_rect, fs)
             && !items.is_empty()
         {
             items.insert(
@@ -3546,6 +3717,20 @@ impl<'a> Paginator<'a> {
             items.push(TaggedDrawItem {
                 tag: SemanticTag::Artifact,
                 item: DrawItem::TransformPop,
+            });
+        }
+        let blend_mode = b.style.mix_blend_mode();
+        if blend_mode != crate::style::BlendMode::Normal && !items.is_empty() {
+            items.insert(
+                0,
+                TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::BlendModePush { mode: blend_mode },
+                },
+            );
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::BlendModePop,
             });
         }
         if b.style.z_index().is_some_and(|z| z < 0) {
@@ -4140,6 +4325,7 @@ impl<'a> Paginator<'a> {
                 anchors: self.anchors,
                 convergence: ConvergenceInfo::default(),
                 index_entries: self.collected_index_entries,
+                reading_progression: self.doc.reading_progression,
             },
             used_forward_refs,
             collected_anchor_texts,
