@@ -108,6 +108,9 @@ pub struct InlineSpan {
     /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_step: Option<ProcessingStep>,
+    /// Optional CSS `text-shadow` declaration applied behind the foreground glyphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_shadow: Option<String>,
 }
 
 impl InlineSpan {
@@ -156,6 +159,7 @@ impl InlineSpan {
             secondary_ruby: None,
             overprint: OverprintMode::Auto,
             processing_step: None,
+            text_shadow: None,
         }
     }
 
@@ -205,6 +209,7 @@ impl InlineSpan {
             secondary_ruby: None,
             overprint: OverprintMode::Auto,
             processing_step: None,
+            text_shadow: None,
         }
     }
 
@@ -276,6 +281,9 @@ pub struct PositionedRun {
     /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_step: Option<ProcessingStep>,
+    /// Optional CSS `text-shadow` declaration applied behind the foreground glyphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_shadow: Option<String>,
 }
 
 impl PositionedRun {
@@ -916,6 +924,7 @@ impl PendingLine {
             inline_ruby: None,
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
+            text_shadow: span.text_shadow.clone(),
         });
         self.cursor_x += adv;
     }
@@ -968,6 +977,7 @@ impl PendingLine {
             inline_ruby: None,
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
+            text_shadow: None,
         });
         self.cursor_x += adv;
     }
@@ -1020,6 +1030,7 @@ impl PendingLine {
             inline_ruby: Some(ruby),
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
+            text_shadow: None,
         });
         self.cursor_x += adv;
     }
@@ -1071,6 +1082,7 @@ impl PendingLine {
                 && last.line_through == run.line_through
                 && last.inline_bg == run.inline_bg
                 && last.inline_border == run.inline_border
+                && last.text_shadow == run.text_shadow
             {
                 last.text.push_str(&run.text);
             } else {
@@ -1269,6 +1281,7 @@ fn layout_leader_spans(
             inline_ruby: None,
             overprint: leader_span.overprint,
             processing_step: leader_span.processing_step.clone(),
+            text_shadow: None,
         });
     }
 

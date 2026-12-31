@@ -179,6 +179,8 @@ struct SelectorIndex<'a> {
     after: RuleBucket<'a>,
     footnote_call: RuleBucket<'a>,
     footnote_marker: RuleBucket<'a>,
+    first_letter: RuleBucket<'a>,
+    first_line: RuleBucket<'a>,
     author_layer_len: usize,
     author_rule_len: usize,
 }
@@ -191,6 +193,8 @@ impl<'a> SelectorIndex<'a> {
             after: RuleBucket::default(),
             footnote_call: RuleBucket::default(),
             footnote_marker: RuleBucket::default(),
+            first_letter: RuleBucket::default(),
+            first_line: RuleBucket::default(),
             author_layer_len: author.layer_order.len(),
             author_rule_len: author.style_rules.len(),
         };
@@ -228,7 +232,9 @@ impl<'a> SelectorIndex<'a> {
             Some(PseudoElement::After) => self.after.insert(item),
             Some(PseudoElement::FootnoteCall) => self.footnote_call.insert(item),
             Some(PseudoElement::FootnoteMarker) => self.footnote_marker.insert(item),
-            _ => {}
+            Some(PseudoElement::FirstLetter) => self.first_letter.insert(item),
+            Some(PseudoElement::FirstLine) => self.first_line.insert(item),
+            Some(PseudoElement::Marker) => {}
         }
     }
 
@@ -239,7 +245,9 @@ impl<'a> SelectorIndex<'a> {
             Some(PseudoElement::After) => Some(&self.after),
             Some(PseudoElement::FootnoteCall) => Some(&self.footnote_call),
             Some(PseudoElement::FootnoteMarker) => Some(&self.footnote_marker),
-            _ => None,
+            Some(PseudoElement::FirstLetter) => Some(&self.first_letter),
+            Some(PseudoElement::FirstLine) => Some(&self.first_line),
+            Some(PseudoElement::Marker) => None,
         }
     }
 }
@@ -305,6 +313,22 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
                     next_root_fs,
                     &index,
                     PseudoElement::FootnoteMarker,
+                ),
+                first_letter: resolve_pseudo_if_matched(
+                    dom,
+                    node_id,
+                    &style,
+                    next_root_fs,
+                    &index,
+                    PseudoElement::FirstLetter,
+                ),
+                first_line: resolve_pseudo_if_matched(
+                    dom,
+                    node_id,
+                    &style,
+                    next_root_fs,
+                    &index,
+                    PseudoElement::FirstLine,
                 ),
             };
 
@@ -1303,6 +1327,96 @@ fn apply_property(
                 );
             }
         }
+        "bookmark-level" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "none" {
+                style.custom_properties.insert(
+                    "--sorane-local-bookmark-level".to_owned(),
+                    "none".to_owned(),
+                );
+            } else if let Ok(lvl) = lower.parse::<u8>()
+                && (1..=6).contains(&lvl)
+            {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-bookmark-level".to_owned(), lvl.to_string());
+            }
+        }
+        "bookmark-label" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                style
+                    .custom_properties
+                    .remove("--sorane-local-bookmark-label");
+            } else if !trimmed.is_empty() {
+                style.custom_properties.insert(
+                    "--sorane-local-bookmark-label".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
+        }
+        "bookmark-state" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "open" | "closed") {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-bookmark-state".to_owned(), lower);
+            }
+        }
+        "list-style-position" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "inside" | "outside") {
+                style
+                    .custom_properties
+                    .insert("--sorane-list-style-position".to_owned(), lower);
+            }
+        }
+        "column-width" => {
+            if trimmed.eq_ignore_ascii_case("auto") {
+                style
+                    .custom_properties
+                    .remove("--sorane-local-column-width-pt");
+            } else if let Some(pt) = parse_length_or_math(trimmed, fs, root_fs)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+                .filter(|v| v.is_finite() && *v >= 24.0)
+            {
+                style.custom_properties.insert(
+                    "--sorane-local-column-width-pt".to_owned(),
+                    format!("{pt:.4}"),
+                );
+            }
+        }
+        "mix-blend-mode" => {
+            if let Some(bm) = super::types::BlendMode::parse_css(trimmed) {
+                if bm == super::types::BlendMode::Normal {
+                    style
+                        .custom_properties
+                        .remove("--sorane-local-mix-blend-mode");
+                } else {
+                    style.custom_properties.insert(
+                        "--sorane-local-mix-blend-mode".to_owned(),
+                        trimmed.to_ascii_lowercase(),
+                    );
+                }
+            }
+        }
+        "clip-path" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                style.custom_properties.remove("--sorane-local-clip-path");
+            } else if !trimmed.is_empty() {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-clip-path".to_owned(), trimmed.to_owned());
+            }
+        }
+        "text-shadow" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                style.custom_properties.remove("--sorane-text-shadow");
+            } else if !trimmed.is_empty() {
+                style
+                    .custom_properties
+                    .insert("--sorane-text-shadow".to_owned(), trimmed.to_owned());
+            }
+        }
         "color" => style.color = Some(trimmed.to_owned()),
 
         // Logical & physical sizing normalized to logical axes using resolved `wm`
@@ -1959,9 +2073,13 @@ fn apply_property(
         "list-style" | "list-style-type" => {
             let mut found_none = false;
             let mut found_type: Option<String> = None;
+            let mut found_pos: Option<String> = None;
             for tok in trimmed.split_whitespace() {
                 let lower = tok.to_ascii_lowercase();
                 if matches!(lower.as_str(), "inside" | "outside") {
+                    if name == "list-style" {
+                        found_pos = Some(lower);
+                    }
                     continue;
                 }
                 if lower == "none" {
@@ -1975,6 +2093,12 @@ fn apply_property(
             }
             style.list_style_none = found_none;
             style.list_style_type = found_type;
+            if name == "list-style" {
+                style.custom_properties.insert(
+                    "--sorane-list-style-position".to_owned(),
+                    found_pos.unwrap_or_else(|| "outside".to_owned()),
+                );
+            }
         }
         "content" => {
             style.content = parse_content_value(trimmed);

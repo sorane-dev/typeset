@@ -1509,6 +1509,88 @@ impl ComputedStyle {
             .filter(|s| !s.trim().is_empty())
     }
 
+    /// Return the resolved CSS GCPM `bookmark-level` (`none` or `1..=6`), if explicitly declared.
+    pub fn bookmark_level(&self) -> Option<BookmarkLevel> {
+        let raw = self
+            .custom_properties
+            .get("--sorane-local-bookmark-level")?
+            .trim();
+        if raw.eq_ignore_ascii_case("none") {
+            return Some(BookmarkLevel::None);
+        }
+        raw.parse::<u8>()
+            .ok()
+            .filter(|&n| (1..=6).contains(&n))
+            .map(BookmarkLevel::Level)
+    }
+
+    /// Return the resolved CSS GCPM `bookmark-label` expression, if explicitly declared.
+    pub fn bookmark_label(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-bookmark-label")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// Return the resolved CSS GCPM `bookmark-state` (`open` or `closed`), if explicitly declared.
+    pub fn bookmark_state(&self) -> Option<BookmarkState> {
+        match self
+            .custom_properties
+            .get("--sorane-local-bookmark-state")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("open") => Some(BookmarkState::Open),
+            Some("closed") => Some(BookmarkState::Closed),
+            _ => None,
+        }
+    }
+
+    /// Return the resolved CSS `list-style-position` (`outside` or `inside`, inherited).
+    pub fn list_style_position(&self) -> ListStylePosition {
+        match self
+            .custom_properties
+            .get("--sorane-list-style-position")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("inside") => ListStylePosition::Inside,
+            _ => ListStylePosition::Outside,
+        }
+    }
+
+    /// Return the resolved CSS `column-width` in points (`pt`), if explicitly specified.
+    pub fn column_width_pt(&self) -> Option<f32> {
+        self.custom_properties
+            .get("--sorane-local-column-width-pt")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 24.0)
+    }
+
+    /// Return the resolved CSS Compositing `mix-blend-mode` (default `BlendMode::Normal`).
+    pub fn mix_blend_mode(&self) -> BlendMode {
+        self.custom_properties
+            .get("--sorane-local-mix-blend-mode")
+            .and_then(|s| BlendMode::parse_css(s))
+            .unwrap_or(BlendMode::Normal)
+    }
+
+    /// Return the raw resolved CSS `clip-path` basic shape expression, if active.
+    pub fn clip_path(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-clip-path")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+    }
+
+    /// Return the raw resolved CSS `text-shadow` declaration value (inherited), if active.
+    pub fn text_shadow(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-text-shadow")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+    }
+
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
         if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
@@ -1679,6 +1761,107 @@ pub enum Overflow {
     Clip,
 }
 
+/// CSS GCPM Level 3 `bookmark-level` value.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BookmarkLevel {
+    /// Suppress PDF outline/bookmark generation for this element (even on `h1`–`h6`).
+    None,
+    /// Generate a PDF outline/bookmark at hierarchical level `1..=6`.
+    Level(u8),
+}
+
+/// CSS GCPM Level 3 `bookmark-state` initial expansion state.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BookmarkState {
+    /// Display child bookmarks expanded initially.
+    Open,
+    /// Display child bookmarks collapsed initially.
+    Closed,
+}
+
+/// CSS Lists Level 3 `list-style-position` marker placement.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ListStylePosition {
+    /// Place marker outside the principal list-item block box (default).
+    #[default]
+    Outside,
+    /// Flow marker inline at the start of the list item's first line.
+    Inside,
+}
+
+/// CSS Compositing and Blending Level 1 `mix-blend-mode` (PDF `/BM`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlendMode {
+    /// Default source-over compositing (`/Normal`).
+    #[default]
+    Normal,
+    /// Multiply ink/color channels (`/Multiply`).
+    Multiply,
+    /// Screen blend (`/Screen`).
+    Screen,
+    /// Overlay blend (`/Overlay`).
+    Overlay,
+    /// Darken blend (`/Darken`).
+    Darken,
+    /// Lighten blend (`/Lighten`).
+    Lighten,
+    /// Color dodge (`/ColorDodge`).
+    ColorDodge,
+    /// Color burn (`/ColorBurn`).
+    ColorBurn,
+    /// Hard light (`/HardLight`).
+    HardLight,
+    /// Soft light (`/SoftLight`).
+    SoftLight,
+    /// Difference (`/Difference`).
+    Difference,
+    /// Exclusion (`/Exclusion`).
+    Exclusion,
+    /// Hue (`/Hue`).
+    Hue,
+    /// Saturation (`/Saturation`).
+    Saturation,
+    /// Color (`/Color`).
+    Color,
+    /// Luminosity (`/Luminosity`).
+    Luminosity,
+}
+
+impl BlendMode {
+    /// Parse a CSS `mix-blend-mode` keyword (case-insensitive).
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "normal" => Some(Self::Normal),
+            "multiply" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            "overlay" => Some(Self::Overlay),
+            "darken" => Some(Self::Darken),
+            "lighten" => Some(Self::Lighten),
+            "color-dodge" => Some(Self::ColorDodge),
+            "color-burn" => Some(Self::ColorBurn),
+            "hard-light" => Some(Self::HardLight),
+            "soft-light" => Some(Self::SoftLight),
+            "difference" => Some(Self::Difference),
+            "exclusion" => Some(Self::Exclusion),
+            "hue" => Some(Self::Hue),
+            "saturation" => Some(Self::Saturation),
+            "color" => Some(Self::Color),
+            "luminosity" => Some(Self::Luminosity),
+            _ => None,
+        }
+    }
+
+    /// Return `true` when this is the default `Normal` blend mode.
+    pub fn is_normal(self) -> bool {
+        self == Self::Normal
+    }
+}
+
 /// Apply CSS `text-transform` to a text slice.
 pub(crate) fn apply_text_transform(text: &str, tf: TextTransform) -> String {
     match tf {
@@ -1732,6 +1915,12 @@ pub struct PseudoStyles {
     pub footnote_call: Option<ComputedStyle>,
     /// `::footnote-marker`
     pub footnote_marker: Option<ComputedStyle>,
+    /// `::first-letter` (editorial drop caps / initial caps)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_letter: Option<ComputedStyle>,
+    /// `::first-line` (opening-line typographic emphasis)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<ComputedStyle>,
 }
 
 /// Computed styles for every node in a [`crate::dom::Dom`] arena.

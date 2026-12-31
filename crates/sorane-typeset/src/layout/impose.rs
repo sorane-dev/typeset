@@ -492,5 +492,6 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
         anchors,
         convergence: tree.convergence,
         index_entries: tree.index_entries.clone(),
+        reading_progression: tree.reading_progression,
     }
 }

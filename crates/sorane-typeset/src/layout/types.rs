@@ -308,7 +308,16 @@ pub enum DrawItem {
         /// Uniform corner radius (`pt`), clamped to `min(w, h) / 2`.
         radius_pt: f32,
     },
-    /// Pop the most recently pushed [`DrawItem::ClipPush`] clipping path.
+    /// Push an arbitrary vector clipping path (`clip-path: inset()/circle()/ellipse()/polygon()`)
+    /// onto the PDF graphics state stack; popped by [`DrawItem::ClipPop`].
+    ClipPathPush {
+        /// Ordered vector path commands in page coordinates (`pt`).
+        commands: Vec<PathCommand>,
+        /// When `true`, clip with even-odd winding rule; otherwise non-zero winding rule.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        even_odd: bool,
+    },
+    /// Pop the most recently pushed [`DrawItem::ClipPush`] or [`DrawItem::ClipPathPush`] clipping path.
     ClipPop,
     /// Push a 2D affine transform `[sx, ky, kx, sy, tx, ty]` onto the PDF graphics state stack.
     TransformPush {
@@ -317,6 +326,13 @@ pub enum DrawItem {
     },
     /// Pop the most recently pushed [`DrawItem::TransformPush`] affine transform.
     TransformPop,
+    /// Push a CSS `mix-blend-mode` PDF graphics state (`/ExtGState /BM`) onto the graphics state stack.
+    BlendModePush {
+        /// Compositing blend mode applied until matching [`DrawItem::BlendModePop`].
+        mode: crate::style::BlendMode,
+    },
+    /// Pop the most recently pushed [`DrawItem::BlendModePush`] blend mode.
+    BlendModePop,
     /// Push a commercial prepress overprint and/or ISO 19593-1 processing-step layer scope.
     PrepressPush {
         /// Effective overprint mode for subsequent draw items until matching [`DrawItem::PrepressPop`].
@@ -371,6 +387,9 @@ pub struct OutlineEntry {
     pub y_pt: f32,
     /// Optional HTML anchor `id`.
     pub html_id: Option<String>,
+    /// Optional explicit initial PDF bookmark expansion state (`bookmark-state: open | closed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
 }
 
 /// Recorded anchor target location for cross-references and `target-counter()`.
@@ -460,6 +479,14 @@ pub struct FragmentTree {
     /// Collected back-of-book index entries recorded from `data-index` / `data-index-term`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub index_entries: Vec<IndexEntry>,
+    /// Document-level writing mode / reading progression (`HorizontalTb`, `VerticalRl`, `VerticalLr`),
+    /// used by the PDF backend to emit `/ViewerPreferences << /Direction /R2L >>` for Japanese vertical books.
+    #[serde(default, skip_serializing_if = "is_horizontal_tb")]
+    pub reading_progression: crate::style::WritingMode,
+}
+
+fn is_horizontal_tb(wm: &crate::style::WritingMode) -> bool {
+    *wm == crate::style::WritingMode::HorizontalTb
 }
 
 /// One missing glyph (`.notdef`, `glyph_id == 0`) detected during preflight audit.
@@ -794,6 +821,8 @@ pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32
             }
             DrawItem::ClipPop
             | DrawItem::TransformPop
+            | DrawItem::BlendModePush { .. }
+            | DrawItem::BlendModePop
             | DrawItem::PrepressPush { .. }
             | DrawItem::PrepressPop => {}
             DrawItem::Line { x1, y1, x2, y2, .. } => {
@@ -802,7 +831,7 @@ pub(super) fn shift_draw_items_xy(items: &mut [TaggedDrawItem], dx: f32, dy: f32
                 *x2 += dx;
                 *y2 += dy;
             }
-            DrawItem::Path { commands, .. } => {
+            DrawItem::Path { commands, .. } | DrawItem::ClipPathPush { commands, .. } => {
                 for cmd in commands {
                     match cmd {
                         PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => {
@@ -882,9 +911,12 @@ pub(super) fn apply_opacity_to_draw_items(items: &mut [TaggedDrawItem], opacity:
             DrawItem::Svg { .. }
             | DrawItem::RasterImage { .. }
             | DrawItem::ClipPush { .. }
+            | DrawItem::ClipPathPush { .. }
             | DrawItem::ClipPop
             | DrawItem::TransformPush { .. }
             | DrawItem::TransformPop
+            | DrawItem::BlendModePush { .. }
+            | DrawItem::BlendModePop
             | DrawItem::PrepressPush { .. }
             | DrawItem::PrepressPop => {}
         }
@@ -2748,6 +2780,328 @@ pub(super) fn parse_css_transform_matrix(
     Some(shifted)
 }
 
+fn push_ellipse_path_commands(out: &mut Vec<PathCommand>, cx: f32, cy: f32, rx: f32, ry: f32) {
+    const KAPPA: f32 = 0.552_284_8;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    out.push(PathCommand::MoveTo { x: cx + rx, y: cy });
+    out.push(PathCommand::CubicTo {
+        cx1: cx + rx,
+        cy1: cy + ky,
+        cx2: cx + kx,
+        cy2: cy + ry,
+        x: cx,
+        y: cy + ry,
+    });
+    out.push(PathCommand::CubicTo {
+        cx1: cx - kx,
+        cy1: cy + ry,
+        cx2: cx - rx,
+        cy2: cy + ky,
+        x: cx - rx,
+        y: cy,
+    });
+    out.push(PathCommand::CubicTo {
+        cx1: cx - rx,
+        cy1: cy - ky,
+        cx2: cx - kx,
+        cy2: cy - ry,
+        x: cx,
+        y: cy - ry,
+    });
+    out.push(PathCommand::CubicTo {
+        cx1: cx + kx,
+        cy1: cy - ry,
+        cx2: cx + rx,
+        cy2: cy - ky,
+        x: cx + rx,
+        y: cy,
+    });
+    out.push(PathCommand::Close);
+}
+
+fn push_rounded_rect_path_commands(out: &mut Vec<PathCommand>, rect: RectPt, radius_pt: f32) {
+    let r = radius_pt.clamp(0.0, (rect.w * 0.5).min(rect.h * 0.5));
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x + rect.w;
+    let y1 = rect.y + rect.h;
+    if r <= 0.05 {
+        out.push(PathCommand::MoveTo { x: x0, y: y0 });
+        out.push(PathCommand::LineTo { x: x1, y: y0 });
+        out.push(PathCommand::LineTo { x: x1, y: y1 });
+        out.push(PathCommand::LineTo { x: x0, y: y1 });
+        out.push(PathCommand::Close);
+        return;
+    }
+    const KAPPA: f32 = 0.552_284_8;
+    let k = r * KAPPA;
+    out.push(PathCommand::MoveTo { x: x0 + r, y: y0 });
+    out.push(PathCommand::LineTo { x: x1 - r, y: y0 });
+    out.push(PathCommand::CubicTo {
+        cx1: x1 - r + k,
+        cy1: y0,
+        cx2: x1,
+        cy2: y0 + r - k,
+        x: x1,
+        y: y0 + r,
+    });
+    out.push(PathCommand::LineTo { x: x1, y: y1 - r });
+    out.push(PathCommand::CubicTo {
+        cx1: x1,
+        cy1: y1 - r + k,
+        cx2: x1 - r + k,
+        cy2: y1,
+        x: x1 - r,
+        y: y1,
+    });
+    out.push(PathCommand::LineTo { x: x0 + r, y: y1 });
+    out.push(PathCommand::CubicTo {
+        cx1: x0 + r - k,
+        cy1: y1,
+        cx2: x0,
+        cy2: y1 - r + k,
+        x: x0,
+        y: y1 - r,
+    });
+    out.push(PathCommand::LineTo { x: x0, y: y0 + r });
+    out.push(PathCommand::CubicTo {
+        cx1: x0,
+        cy1: y0 + r - k,
+        cx2: x0 + r - k,
+        cy2: y0,
+        x: x0 + r,
+        y: y0,
+    });
+    out.push(PathCommand::Close);
+}
+
+fn parse_clip_position(tokens: &[&str], rect: RectPt) -> (f32, f32) {
+    let mut cx = rect.x + rect.w * 0.5;
+    let mut cy = rect.y + rect.h * 0.5;
+    match tokens.len() {
+        1 => {
+            let low = tokens[0].to_ascii_lowercase();
+            if matches!(low.as_str(), "top" | "bottom") {
+                if let Some(y) = parse_pos_coord(tokens[0], rect.y, rect.h, false) {
+                    cy = y;
+                }
+            } else if let Some(x) = parse_pos_coord(tokens[0], rect.x, rect.w, true) {
+                cx = x;
+            }
+        }
+        n if n >= 2 => {
+            if let Some(x) = parse_pos_coord(tokens[0], rect.x, rect.w, true) {
+                cx = x;
+            }
+            if let Some(y) = parse_pos_coord(tokens[1], rect.y, rect.h, false) {
+                cy = y;
+            }
+        }
+        _ => {}
+    }
+    (cx, cy)
+}
+
+/// Parse CSS `clip-path` basic shapes (`inset()`, `circle()`, `ellipse()`, `polygon()`) relative
+/// to `rect`, returning `(commands, even_odd)` for [`DrawItem::ClipPathPush`].
+pub(super) fn parse_css_clip_path(
+    raw: &str,
+    rect: RectPt,
+    fs: f32,
+) -> Option<(Vec<PathCommand>, bool)> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || rect.w <= 0.0 || rect.h <= 0.0 {
+        return None;
+    }
+    let open = s.find('(')?;
+    let close = find_matching_paren(s, open)?;
+    let fname = s[..open].trim().to_ascii_lowercase();
+    let args = s[open + 1..close].trim();
+
+    match fname.as_str() {
+        "inset" => {
+            let toks = tokenize_css_top_level(args);
+            let round_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("round"));
+            let inset_toks = round_pos.map_or(&toks[..], |p| &toks[..p]);
+            let mut vals: Vec<(f32, f32)> = Vec::new();
+            for t in inset_toks.iter().take(4) {
+                let lp = parse_length_percentage(t)?;
+                let v_h = lp.to_pt(fs, 12.0, Some(rect.h))?;
+                let v_w = lp.to_pt(fs, 12.0, Some(rect.w))?;
+                if !v_h.is_finite() || !v_w.is_finite() {
+                    return None;
+                }
+                vals.push((v_h, v_w));
+            }
+            if vals.is_empty() {
+                return None;
+            }
+            let (top, right, bottom, left) = match vals.len() {
+                1 => (vals[0].0, vals[0].1, vals[0].0, vals[0].1),
+                2 => (vals[0].0, vals[1].1, vals[0].0, vals[1].1),
+                3 => (vals[0].0, vals[1].1, vals[2].0, vals[1].1),
+                _ => (vals[0].0, vals[1].1, vals[2].0, vals[3].1),
+            };
+            let w = (rect.w - left - right).max(0.0);
+            let h = (rect.h - top - bottom).max(0.0);
+            if w <= 0.05 || h <= 0.05 {
+                return None;
+            }
+            let radius = round_pos
+                .and_then(|p| toks.get(p + 1))
+                .and_then(|t| parse_length_percentage(t)?.to_pt(fs, 12.0, Some(w.min(h))))
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(0.0);
+            let mut cmds = Vec::with_capacity(12);
+            push_rounded_rect_path_commands(
+                &mut cmds,
+                RectPt {
+                    x: rect.x + left,
+                    y: rect.y + top,
+                    w,
+                    h,
+                },
+                radius,
+            );
+            Some((cmds, false))
+        }
+        "circle" => {
+            let toks = tokenize_css_top_level(args);
+            let at_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("at"));
+            let rad_toks = at_pos.map_or(&toks[..], |p| &toks[..p]);
+            let pos_toks = at_pos.map_or(&[][..], |p| &toks[p + 1..]);
+            let (cx, cy) = parse_clip_position(pos_toks, rect);
+            let dx_min = (cx - rect.x).abs().min((rect.x + rect.w - cx).abs());
+            let dy_min = (cy - rect.y).abs().min((rect.y + rect.h - cy).abs());
+            let dx_max = (cx - rect.x).abs().max((rect.x + rect.w - cx).abs());
+            let dy_max = (cy - rect.y).abs().max((rect.y + rect.h - cy).abs());
+            let diag_ref =
+                (rect.w * rect.w + rect.h * rect.h).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+            let r = match rad_toks.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                None | Some("closest-side") => dx_min.min(dy_min),
+                Some("farthest-side") => dx_max.max(dy_max),
+                Some(_) => parse_length_percentage(rad_toks[0])?.to_pt(fs, 12.0, Some(diag_ref))?,
+            };
+            if !r.is_finite() || r <= 0.05 {
+                return None;
+            }
+            let mut cmds = Vec::with_capacity(6);
+            push_ellipse_path_commands(&mut cmds, cx, cy, r, r);
+            Some((cmds, false))
+        }
+        "ellipse" => {
+            let toks = tokenize_css_top_level(args);
+            let at_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("at"));
+            let rad_toks = at_pos.map_or(&toks[..], |p| &toks[..p]);
+            let pos_toks = at_pos.map_or(&[][..], |p| &toks[p + 1..]);
+            let (cx, cy) = parse_clip_position(pos_toks, rect);
+            let dx_min = (cx - rect.x).abs().min((rect.x + rect.w - cx).abs());
+            let dy_min = (cy - rect.y).abs().min((rect.y + rect.h - cy).abs());
+            let dx_max = (cx - rect.x).abs().max((rect.x + rect.w - cx).abs());
+            let dy_max = (cy - rect.y).abs().max((rect.y + rect.h - cy).abs());
+            let parse_axis =
+                |tok: Option<&&str>, min_d: f32, max_d: f32, extent: f32| -> Option<f32> {
+                    match tok.map(|t| t.to_ascii_lowercase()).as_deref() {
+                        None | Some("closest-side") => Some(min_d),
+                        Some("farthest-side") => Some(max_d),
+                        Some(_) => parse_length_percentage(tok?)?.to_pt(fs, 12.0, Some(extent)),
+                    }
+                };
+            let rx = parse_axis(rad_toks.first(), dx_min, dx_max, rect.w)?;
+            let ry = parse_axis(rad_toks.get(1), dy_min, dy_max, rect.h)?;
+            if !rx.is_finite() || !ry.is_finite() || rx <= 0.05 || ry <= 0.05 {
+                return None;
+            }
+            let mut cmds = Vec::with_capacity(6);
+            push_ellipse_path_commands(&mut cmds, cx, cy, rx, ry);
+            Some((cmds, false))
+        }
+        "polygon" => {
+            let parts = split_top_level_commas(args);
+            let mut even_odd = false;
+            let mut start_idx = 0usize;
+            if let Some(first) = parts.first() {
+                let low = first.trim().to_ascii_lowercase();
+                if low == "evenodd" {
+                    even_odd = true;
+                    start_idx = 1;
+                } else if low == "nonzero" {
+                    start_idx = 1;
+                }
+            }
+            let mut pts: Vec<(f32, f32)> = Vec::new();
+            for pair in parts.iter().skip(start_idx).take(256) {
+                let toks = tokenize_css_top_level(pair);
+                if toks.len() < 2 {
+                    return None;
+                }
+                let x = parse_pos_coord(toks[0], rect.x, rect.w, true)?;
+                let y = parse_pos_coord(toks[1], rect.y, rect.h, false)?;
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                pts.push((x, y));
+            }
+            if pts.len() < 3 {
+                return None;
+            }
+            let mut cmds = Vec::with_capacity(pts.len() + 1);
+            cmds.push(PathCommand::MoveTo {
+                x: pts[0].0,
+                y: pts[0].1,
+            });
+            for &(x, y) in &pts[1..] {
+                cmds.push(PathCommand::LineTo { x, y });
+            }
+            cmds.push(PathCommand::Close);
+            Some((cmds, even_odd))
+        }
+        _ => None,
+    }
+}
+
+/// Parsed single layer of CSS `text-shadow`.
+struct ParsedTextShadow {
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    color: PaintColor,
+}
+
+fn parse_text_shadows(raw: &str, fs: f32, default_color: &PaintColor) -> Vec<ParsedTextShadow> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut shadows = Vec::new();
+    for layer in split_top_level_commas(trimmed).into_iter().take(8) {
+        let mut lengths: Vec<f32> = Vec::new();
+        let mut color: Option<PaintColor> = None;
+        for tok in tokenize_css_top_level(layer) {
+            if let Some(pt) = parse_length_percentage(tok)
+                .and_then(|l| l.to_pt(fs, 12.0, None))
+                .filter(|v| v.is_finite())
+            {
+                lengths.push(pt);
+            } else if color.is_none()
+                && let Some(c) = parse_css_paint_color(tok)
+            {
+                color = Some(c);
+            }
+        }
+        if lengths.len() >= 2 {
+            shadows.push(ParsedTextShadow {
+                offset_x: lengths[0].clamp(-72.0, 72.0),
+                offset_y: lengths[1].clamp(-72.0, 72.0),
+                blur: lengths.get(2).copied().unwrap_or(0.0).clamp(0.0, 48.0),
+                color: color.unwrap_or_else(|| default_color.clone()),
+            });
+        }
+    }
+    shadows
+}
+
 /// Maximum decoded byte size accepted for an inline `data:` URI image (16 MiB).
 pub(crate) const MAX_DATA_URI_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DATA_URI_BASE64_LEN: usize = (MAX_DATA_URI_IMAGE_BYTES / 3 + 2) * 4;
@@ -3195,6 +3549,66 @@ fn push_decorated_run_inner(
 
     if paint.alpha() == 0 {
         return;
+    }
+
+    if let Some(ref raw_shadow) = run.text_shadow {
+        let shadows = parse_text_shadows(raw_shadow, fs, &paint);
+        for sh in shadows.iter().rev() {
+            if sh.color.alpha() == 0 {
+                continue;
+            }
+            if sh.blur <= 0.25 {
+                items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::TextRun {
+                        x: x + sh.offset_x,
+                        baseline_y: by + sh.offset_y,
+                        font_id: run.font_id,
+                        font_size_pt: fs,
+                        color: sh.color.clone(),
+                        text: run.text.clone(),
+                        glyphs: run.glyphs.clone(),
+                        advance_pt: run.advance_pt,
+                        rotation_deg: 0.0,
+                        href: None,
+                        font_variations: run.font_variations.clone(),
+                        lang: None,
+                    },
+                });
+            } else {
+                let r = (sh.blur * 0.45).clamp(0.35, 12.0);
+                let offsets = [
+                    (-r, -r, 0.30_f32),
+                    (r, -r, 0.30),
+                    (-r, r, 0.30),
+                    (r, r, 0.30),
+                    (0.0, 0.0, 0.45),
+                ];
+                for (ox, oy, alpha_scale) in offsets {
+                    let col = with_scaled_alpha(&sh.color, alpha_scale);
+                    if col.alpha() == 0 {
+                        continue;
+                    }
+                    items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::TextRun {
+                            x: x + sh.offset_x + ox,
+                            baseline_y: by + sh.offset_y + oy,
+                            font_id: run.font_id,
+                            font_size_pt: fs,
+                            color: col,
+                            text: run.text.clone(),
+                            glyphs: run.glyphs.clone(),
+                            advance_pt: run.advance_pt,
+                            rotation_deg: 0.0,
+                            href: None,
+                            font_variations: run.font_variations.clone(),
+                            lang: None,
+                        },
+                    });
+                }
+            }
+        }
     }
 
     items.push(TaggedDrawItem {

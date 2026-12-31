@@ -817,9 +817,12 @@ pub(super) fn preflight_fragment_tree_raw(
                     }
                 }
                 DrawItem::ClipPush { .. }
+                | DrawItem::ClipPathPush { .. }
                 | DrawItem::ClipPop
                 | DrawItem::TransformPush { .. }
                 | DrawItem::TransformPop
+                | DrawItem::BlendModePush { .. }
+                | DrawItem::BlendModePop
                 | DrawItem::PrepressPush { .. }
                 | DrawItem::PrepressPop => {}
             }

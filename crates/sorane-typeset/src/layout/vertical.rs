@@ -27,10 +27,10 @@ use crate::{
 use super::{
     Paginator,
     types::{
-        DecodedImageData, DrawItem, OutlineEntry, PreparedFootnote, RectPt, SemanticTag,
-        TaggedDrawItem, collect_plain_text, contains_replaced, decode_image_data_uri,
-        detect_raster_dimensions, emit_math_box, make_rect_item, measure_svg_intrinsic_size,
-        push_decorated_run, resolve_line_height_mult,
+        DecodedImageData, DrawItem, PreparedFootnote, RectPt, SemanticTag, TaggedDrawItem,
+        collect_plain_text, contains_replaced, decode_image_data_uri, detect_raster_dimensions,
+        emit_math_box, make_rect_item, measure_svg_intrinsic_size, push_decorated_run,
+        resolve_line_height_mult,
     },
 };
 
@@ -496,13 +496,14 @@ impl Paginator<'_> {
         self.record_toc_heading(b, level, &prefix, &plain_title);
 
         self.apply_string_set(b, Some(&plain_title));
-        self.outlines.push(OutlineEntry {
-            level,
-            title: display_title,
-            page_index: self.current.page_number - 1,
-            y_pt: self.current.vertical_top() + top_indent_pt,
-            html_id: b.html_id.clone(),
-        });
+        self.record_bookmark_if_needed(
+            b,
+            Some(level),
+            &plain_title,
+            &prefix,
+            &suffix,
+            self.current.vertical_top() + top_indent_pt,
+        );
 
         let tag = SemanticTag::Heading(level);
         self.emit_vertical_lines_paginated(

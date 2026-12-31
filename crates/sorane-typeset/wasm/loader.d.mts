@@ -87,6 +87,13 @@ export interface RenderPdfOptions extends InitOptions {
   enableLinks?: boolean;
   cmykProfile?: Uint8Array | ArrayBuffer;
   outputIntentName?: string;
+  pageLayout?:
+    | "single-page"
+    | "one-column"
+    | "two-column-left"
+    | "two-column-right"
+    | "two-page-left"
+    | "two-page-right";
   prepress?: PrepressOptions;
 }
 
