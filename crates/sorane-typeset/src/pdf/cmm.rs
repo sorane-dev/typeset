@@ -255,8 +255,8 @@ impl IccB2ALut {
 
         let mut out = [0.0_f32; 4];
         for (base, w) in corners {
-            for ch in 0..4 {
-                out[ch] += self.clut[base + ch] * w;
+            for (ch, acc) in out.iter_mut().enumerate() {
+                *acc += self.clut[base + ch] * w;
             }
         }
         out
