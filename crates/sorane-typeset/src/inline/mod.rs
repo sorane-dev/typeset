@@ -21,10 +21,27 @@ use crate::{
     font::{FontBundle, FontId, FontVariation, OpenTypeFeature, ShapedGlyph},
     style::{
         Direction, FontOpticalSizing, HangingPunctuation, Hyphens, LineBreak, OverprintMode,
-        ParagraphStartBracket, ProcessingStep, TextAlign, TextAlignLast, TextAutospace,
-        TextSpacingTrim, TextWrap, UnicodeBidi,
+        ParagraphStartBracket, ProcessingStep, RubyOverhang, TextAlign, TextAlignLast,
+        TextAutospace, TextDecorationStyle, TextEmphasisPosition, TextSpacingTrim,
+        TextUnderlinePosition, TextWrap, UnicodeBidi,
     },
 };
+
+fn is_solid_decoration_style(s: &TextDecorationStyle) -> bool {
+    *s == TextDecorationStyle::Solid
+}
+
+fn is_auto_underline_position(p: &TextUnderlinePosition) -> bool {
+    *p == TextUnderlinePosition::Auto
+}
+
+fn is_default_emphasis_position(p: &TextEmphasisPosition) -> bool {
+    *p == TextEmphasisPosition::OverRight
+}
+
+fn is_auto_ruby_overhang(o: &RubyOverhang) -> bool {
+    *o == RubyOverhang::Auto
+}
 
 /// One styled inline text span fed into the horizontal line breaker.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -93,6 +110,15 @@ pub struct InlineSpan {
     pub underline_offset_pt: Option<f32>,
     /// Optional decoration stroke thickness in points (`text-decoration-thickness`).
     pub decoration_thickness_pt: Option<f32>,
+    /// Text decoration line style (`text-decoration-style`: solid/double/dotted/dashed/wavy).
+    #[serde(default, skip_serializing_if = "is_solid_decoration_style")]
+    pub decoration_style: TextDecorationStyle,
+    /// Optional explicit text decoration color (`text-decoration-color`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoration_color: Option<PaintColor>,
+    /// Underline placement (`text-underline-position`: auto/under/left/right).
+    #[serde(default, skip_serializing_if = "is_auto_underline_position")]
+    pub underline_position: TextUnderlinePosition,
     /// Footnote call attachment `(sequence_number, footnote_box_id)`.
     pub footnote_call: Option<(usize, BoxId)>,
     /// CSS `leader(pattern)` filler marker when `Some`.
@@ -103,12 +129,21 @@ pub struct InlineSpan {
     pub inline_ruby: Option<InlineRuby>,
     /// Optional secondary (opposite-side) ruby annotation (`<rtc>`).
     pub secondary_ruby: Option<InlineRuby>,
+    /// CSS Ruby `ruby-overhang` mode (`auto` | `none`, JLREQ §3.3.3).
+    #[serde(default, skip_serializing_if = "is_auto_ruby_overhang")]
+    pub ruby_overhang: RubyOverhang,
     /// Optional horizontal two-line inline note (`<span class="sorane-warichu">`, JLREQ §3.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_warichu: Option<InlineWarichu>,
     /// Optional emphasis mark character (`text-emphasis` / 圏点・傍点, JLREQ §3.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emphasis_mark: Option<char>,
+    /// Emphasis mark placement (`text-emphasis-position`: over/under, right/left).
+    #[serde(default, skip_serializing_if = "is_default_emphasis_position")]
+    pub emphasis_position: TextEmphasisPosition,
+    /// Optional explicit emphasis mark fill color (`text-emphasis-color`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_color: Option<PaintColor>,
     /// Commercial prepress overprint mode (`-sorane-overprint`).
     #[serde(default, skip_serializing_if = "OverprintMode::is_auto")]
     pub overprint: OverprintMode,
@@ -159,13 +194,19 @@ impl InlineSpan {
             word_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
+            decoration_style: TextDecorationStyle::Solid,
+            decoration_color: None,
+            underline_position: TextUnderlinePosition::Auto,
             footnote_call: None,
             leader_pattern: None,
             inline_math: None,
             inline_ruby: None,
             secondary_ruby: None,
+            ruby_overhang: RubyOverhang::Auto,
             inline_warichu: None,
             emphasis_mark: None,
+            emphasis_position: TextEmphasisPosition::OverRight,
+            emphasis_color: None,
             overprint: OverprintMode::Auto,
             processing_step: None,
             text_shadow: None,
@@ -211,13 +252,19 @@ impl InlineSpan {
             word_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
+            decoration_style: TextDecorationStyle::Solid,
+            decoration_color: None,
+            underline_position: TextUnderlinePosition::Auto,
             footnote_call: None,
             leader_pattern: None,
             inline_math: None,
             inline_ruby: None,
             secondary_ruby: None,
+            ruby_overhang: RubyOverhang::Auto,
             inline_warichu: None,
             emphasis_mark: None,
+            emphasis_position: TextEmphasisPosition::OverRight,
+            emphasis_color: None,
             overprint: OverprintMode::Auto,
             processing_step: None,
             text_shadow: None,
@@ -273,6 +320,15 @@ pub struct PositionedRun {
     pub underline_offset_pt: Option<f32>,
     /// Optional decoration stroke thickness in points (`text-decoration-thickness`).
     pub decoration_thickness_pt: Option<f32>,
+    /// Text decoration line style (`text-decoration-style`: solid/double/dotted/dashed/wavy).
+    #[serde(default, skip_serializing_if = "is_solid_decoration_style")]
+    pub decoration_style: TextDecorationStyle,
+    /// Optional explicit text decoration color (`text-decoration-color`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoration_color: Option<PaintColor>,
+    /// Underline placement (`text-underline-position`).
+    #[serde(default, skip_serializing_if = "is_auto_underline_position")]
+    pub underline_position: TextUnderlinePosition,
     /// Optional inline highlight/chip background fill.
     pub inline_bg: Option<PaintColor>,
     /// Optional inline chip border stroke.
@@ -1073,8 +1129,13 @@ impl PendingLine {
                 em_fs * 0.25
             };
             let gap = (span.font_size_pt * 0.08).max(0.6);
-            let y_offset_pt = -(m.ascent_pt + gap + em_desc);
-            self.ascent_pt = self.ascent_pt.max(m.ascent_pt + gap + em_desc + em_asc);
+            let y_offset_pt = if span.emphasis_position.horizontal_is_under() {
+                self.descent_pt = self.descent_pt.max(m.descent_pt + gap + em_asc + em_desc);
+                m.descent_pt + gap + em_asc
+            } else {
+                self.ascent_pt = self.ascent_pt.max(m.ascent_pt + gap + em_desc + em_asc);
+                -(m.ascent_pt + gap + em_desc)
+            };
             HorizontalEmphasisMark {
                 font_id: m_fid,
                 font_size_pt: em_fs,
@@ -1082,6 +1143,7 @@ impl PendingLine {
                 glyphs: m_shaped.glyphs,
                 advance_pt: m_shaped.advance_pt,
                 y_offset_pt,
+                color: span.emphasis_color.clone(),
             }
         });
 
@@ -1120,6 +1182,9 @@ impl PendingLine {
             line_through: span.line_through,
             underline_offset_pt: span.underline_offset_pt,
             decoration_thickness_pt: span.decoration_thickness_pt,
+            decoration_style: span.decoration_style,
+            decoration_color: span.decoration_color.clone(),
+            underline_position: span.underline_position,
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: span.letter_spacing_pt,
@@ -1175,6 +1240,9 @@ impl PendingLine {
             line_through: span.line_through,
             underline_offset_pt: span.underline_offset_pt,
             decoration_thickness_pt: span.decoration_thickness_pt,
+            decoration_style: span.decoration_style,
+            decoration_color: span.decoration_color.clone(),
+            underline_position: span.underline_position,
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: 0.0,
@@ -1195,6 +1263,7 @@ impl PendingLine {
         ruby: HorizontalRubyBox,
         span: &InlineSpan,
         line_height_override: Option<f32>,
+        fonts: &FontBundle,
     ) {
         if let Some(fc) = span.footnote_call
             && !self.footnote_calls.contains(&fc)
@@ -1204,6 +1273,68 @@ impl PendingLine {
         let adv = ruby.width_pt;
         self.ascent_pt = self.ascent_pt.max(ruby.ascent_pt);
         self.descent_pt = self.descent_pt.max(ruby.descent_pt);
+        let emphasis_mark = if span.secondary_ruby.is_none() {
+            span.emphasis_mark.map(|m_ch| {
+                let em_fs = (span.font_size_pt * 0.5).max(4.5);
+                let resolved = crate::ja::resolve_emphasis_glyph(m_ch, fonts);
+                let m_fid = fonts
+                    .select_font_for_char_family(
+                        resolved,
+                        span.font_family.as_deref(),
+                        false,
+                        false,
+                        false,
+                    )
+                    .unwrap_or(FontId(0));
+                let mut m_buf = [0u8; 4];
+                let m_str = resolved.encode_utf8(&mut m_buf);
+                let m_shaped = fonts.shape_run(m_fid, m_str, em_fs);
+                let em_m = fonts.metrics(m_fid, em_fs);
+                let em_asc = if em_m.ascent_pt > 0.0 {
+                    em_m.ascent_pt
+                } else {
+                    em_fs * 0.85
+                };
+                let em_desc = if em_m.descent_pt > 0.0 {
+                    em_m.descent_pt
+                } else {
+                    em_fs * 0.25
+                };
+                let gap = (span.font_size_pt * 0.08).max(0.6);
+                let base_m = fonts.metrics(
+                    ruby.base_runs
+                        .first()
+                        .map(|r| r.font_id)
+                        .unwrap_or(FontId(0)),
+                    span.font_size_pt,
+                );
+                let y_offset_pt = match ruby.position {
+                    crate::style::RubyPosition::Over => {
+                        self.descent_pt = self
+                            .descent_pt
+                            .max(base_m.descent_pt + gap + em_asc + em_desc);
+                        base_m.descent_pt + gap + em_asc
+                    }
+                    crate::style::RubyPosition::Under => {
+                        self.ascent_pt = self
+                            .ascent_pt
+                            .max(base_m.ascent_pt + gap + em_desc + em_asc);
+                        -(base_m.ascent_pt + gap + em_desc)
+                    }
+                };
+                HorizontalEmphasisMark {
+                    font_id: m_fid,
+                    font_size_pt: em_fs,
+                    text: m_str.to_owned(),
+                    glyphs: m_shaped.glyphs,
+                    advance_pt: m_shaped.advance_pt,
+                    y_offset_pt,
+                    color: span.emphasis_color.clone(),
+                }
+            })
+        } else {
+            None
+        };
         let min_lh = line_height_override
             .map(|mult| span.font_size_pt * mult)
             .unwrap_or(span.font_size_pt * 1.35);
@@ -1230,6 +1361,9 @@ impl PendingLine {
             line_through: span.line_through,
             underline_offset_pt: span.underline_offset_pt,
             decoration_thickness_pt: span.decoration_thickness_pt,
+            decoration_style: span.decoration_style,
+            decoration_color: span.decoration_color.clone(),
+            underline_position: span.underline_position,
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: 0.0,
@@ -1237,7 +1371,7 @@ impl PendingLine {
             inline_math: None,
             inline_ruby: Some(ruby),
             inline_warichu: None,
-            emphasis_mark: None,
+            emphasis_mark,
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
             text_shadow: None,
@@ -1285,6 +1419,9 @@ impl PendingLine {
             line_through: span.line_through,
             underline_offset_pt: span.underline_offset_pt,
             decoration_thickness_pt: span.decoration_thickness_pt,
+            decoration_style: span.decoration_style,
+            decoration_color: span.decoration_color.clone(),
+            underline_position: span.underline_position,
             inline_bg: span.inline_bg.clone(),
             inline_border: span.inline_border.clone(),
             letter_spacing_pt: 0.0,
@@ -1348,6 +1485,9 @@ impl PendingLine {
                 && last.href == run.href
                 && last.underline == run.underline
                 && last.line_through == run.line_through
+                && last.decoration_style == run.decoration_style
+                && last.decoration_color == run.decoration_color
+                && last.underline_position == run.underline_position
                 && last.inline_bg == run.inline_bg
                 && last.inline_border == run.inline_border
                 && last.emphasis_mark == run.emphasis_mark
@@ -1457,14 +1597,19 @@ impl PendingLine {
 fn apply_line_ruby_overhang(merged: &mut [PositionedRun]) {
     let n = merged.len();
     for ri in 0..n {
-        let Some((nat_base_w, max_ruby_w, ruby_fs)) = merged[ri]
-            .inline_ruby
-            .as_ref()
-            .map(|r| (r.natural_base_width_pt, r.width_pt, r.ruby_font_size_pt))
+        let Some((nat_base_w, max_ruby_w, ruby_fs, allow_overhang)) =
+            merged[ri].inline_ruby.as_ref().map(|r| {
+                (
+                    r.natural_base_width_pt,
+                    r.width_pt,
+                    r.ruby_font_size_pt,
+                    r.allow_overhang,
+                )
+            })
         else {
             continue;
         };
-        if max_ruby_w <= nat_base_w + 0.01 {
+        if !allow_overhang || max_ruby_w <= nat_base_w + 0.01 {
             continue;
         }
         let excess = max_ruby_w - nat_base_w;
@@ -1637,6 +1782,9 @@ fn layout_leader_spans(
             line_through: false,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
+            decoration_style: TextDecorationStyle::Solid,
+            decoration_color: None,
+            underline_position: TextUnderlinePosition::Auto,
             inline_bg: None,
             inline_border: None,
             letter_spacing_pt: 0.0,
@@ -1904,6 +2052,19 @@ pub(crate) fn layout_inline_spans_with_policy_session(
     policy: HorizontalTextPolicy,
     session: &mut crate::font::ShapingSession<'_>,
 ) -> Vec<ShapedLine> {
+    layout_inline_spans_with_widow_session(spans, max_inline_pt, opts, policy, 0, session)
+}
+
+/// Like [`layout_inline_spans_with_policy_session`], additionally enforcing paragraph final-line
+/// minimum character count (`-sorane-widow-chars: 2..=6`) to prevent single-character widows (段落ち).
+pub(crate) fn layout_inline_spans_with_widow_session(
+    spans: &[InlineSpan],
+    max_inline_pt: f32,
+    opts: InlineLayoutOptions,
+    policy: HorizontalTextPolicy,
+    widow_chars: u8,
+    session: &mut crate::font::ShapingSession<'_>,
+) -> Vec<ShapedLine> {
     let fonts = session.bundle();
     use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness};
     let line_break = policy.line_break;
@@ -1983,6 +2144,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
             first_start_bracket_trim,
             eff_opts,
             policy,
+            widow_chars,
             &segmenter,
             session,
         )
@@ -2075,7 +2237,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
                         if let Some(spacing) = &mut cur.spacing {
                             spacing.previous = Some((' ', 0.));
                         }
-                        cur.push_ruby_box(sub_box, span, line_height_override);
+                        cur.push_ruby_box(sub_box, span, line_height_override, fonts);
                     }
                     continue;
                 }
@@ -2093,7 +2255,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
             if let Some(spacing) = &mut cur.spacing {
                 spacing.previous = Some((' ', 0.));
             }
-            cur.push_ruby_box(ruby_box, span, line_height_override);
+            cur.push_ruby_box(ruby_box, span, line_height_override, fonts);
             continue;
         }
         if let Some(ref warichu) = span.inline_warichu {
@@ -2102,7 +2264,16 @@ pub(crate) fn layout_inline_spans_with_policy_session(
             } else {
                 eff_max_w
             };
-            let boxes = layout_horizontal_warichu(warichu, span, cur_max_w, fonts);
+            let sub_fs = (span.font_size_pt.max(4.0) * 0.5).max(4.5);
+            let rem_w = (cur_max_w - cur.cursor_x).max(0.0);
+            let first_w = if !cur.is_empty() && rem_w >= sub_fs * 2.0 {
+                rem_w
+            } else {
+                cur_max_w
+            };
+            let boxes = ruby::layout_horizontal_warichu_with_first_w(
+                warichu, span, first_w, eff_max_w, fonts,
+            );
             for wbox in boxes {
                 if wbox.width_pt <= 0.0 && wbox.top_runs.is_empty() && wbox.bottom_runs.is_empty() {
                     continue;
@@ -2325,6 +2496,15 @@ pub(crate) fn layout_inline_spans_with_policy_session(
         session,
     );
 
+    apply_horizontal_widow_chars(
+        &mut lines,
+        max_w,
+        widow_chars,
+        &forced_break_indices,
+        line_break,
+        session,
+    );
+
     finalize_horizontal_lines(
         &mut lines,
         max_w,
@@ -2335,6 +2515,171 @@ pub(crate) fn layout_inline_spans_with_policy_session(
         policy.hanging_punctuation,
     );
     lines
+}
+
+fn is_widow_trailing_punct(ch: char) -> bool {
+    matches!(
+        crate::ja::classify_jlreq_detailed(ch),
+        crate::ja::JlreqDetailedClass::Period
+            | crate::ja::JlreqDetailedClass::Comma
+            | crate::ja::JlreqDetailedClass::ClosingBracket
+    ) || matches!(ch, '.' | ',' | ')' | ']' | '}' | '’' | '”' | '"' | '\'')
+}
+
+fn count_horizontal_content_chars(runs: &[PositionedRun]) -> usize {
+    let mut chars: Vec<char> = Vec::new();
+    for r in runs {
+        if r.inline_math.is_some() || r.inline_ruby.is_some() || r.inline_warichu.is_some() {
+            chars.push('漢');
+            continue;
+        }
+        for ch in r.text.chars() {
+            if !ch.is_whitespace() {
+                chars.push(ch);
+            }
+        }
+    }
+    while chars.last().is_some_and(|&c| is_widow_trailing_punct(c)) {
+        chars.pop();
+    }
+    chars.len()
+}
+
+/// Prevent paragraph final-line orphan characters (`-sorane-widow-chars: 2..=6`, 段落ち防止)
+/// by pulling trailing cluster(s) from the penultimate line onto the final line when safe.
+pub(super) fn apply_horizontal_widow_chars(
+    lines: &mut [ShapedLine],
+    max_w: f32,
+    widow_chars: u8,
+    forced_break_indices: &[usize],
+    line_break: LineBreak,
+    session: &mut crate::font::ShapingSession<'_>,
+) {
+    if widow_chars < 2 || lines.len() < 2 {
+        return;
+    }
+    let last_idx = lines.len() - 1;
+    let penult_idx = last_idx - 1;
+    if forced_break_indices.contains(&penult_idx) {
+        return;
+    }
+    let last_content = count_horizontal_content_chars(&lines[last_idx].runs);
+    let min_chars = widow_chars as usize;
+    if last_content == 0 || last_content >= min_chars {
+        return;
+    }
+    let penult_content = count_horizontal_content_chars(&lines[penult_idx].runs);
+    let need = min_chars - last_content;
+    if penult_content < min_chars + need {
+        return;
+    }
+
+    // Only pull from a plain trailing text run on the penultimate line.
+    let Some(last_run_idx) = lines[penult_idx]
+        .runs
+        .iter()
+        .rposition(|r| !r.text.is_empty())
+    else {
+        return;
+    };
+    let penult_run = &lines[penult_idx].runs[last_run_idx];
+    if penult_run.inline_math.is_some()
+        || penult_run.inline_ruby.is_some()
+        || penult_run.inline_warichu.is_some()
+        || penult_run.bidi_level % 2 == 1
+    {
+        return;
+    }
+    let clusters = crate::ja::iter_ivs_clusters(&penult_run.text);
+    if clusters.len() <= need {
+        return;
+    }
+
+    // Walk backwards to find a legal split index contributing at least `need` non-whitespace chars.
+    let mut split_ci = None;
+    let mut moved_non_ws = 0usize;
+    for ci in (1..clusters.len()).rev() {
+        let ch = clusters[ci].base;
+        if !ch.is_whitespace() && !is_widow_trailing_punct(ch) {
+            moved_non_ws += 1;
+        }
+        if moved_non_ws < need {
+            continue;
+        }
+        let prev_ch = clusters[ci - 1].base;
+        // Avoid breaking inside an ASCII word or violating kinsoku rules.
+        if prev_ch.is_ascii_alphanumeric() && ch.is_ascii_alphanumeric() {
+            continue;
+        }
+        if line_break != LineBreak::Anywhere
+            && (crate::ja::is_kinsoku_no_start(ch, line_break)
+                || crate::ja::is_kinsoku_no_end(prev_ch)
+                || crate::ja::is_inseparable_pair(prev_ch, ch))
+        {
+            continue;
+        }
+        split_ci = Some(ci);
+        break;
+    }
+    let Some(ci) = split_ci else {
+        return;
+    };
+    let split_byte = clusters[ci].byte_start;
+    let kept_text = penult_run.text[..split_byte]
+        .trim_end_matches(' ')
+        .to_owned();
+    let moved_text = penult_run.text[split_byte..]
+        .trim_start_matches(' ')
+        .to_owned();
+    if kept_text.is_empty() || moved_text.is_empty() {
+        return;
+    }
+
+    let moved_shaped = session.shape_run_full(
+        penult_run.font_id,
+        &moved_text,
+        penult_run.font_size_pt,
+        false,
+        &penult_run.font_features,
+        &penult_run.font_variations,
+        penult_run.lang.as_deref(),
+    );
+    let moved_adv = moved_shaped.advance_pt;
+    if lines[last_idx].inline_size_pt + moved_adv > max_w + 0.5 {
+        return;
+    }
+    let kept_shaped = session.shape_run_full(
+        penult_run.font_id,
+        &kept_text,
+        penult_run.font_size_pt,
+        false,
+        &penult_run.font_features,
+        &penult_run.font_variations,
+        penult_run.lang.as_deref(),
+    );
+
+    let mut moved_run = penult_run.clone();
+    moved_run.text = moved_text;
+    moved_run.glyphs = moved_shaped.glyphs;
+    moved_run.advance_pt = moved_adv;
+    moved_run.inline_offset_pt = 0.0;
+
+    // Update penultimate line's trailing run and inline_size_pt.
+    let old_adv = lines[penult_idx].runs[last_run_idx].advance_pt;
+    let penult_mut = &mut lines[penult_idx].runs[last_run_idx];
+    penult_mut.text = kept_text;
+    penult_mut.glyphs = kept_shaped.glyphs;
+    penult_mut.advance_pt = kept_shaped.advance_pt;
+    let shrink = (old_adv - kept_shaped.advance_pt).max(0.0);
+    lines[penult_idx].inline_size_pt = (lines[penult_idx].inline_size_pt - shrink).max(0.0);
+
+    // Prepend moved_run to final line and shift existing final-line runs right.
+    let last_line = &mut lines[last_idx];
+    for r in &mut last_line.runs {
+        r.inline_offset_pt += moved_adv;
+    }
+    last_line.runs.insert(0, moved_run);
+    last_line.inline_size_pt += moved_adv;
 }
 
 /// Apply line alignment, first-line indentation, and horizontal optical margin protrusion

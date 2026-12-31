@@ -445,12 +445,87 @@ fn compute_ascii_coverage(font_ref: &FontRef<'_>, unicode_ranges: &[(u32, u32)])
     mask
 }
 
+fn compute_central_baseline_offset_em(
+    font_ref: &FontRef<'_>,
+    upem: f32,
+    ascent_em: f32,
+    descent_em: f32,
+) -> f32 {
+    use skrifa::raw::TableProvider as _;
+    let fallback = ((ascent_em - descent_em) * 0.5).clamp(0.15, 0.55);
+
+    // Priority 1: OpenType `BASE` table HorizAxis (`icft`/`icfb`/`ideo`) per JLREQ §3.2.1.
+    if let Ok(base) = font_ref.base()
+        && let Some(Ok(axis)) = base.horiz_axis()
+        && let Some(Ok(tag_list)) = axis.base_tag_list()
+        && let Ok(script_list) = axis.base_script_list()
+    {
+        let tags = tag_list.baseline_tags();
+        let records = script_list.base_script_records();
+        let preferred = [b"DFLT", b"latn", b"hani", b"kana"];
+        let chosen = preferred
+            .iter()
+            .find_map(|&want| {
+                records
+                    .iter()
+                    .find(|rec| rec.base_script_tag().to_be_bytes() == *want)
+            })
+            .or_else(|| records.first());
+        if let Some(rec) = chosen
+            && let Ok(script) = rec.base_script(script_list.offset_data())
+            && let Some(Ok(values)) = script.base_values()
+        {
+            let mut icft: Option<f32> = None;
+            let mut icfb: Option<f32> = None;
+            let mut ideo: Option<f32> = None;
+            let coords = values.base_coords();
+            for (tag, coord_res) in tags.iter().zip(coords.iter()) {
+                if let Ok(coord) = coord_res {
+                    let v = f32::from(coord.coordinate());
+                    match &tag.get().to_be_bytes() {
+                        b"icft" => icft = Some(v),
+                        b"icfb" => icfb = Some(v),
+                        b"ideo" => ideo = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(top), Some(bot)) = (icft, icfb) {
+                return (((top + bot) * 0.5) / upem).clamp(0.15, 0.55);
+            }
+            if let Some(id_bot) = ideo {
+                return ((id_bot + 0.5 * upem) / upem).clamp(0.15, 0.55);
+            }
+            if let Some(bot) = icfb {
+                return ((bot + 0.5 * upem) / upem).clamp(0.15, 0.55);
+            }
+        }
+    }
+
+    // Priority 2: OpenType `OS/2` typographic ascender/descender or cap height (CSS Writing Modes §4.2).
+    if let Ok(os2) = font_ref.os2() {
+        let typo_asc = f32::from(os2.s_typo_ascender());
+        let typo_desc = f32::from(os2.s_typo_descender());
+        if typo_asc > 0.0 {
+            return (((typo_asc + typo_desc) * 0.5) / upem).clamp(0.15, 0.55);
+        }
+        if let Some(cap) = os2.s_cap_height()
+            && cap > 0
+        {
+            return ((f32::from(cap) * 0.5) / upem).clamp(0.15, 0.55);
+        }
+    }
+
+    fallback
+}
+
 /// Deterministic font registry that never inspects host system fonts.
 #[derive(Default)]
 pub struct FontBundle {
     faces: Vec<FontFaceEntry>,
     hr_fonts: Vec<harfrust::Font>,
     ascii_coverage: Vec<u128>,
+    central_baseline_offsets_em: Vec<f32>,
     cache: Mutex<FontCache>,
 }
 
@@ -460,6 +535,7 @@ impl Clone for FontBundle {
             faces: self.faces.clone(),
             hr_fonts: self.hr_fonts.clone(),
             ascii_coverage: self.ascii_coverage.clone(),
+            central_baseline_offsets_em: self.central_baseline_offsets_em.clone(),
             cache: Mutex::new(FontCache::default()),
         }
     }
@@ -767,6 +843,7 @@ impl FontBundle {
             faces: Vec::new(),
             hr_fonts: Vec::new(),
             ascii_coverage: Vec::new(),
+            central_baseline_offsets_em: Vec::new(),
             cache: Mutex::new(FontCache::default()),
         }
     }
@@ -1012,9 +1089,15 @@ impl FontBundle {
                         .ok()
                         .map(|fr| compute_ascii_coverage(&fr, &entry.unicode_ranges))
                         .unwrap_or(0);
+                    let central_off = out
+                        .central_baseline_offsets_em
+                        .get(src_idx)
+                        .copied()
+                        .unwrap_or(0.30);
                     out.faces.push(entry);
                     out.hr_fonts.push(hr_font);
                     out.ascii_coverage.push(mask);
+                    out.central_baseline_offsets_em.push(central_off);
                     break;
                 }
             }
@@ -1059,6 +1142,8 @@ impl FontBundle {
         let upem = f32::from(metrics.units_per_em).max(1.0);
         let ascent_em = (metrics.ascent / upem).max(0.5);
         let descent_em = (-metrics.descent / upem).max(0.15);
+        let central_baseline_em =
+            compute_central_baseline_offset_em(&font_ref, upem, ascent_em, descent_em);
         let open_type_families = extract_opentype_families(&font_ref);
         let ascii_mask = compute_ascii_coverage(&font_ref, &[]);
         let axes: Vec<FontAxisInfo> = font_ref
@@ -1099,6 +1184,7 @@ impl FontBundle {
         });
         self.hr_fonts.push(hr_font);
         self.ascii_coverage.push(ascii_mask);
+        self.central_baseline_offsets_em.push(central_baseline_em);
         Ok(id)
     }
 
@@ -1607,6 +1693,16 @@ impl FontBundle {
             descent_pt,
             line_height_pt,
         }
+    }
+
+    /// Return the central-baseline offset in `em` units above the alphabetic baseline for `id`,
+    /// derived from OpenType `BASE` (`icft`/`icfb`/`ideo`) or `OS/2` (`sTypoAscender`/`sTypoDescender`/
+    /// `sCapHeight`) per JLREQ §3.2.1 and CSS Writing Modes §4.2.
+    pub fn face_central_baseline_offset_em(&self, id: FontId) -> f32 {
+        self.central_baseline_offsets_em
+            .get(id.0)
+            .copied()
+            .unwrap_or(0.30)
     }
 
     fn scale_cached_run(

@@ -30,7 +30,7 @@ use super::{
         DecodedImageData, DrawItem, PreparedFootnote, RectPt, SemanticTag, TaggedDrawItem,
         collect_plain_text, contains_replaced, decode_image_data_uri, detect_raster_dimensions,
         emit_math_box, make_rect_item, measure_svg_intrinsic_size, push_decorated_run,
-        resolve_line_height_mult,
+        push_text_decoration_stroke, resolve_line_height_mult,
     },
 };
 
@@ -72,6 +72,21 @@ struct VerticalStyleCtx {
     processing_step: Option<ProcessingStep>,
     letter_spacing_pt: f32,
     lang: Option<String>,
+    decoration: crate::vertical::VerticalDecorationStyle,
+}
+
+fn wrap_vertical_decoration(
+    item: VerticalInlineItem,
+    decoration: &crate::vertical::VerticalDecorationStyle,
+) -> VerticalInlineItem {
+    if decoration.is_default() {
+        item
+    } else {
+        VerticalInlineItem::DecorationWrapped {
+            decoration: decoration.clone(),
+            inner: Box::new(item),
+        }
+    }
 }
 
 impl VerticalStyleCtx {
@@ -199,7 +214,7 @@ impl VerticalStyleCtx {
                 self.overprint,
                 self.processing_step.as_ref(),
             );
-            let final_item = if eff_variations.is_empty() {
+            let var_wrapped = if eff_variations.is_empty() {
                 prepress_wrapped
             } else {
                 VerticalInlineItem::VariationWrapped {
@@ -207,6 +222,7 @@ impl VerticalStyleCtx {
                     inner: Box::new(prepress_wrapped),
                 }
             };
+            let final_item = wrap_vertical_decoration(var_wrapped, &self.decoration);
             out.push(final_item);
             item_langs.push(self.lang.clone());
         };
@@ -258,22 +274,148 @@ impl Paginator<'_> {
         page.cursor_y = page.vertical_top();
         let y = page.vertical_top() - page.grid.gap * 0.5;
         if let Some((color, width_pt)) = &page.grid.rule {
-            page.items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: DrawItem::Line {
-                    x1: page.page_content_x(),
-                    x2: page.master.size.width_pt - page.master.margin_pt.right,
-                    y1: y,
-                    y2: y,
-                    color: color.clone(),
-                    width_pt: *width_pt,
-                },
-            });
+            let (x1, x2) = if page.vertical_lr {
+                (
+                    page.vertical_start_x(),
+                    page.master.size.width_pt - page.master.margin_pt.right,
+                )
+            } else {
+                (page.page_content_x(), page.vertical_start_x())
+            };
+            if (x2 - x1).abs() > 1.0 {
+                page.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Line {
+                        x1,
+                        x2,
+                        y1: y,
+                        y2: y,
+                        color: color.clone(),
+                        width_pt: *width_pt,
+                    },
+                });
+            }
         }
         self.reopen_active_frames_after_break();
     }
 
     pub(super) fn layout_vertical_box(&mut self, b: &LayoutBox, top_indent_pt: f32) {
+        if self.current.grid.count > 1 && b.style.column_span == crate::style::ColumnSpan::All {
+            // JLREQ §2.3 / §4.1.6 通し見出し・全段ぶち抜き:
+            // If prior multi-band content already occupies the current page, advance to a fresh
+            // page so the full-height spanning element never overlaps upper/lower bands; otherwise
+            // place it spanning full content height at the leading edge and shift subsequent bands'
+            // `x_start_override` past it.
+            if self.current.grid.index > 0 || self.vertical_band_started() {
+                let page_name = self.current.page_name.clone();
+                self.start_new_page(page_name, false);
+            }
+            let saved_grid = self.current.grid.clone();
+            let span_start_x = self.current.cursor_x;
+            self.current.grid.count = 1;
+            self.current.grid.index = 0;
+            self.current.grid.max_band_w = None;
+            self.current.cursor_y = self.current.vertical_top();
+            self.current.island_x = None;
+            self.layout_vertical_box_inner(b, top_indent_pt);
+            let after_span_x = self.current.cursor_x;
+            let moved = (after_span_x - span_start_x).abs() > 0.5;
+            self.current.grid = saved_grid;
+            self.current.grid.index = 0;
+            if moved {
+                self.current.grid.x_start_override = Some(after_span_x);
+                self.current.cursor_x = after_span_x;
+            } else {
+                self.current.cursor_x = self.current.vertical_start_x();
+            }
+            self.current.cursor_y = self.current.vertical_top();
+            self.current.island_x = None;
+            return;
+        }
+        self.layout_vertical_box_inner(b, top_indent_pt);
+    }
+
+    fn layout_vertical_balanced_bands(
+        &mut self,
+        b: &LayoutBox,
+        scoped: super::VerticalGrid,
+        top_indent_pt: f32,
+    ) {
+        let base_snap = self.begin_speculative();
+        let start_pages = self.completed.len();
+        self.active_vertical_grid = Some(scoped.clone());
+        self.current.grid = scoped.clone();
+        self.current.cursor_x = self.current.vertical_start_x();
+        self.current.cursor_y = self.current.vertical_top();
+        self.current.island_x = None;
+        for &cid in &b.children {
+            self.layout_box(cid, top_indent_pt);
+        }
+        let fits_one_page = self.completed.len() == start_pages;
+        if !fits_one_page {
+            self.end_speculative();
+            return;
+        }
+        let band_count = usize::from(self.current.band_geometry().0.max(1));
+        if band_count <= 1 {
+            self.end_speculative();
+            return;
+        }
+        let page_w = self.current.page_content_w().max(16.0);
+        let used_in_last_band = {
+            let start = self.current.vertical_start_x();
+            if self.current.vertical_lr {
+                (self.current.cursor_x - start).max(0.0)
+            } else {
+                (start - self.current.cursor_x).max(0.0)
+            }
+        };
+        let total_used_w = f32::from(self.current.grid.index) * page_w + used_in_last_band;
+        if total_used_w <= 20.0 {
+            self.end_speculative();
+            return;
+        }
+
+        // Binary-search the tightest per-band block width cap `mid` that still keeps all children
+        // on the same page within `band_count` bands (mirroring horizontal `layout_balanced_columns`).
+        let mut lo = (total_used_w / band_count as f32).max(12.0);
+        let mut hi = page_w;
+        let mut best_w: Option<f32> = None;
+        for _ in 0..8 {
+            let mid = (lo + hi) * 0.5;
+            self.restore(base_snap.clone());
+            let mut trial = scoped.clone();
+            trial.max_band_w = Some(mid);
+            self.active_vertical_grid = Some(trial.clone());
+            self.current.grid = trial;
+            self.current.cursor_x = self.current.vertical_start_x();
+            self.current.cursor_y = self.current.vertical_top();
+            self.current.island_x = None;
+            for &cid in &b.children {
+                self.layout_box(cid, top_indent_pt);
+            }
+            if self.completed.len() == start_pages {
+                best_w = Some(mid);
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        self.restore(base_snap);
+        let mut final_grid = scoped;
+        final_grid.max_band_w = best_w;
+        self.active_vertical_grid = Some(final_grid.clone());
+        self.current.grid = final_grid;
+        self.current.cursor_x = self.current.vertical_start_x();
+        self.current.cursor_y = self.current.vertical_top();
+        self.current.island_x = None;
+        for &cid in &b.children {
+            self.layout_box(cid, top_indent_pt);
+        }
+        self.end_speculative();
+    }
+
+    fn layout_vertical_box_inner(&mut self, b: &LayoutBox, top_indent_pt: f32) {
         if b.style.writing_mode == WritingMode::HorizontalTb {
             self.layout_horizontal_island(b);
             return;
@@ -343,13 +485,16 @@ impl Paginator<'_> {
                                 false,
                                 top_indent_pt,
                             );
-                        } else if let Some(cols) = b
-                            .style
-                            .column_count
-                            .filter(|&c| c > 1 && c != self.current.grid.count)
-                        {
+                        } else if let Some(cols) = b.style.column_count.filter(|&c| {
+                            c > 1
+                                && (c != self.current.grid.count
+                                    || (b.style.column_fill == crate::style::ColumnFill::Balance
+                                        && self.current.grid.max_band_w.is_none()))
+                        }) {
                             let prev_active_grid = self.active_vertical_grid.clone();
                             let prev_page_grid = self.current.grid.clone();
+                            let is_body_same_cols =
+                                tag == "body" && cols == self.current.grid.count;
                             let scoped = super::VerticalGrid {
                                 count: cols.clamp(1, 16),
                                 index: 0,
@@ -362,24 +507,32 @@ impl Paginator<'_> {
                                     .or_else(|| prev_page_grid.rule.clone()),
                                 line_length: prev_page_grid.line_length,
                                 lines: prev_page_grid.lines,
+                                x_start_override: None,
+                                max_band_w: None,
                             };
-                            if self.current.has_content {
+                            if self.current.has_content && !is_body_same_cols {
                                 let page_name = self.current.page_name.clone();
                                 self.start_new_page(page_name, false);
                             }
-                            self.active_vertical_grid = Some(scoped.clone());
-                            self.current.grid = scoped;
-                            self.current.cursor_x = self.current.vertical_start_x();
-                            self.current.cursor_y = self.current.vertical_top();
-                            self.current.island_x = None;
-                            for &cid in &b.children {
-                                self.layout_box(cid, top_indent_pt);
+                            if b.style.column_fill == crate::style::ColumnFill::Balance {
+                                self.layout_vertical_balanced_bands(b, scoped, top_indent_pt);
+                            } else {
+                                self.active_vertical_grid = Some(scoped.clone());
+                                self.current.grid = scoped;
+                                self.current.cursor_x = self.current.vertical_start_x();
+                                self.current.cursor_y = self.current.vertical_top();
+                                self.current.island_x = None;
+                                for &cid in &b.children {
+                                    self.layout_box(cid, top_indent_pt);
+                                }
                             }
                             self.active_vertical_grid = prev_active_grid;
-                            if self.current.has_content {
-                                self.pending_break = Some(crate::style::BreakValue::Page);
-                            } else {
-                                self.current.grid = prev_page_grid;
+                            if !is_body_same_cols {
+                                if self.current.has_content {
+                                    self.pending_break = Some(crate::style::BreakValue::Page);
+                                } else {
+                                    self.current.grid = prev_page_grid;
+                                }
                             }
                         } else {
                             for &cid in &b.children {
@@ -581,7 +734,19 @@ impl Paginator<'_> {
                 self.current.vertical_top() + eff_top_indent,
             );
             let band_start_x = self.current.cursor_x;
-            let lead = (band_w - natural_w).max(0.0) * 0.5;
+            let at_band_start = !self.vertical_band_started();
+            let raw_lead = (band_w - natural_w).max(0.0) * 0.5;
+            let (lead, eff_band_w) = if at_band_start && b.style.gyodori_trim() && raw_lead > 0.01 {
+                // JLREQ §4.1.4 / §4.1.6: suppress leading blank grid lines at page/band start
+                // so the heading aligns flush to the hanmen start edge while preserving trailing
+                // grid snapping for the following body line.
+                let trimmed_lines = (raw_lead / grid_unit).ceil().max(1.0);
+                let trimmed_w = (trimmed_lines * grid_unit).min(band_w - natural_w);
+                let remaining_band = (band_w - trimmed_w).max(natural_w);
+                (0.0, remaining_band)
+            } else {
+                (raw_lead, band_w)
+            };
             self.current.advance_vertical_cursor(lead);
             let tag = SemanticTag::Heading(level);
             self.emit_vertical_lines_paginated_inner(
@@ -593,9 +758,9 @@ impl Paginator<'_> {
                 false,
             );
             self.current.cursor_x = if self.current.vertical_lr {
-                band_start_x + band_w
+                band_start_x + eff_band_w
             } else {
-                band_start_x - band_w
+                band_start_x - eff_band_w
             };
             self.current.has_content = true;
             return;
@@ -907,6 +1072,40 @@ impl Paginator<'_> {
                 ctx.letter_spacing_pt
             },
             lang: b.style.lang.clone().or_else(|| ctx.lang.clone()),
+            decoration: crate::vertical::VerticalDecorationStyle {
+                decoration_style: if b
+                    .style
+                    .custom_properties
+                    .contains_key("--sorane-local-text-decoration-style")
+                {
+                    b.style.text_decoration_style()
+                } else {
+                    ctx.decoration.decoration_style
+                },
+                decoration_color: b
+                    .style
+                    .text_decoration_color()
+                    .and_then(parse_css_paint_color)
+                    .or_else(|| ctx.decoration.decoration_color.clone()),
+                underline_position: b.style.text_underline_position(),
+                underline_offset_pt: b
+                    .style
+                    .text_underline_offset_pt
+                    .or(ctx.decoration.underline_offset_pt),
+                decoration_thickness_pt: b
+                    .style
+                    .text_decoration_thickness_pt
+                    .or(ctx.decoration.decoration_thickness_pt),
+                emphasis_position: b.style.text_emphasis_position(),
+                emphasis_color: b
+                    .style
+                    .text_emphasis_color()
+                    .and_then(parse_css_paint_color)
+                    .or_else(|| ctx.decoration.emphasis_color.clone()),
+                ruby_emphasis_mark: None,
+                ruby_overhang: b.style.ruby_overhang(),
+                warichu_brackets: b.style.warichu_brackets(),
+            },
         };
 
         if matches!(b.kind, BoxKind::Footnote | BoxKind::Sidenote) {
@@ -1009,6 +1208,47 @@ impl Paginator<'_> {
             return;
         }
         if tag == "span"
+            && let Some(dom_id) = b.dom_node
+        {
+            let kanbun_kind = if self.doc.dom.has_class(dom_id, "sorane-kaeriten")
+                || self.doc.dom.has_class(dom_id, "kaeriten")
+            {
+                Some(crate::vertical::KanbunMarkKind::Kaeriten)
+            } else if self.doc.dom.has_class(dom_id, "sorane-okurigana")
+                || self.doc.dom.has_class(dom_id, "okurigana")
+            {
+                Some(crate::vertical::KanbunMarkKind::Okurigana)
+            } else if self.doc.dom.has_class(dom_id, "sorane-tateten")
+                || self.doc.dom.has_class(dom_id, "tateten")
+            {
+                Some(crate::vertical::KanbunMarkKind::Tateten)
+            } else {
+                None
+            };
+            if let Some(kind) = kanbun_kind {
+                let raw_text = collect_plain_text(self.tree, box_id);
+                if !raw_text.trim().is_empty() {
+                    let fs = b.style.font_size_pt.clamp(6.0, 36.0);
+                    let item = wrap_vertical_prepress(
+                        VerticalInlineItem::KanbunAnnotation {
+                            kind,
+                            text: raw_text,
+                            font_size_pt: fs,
+                            bold: next_bold,
+                            color,
+                        },
+                        &paint,
+                        None,
+                        next_overprint,
+                        next_processing_step.as_ref(),
+                    );
+                    out.push(wrap_vertical_decoration(item, &next_ctx.decoration));
+                    item_langs.push(next_ctx.lang.clone());
+                }
+                return;
+            }
+        }
+        if tag == "span"
             && b.dom_node.is_some_and(|id| {
                 self.doc.dom.has_class(id, "sorane-warichu")
                     || self.doc.dom.has_class(id, "warichu")
@@ -1017,10 +1257,18 @@ impl Paginator<'_> {
         {
             let (has_bold, inline_href) =
                 collect_warichu_inline_meta(&self.doc.dom, self.tree, box_id);
-            out.push(wrap_vertical_prepress(
+            let raw_text = collect_plain_text(self.tree, box_id);
+            let fs = b.style.font_size_pt.clamp(6., 36.);
+            let emit_brackets = b.style.warichu_brackets()
+                && !raw_text.starts_with('（')
+                && !raw_text.starts_with('(');
+            if emit_brackets {
+                next_ctx.push_text("（", b, fs, &paint, out, item_langs);
+            }
+            let item = wrap_vertical_prepress(
                 VerticalInlineItem::Warichu {
-                    text: collect_plain_text(self.tree, box_id),
-                    font_size_pt: b.style.font_size_pt.clamp(6., 36.),
+                    text: raw_text,
+                    font_size_pt: fs,
                     bold: next_bold || has_bold,
                     color,
                     href: inline_href.or(next_href),
@@ -1029,8 +1277,12 @@ impl Paginator<'_> {
                 None,
                 next_overprint,
                 next_processing_step.as_ref(),
-            ));
+            );
+            out.push(wrap_vertical_decoration(item, &next_ctx.decoration));
             item_langs.push(next_ctx.lang.clone());
+            if emit_brackets {
+                next_ctx.push_text("）", b, fs, &paint, out, item_langs);
+            }
             return;
         }
         if b.style.text_combine_upright == TextCombineUpright::All {
@@ -1046,6 +1298,8 @@ impl Paginator<'_> {
             return;
         }
         if matches!(b.kind, BoxKind::Ruby) {
+            let mut ruby_dec = next_ctx.decoration.clone();
+            ruby_dec.ruby_emphasis_mark = next_ctx.emphasis;
             let mut bases = Vec::new();
             let mut readings = Vec::new();
             let mut rtcs: Vec<(String, crate::style::RubyPosition)> = Vec::new();
@@ -1070,7 +1324,7 @@ impl Paginator<'_> {
                 if !full_base.is_empty() {
                     if !readings.is_empty() {
                         let (sec_text, sec_pos) = rtcs.remove(0);
-                        out.push(wrap_vertical_prepress(
+                        let item = wrap_vertical_prepress(
                             VerticalInlineItem::DoubleRuby {
                                 base: full_base,
                                 ruby_text: readings.concat(),
@@ -1087,13 +1341,14 @@ impl Paginator<'_> {
                             None,
                             next_overprint,
                             next_processing_step.as_ref(),
-                        ));
+                        );
+                        out.push(wrap_vertical_decoration(item, &ruby_dec));
                         item_langs.push(next_ctx.lang.clone());
                     } else {
                         let (pri_text, pri_pos) = rtcs.remove(0);
                         if !rtcs.is_empty() {
                             let (sec_text, sec_pos) = rtcs.remove(0);
-                            out.push(wrap_vertical_prepress(
+                            let item = wrap_vertical_prepress(
                                 VerticalInlineItem::DoubleRuby {
                                     base: full_base,
                                     ruby_text: pri_text,
@@ -1110,10 +1365,11 @@ impl Paginator<'_> {
                                 None,
                                 next_overprint,
                                 next_processing_step.as_ref(),
-                            ));
+                            );
+                            out.push(wrap_vertical_decoration(item, &ruby_dec));
                             item_langs.push(next_ctx.lang.clone());
                         } else {
-                            out.push(wrap_vertical_prepress(
+                            let item = wrap_vertical_prepress(
                                 VerticalInlineItem::Ruby {
                                     base: full_base,
                                     ruby_text: pri_text,
@@ -1128,21 +1384,36 @@ impl Paginator<'_> {
                                 None,
                                 next_overprint,
                                 next_processing_step.as_ref(),
-                            ));
+                            );
+                            out.push(wrap_vertical_decoration(item, &ruby_dec));
                             item_langs.push(next_ctx.lang.clone());
                         }
                     }
                 }
                 return;
             }
-            // Preserve mono-ruby pairs. A single gloss spanning multiple
-            // bases stays a group; never discard unpaired text.
-            if bases.len() != readings.len() {
+            // CSS Ruby `ruby-merge` (JLREQ §3.3.5):
+            // - `separate`: preserve mono-ruby pairs unless counts mismatch.
+            // - `collapse`: always merge into a single group ruby.
+            // - `auto`: promote to jukugo-ruby when any pair's reading exceeds 2x base char count.
+            let should_merge = bases.len() != readings.len()
+                || match b.style.ruby_merge() {
+                    crate::style::RubyMerge::Collapse => bases.len() > 1,
+                    crate::style::RubyMerge::Auto => {
+                        bases.len() > 1
+                            && bases
+                                .iter()
+                                .zip(readings.iter())
+                                .any(|(rb, rt)| rt.chars().count() > rb.chars().count() * 2)
+                    }
+                    crate::style::RubyMerge::Separate => false,
+                };
+            if should_merge {
                 bases = vec![bases.concat()];
                 readings = vec![readings.concat()];
             }
             for (base, ruby_text) in bases.into_iter().zip(readings) {
-                out.push(wrap_vertical_prepress(
+                let item = wrap_vertical_prepress(
                     VerticalInlineItem::Ruby {
                         base,
                         ruby_text,
@@ -1157,7 +1428,8 @@ impl Paginator<'_> {
                     None,
                     next_overprint,
                     next_processing_step.as_ref(),
-                ));
+                );
+                out.push(wrap_vertical_decoration(item, &ruby_dec));
                 item_langs.push(next_ctx.lang.clone());
             }
             return;
@@ -1401,34 +1673,40 @@ impl Paginator<'_> {
                     },
                 });
                 if run.advance_pt > 0.0 {
-                    let stroke_w = (fs * 0.065).clamp(0.45, 1.2);
+                    let stroke_w = run
+                        .decoration_thickness_pt
+                        .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
+                    let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
                     if run.underline {
-                        // Right-side vertical line (傍線) in vertical-rl.
-                        let lx = col_center_x + fs * 0.56;
-                        self.current.items.push(TaggedDrawItem {
-                            tag: SemanticTag::Artifact,
-                            item: DrawItem::Line {
-                                x1: lx,
-                                y1: top,
-                                x2: lx,
-                                y2: top + advance,
-                                color: paint.clone(),
-                                width_pt: stroke_w,
-                            },
-                        });
+                        // JLREQ §3.3.10: vertical side line (傍線) on right (default) or left (`text-underline-position: left`).
+                        let base_off = fs * 0.56 + run.underline_offset_pt.unwrap_or(0.0);
+                        let lx = if run.underline_position.vertical_is_left() {
+                            col_center_x - base_off
+                        } else {
+                            col_center_x + base_off
+                        };
+                        push_text_decoration_stroke(
+                            &mut self.current.items,
+                            lx,
+                            top,
+                            lx,
+                            top + advance,
+                            dec_color,
+                            stroke_w,
+                            run.decoration_style,
+                        );
                     }
                     if run.line_through {
-                        self.current.items.push(TaggedDrawItem {
-                            tag: SemanticTag::Artifact,
-                            item: DrawItem::Line {
-                                x1: col_center_x,
-                                y1: top,
-                                x2: col_center_x,
-                                y2: top + advance,
-                                color: paint,
-                                width_pt: stroke_w,
-                            },
-                        });
+                        push_text_decoration_stroke(
+                            &mut self.current.items,
+                            col_center_x,
+                            top,
+                            col_center_x,
+                            top + advance,
+                            dec_color,
+                            stroke_w,
+                            run.decoration_style,
+                        );
                     }
                 }
                 if has_prepress {
