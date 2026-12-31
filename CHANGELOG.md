@@ -2,6 +2,39 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-31
+
+### Added
+- **Commercial Offset Prepress & Strict ISO 15930-7 PDF/X-4 (PR #25)**:
+  - Upgraded `PdfStandard::PdfX4` export to strict ISO 15930-7:2010 compliance: 4-channel CMYK `prtr` ICC `GTS_PDFX` `/OutputIntents` with deduplicated `/DestOutputProfile`, `/DeviceCMYK` normalization, per-page CMYK transparency `/Group`, pure-black K-plate normalization (`convert_neutral_black_to_k`), uncompressed XMP (`pdfxid:GTS_PDFXVersion`, `xmp:MetadataDate`) synced with `/Info`, unconditional `/TrimBox` without `/ArtBox` conflict, automatic `/Link` annotation suppression, and attachment rejection.
+  - Added Japanese double tonbo (`@page { marks: japanese; }`, `-sorane-marks-style: japanese`, CLI `--marks-style japanese`) drawn in `Separation /All` registration color, CMYK + spot color bars (`--color-bars`), and page info slugs (`--page-info`).
+  - Added overprint control (`-sorane-overprint: auto | none | fill | stroke | all`), automatic K100% small-text overprint (`/ExtGState /OP /op /OPM 1`, `--no-overprint-black`, `--overprint-black-max-pt`), white-overprint suppression (`PF-08`), and ISO 19593-1 PDF Processing Steps OCG layers (`-sorane-processing-step: structural-cutting | varnish | white | ...` with `/OCProperties` & `/GTS_Metadata`).
+  - Added native 4-channel CMYK JPEG passthrough (`/DCTDecode` + `/DeviceCMYK`), built-in GWG 2022 + ISO 15930-7 preflight (`preflight_pdf`, `preflight_fragment_tree`, `audit_pdfx4_bytes`, CLI `--preflight` / `--preflight-json` / `--strict-preflight`), and 2-up commercial imposition (`ImpositionMode::Spread` / `Booklet`, left/right binding, creep compensation, spine width, spine bleed clipping, dashed fold marks, CLI `--imposition` / `--binding` / `--creep-mm` / `--spine-width-mm` / `--no-first-page-alone`).
+  - Added normative prepress specification [`docs/prepress-pdfx4-spec.md`](docs/prepress-pdfx4-spec.md).
+- **Vertical Prepress Parity, WebPub/WASM Wiring, `/PageLabels`, Baseline Grid & Visual Expressiveness (PR #26)**:
+  - Propagated `PaintColor` (`DeviceCMYK` / `Separation` spot), overprint, and ISO 19593-1 processing steps through vertical writing (`vertical-rl` / `vertical-lr` body, headings, ruby, double ruby, TCY, warichu, emphasis, leaders, containers).
+  - Threaded `PrepressOptions` through WebPub, CLI `--webpub` / `sorane-mark.toml` project modes, and `@sorane/typeset` WASM (`options.prepress`, `preflightHtmlToJson`).
+  - Added ISO 32000-1 `/Catalog /PageLabels` synchronization reflecting `@page` `counter(page, <style>)` and `counter-reset: page`.
+  - Implemented CSS Line Grid Module Level 1 (`line-grid: create | match-parent`, `line-snap: none | baseline | contain`, `--sorane-baseline-grid`).
+  - Added layout diagnostics (`horizontal-line-overflow`, `page-content-overflow`, `loose-justified-line`) and non-destructive DTP visual debug overlay (`PrepressOptions::debug_overlay`, CLI `--debug-layout`, `PF-10` PDF/X-4 warning).
+  - Added `radial-gradient()`, `repeating-linear-gradient()`, `repeating-radial-gradient()` with native `DeviceCMYK` gradient stop preservation, deterministic vector `box-shadow` (drop, blur, `inset`), 2D `transform` + `transform-origin` (with imposition matrix conjugation), `overflow: hidden | clip`, and `word-spacing`.
+- **Editorial Typography, CSS GCPM Bookmarks, PDF Viewer Preferences, Blend Modes, `clip-path` & `text-shadow` (PR #27)**:
+  - Automatically emitted `/ViewerPreferences << /Direction /R2L >>` for `vertical-rl` / right-bound books and added `PdfPageLayout` (`/Catalog /PageLayout`), `PdfMetadata::with_page_layout`, CLI `--pdf-page-layout`, and WASM `options.pageLayout`.
+  - Implemented CSS GCPM Level 3 PDF bookmark controls (`bookmark-level`, `bookmark-label` with `content()`/`attr()`/strings, `bookmark-state: open | closed`).
+  - Implemented `::first-letter` drop caps (`float: left` L-shaped wraparound & inline raised initials), `::first-line` styling, `list-style-position: inside | outside` (including `list-style` shorthand), and CSS Multi-column §3.4 `column-width` calculation.
+  - Implemented CSS `mix-blend-mode` (all 16 Compositing 1 modes via PDF `/ExtGState /BM`), `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()` with `nonzero`/`evenodd` on blocks and images/SVGs), and `text-shadow` (deterministic `SemanticTag::Artifact`-tagged vector shadow runs).
+- **Commercial Covers, Auto-TOC, General `target-counter(s)`, `[hidden]` & `sorane-mark` 1.2 CLI Wiring (PR #21, PR #22, PR #24)**:
+  - Added full-bleed cover backgrounds, native `linear-gradient()`, image clipping, and typography polish.
+  - Added UA `[hidden] { display: none; }` rule, general `target-counter()` / `target-counters()`, `<nav role="doc-toc" data-toc-auto>` automatic multi-pass TOC expansion, vertical `leader()`, and WebPub ID/matter propagation.
+  - Wired `sorane-mark` 1.2 CLI flags (`--heading-numbers`, `--heading-number-depth`, `--heading-number-style`, `--frontmatter-roman-pages`, multi-level TOC).
+
+### Fixed
+- **EPUB 3.3 Conformance (PR #23)**:
+  - Migrated HTML4 table `align` attributes to CSS and converted SVG `<foreignObject>` labels for strict W3C EPUBCheck compliance.
+
+### Documentation
+- Updated `docs/css-typesetting-spec.md`, `docs/prepress-pdfx4-spec.md`, `crates/sorane-typeset/README.md`, and `crates/sorane-typeset/wasm/README.md` for v1.4.0 capabilities.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added
