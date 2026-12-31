@@ -1,25 +1,43 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure Rust SVG compatibility preprocessing for `<foreignObject>` HTML labels (e.g. Mermaid).
+//! Pure Rust SVG compatibility preprocessing for Mermaid v12 `<foreignObject>` HTML
+//! labels and Mermaid v13 CSS custom properties / CSS Color 5 functions.
 //!
-//! `usvg` ignores `<foreignObject>` nodes, which leaves Mermaid flowchart node labels blank.
-//! This pass converts simple HTML `<foreignObject>` labels into standard SVG `<text>`/`<tspan>`
-//! nodes while leaving SVGs without `<foreignObject>` untouched (zero allocation).
+//! `usvg` ignores `<foreignObject>` nodes and does not evaluate `var(--...)` or CSS Color 5
+//! expressions (`color-mix()`, relative `hsl(from ...)`, `rgb(from ...)`, `color(from ...)`).
+//! This pass statically resolves them while leaving already-static SVGs untouched
+//! (zero allocation).
 
 use std::borrow::Cow;
 
-/// Convert HTML `<foreignObject>` labels inside `svg_bytes` into SVG `<text>`/`<tspan>` elements.
+mod css_vars;
+
+/// Resolve Mermaid v13 CSS custom properties / CSS Color 5 functions and convert HTML
+/// `<foreignObject>` labels inside `svg_bytes` into standard static SVG elements.
 pub(crate) fn preprocess_svg_foreign_objects(svg_bytes: &[u8]) -> Cow<'_, [u8]> {
     let Ok(svg) = std::str::from_utf8(svg_bytes) else {
         return Cow::Borrowed(svg_bytes);
     };
-    if !contains_ascii_ci(svg, "<foreignobject") {
+    let has_css_vars = css_vars::needs_css_var_resolution(svg);
+    let has_fo = contains_ascii_ci(svg, "<foreignobject");
+    if !has_css_vars && !has_fo {
         return Cow::Borrowed(svg_bytes);
     }
 
+    let resolved_storage: String;
+    let svg = if has_css_vars {
+        resolved_storage = css_vars::resolve_svg_css_vars(svg);
+        if !has_fo {
+            return Cow::Owned(resolved_storage.into_bytes());
+        }
+        resolved_storage.as_str()
+    } else {
+        svg
+    };
+
     let mut out = String::with_capacity(svg.len());
     let mut cursor = 0usize;
-    let mut changed = false;
+    let mut changed = has_css_vars;
 
     while cursor < svg.len() {
         let rest = &svg[cursor..];
@@ -377,4 +395,51 @@ fn escape_xml(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_mermaid_v13_css_vars_and_parses_in_usvg() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100" style="--_bg:var(--mermaid-mainBkg,color-mix(in srgb,#38bdf8 25%,#f0f1fe));--_st:var(--mermaid-nodeBorder,#6a6fdc);--_tx:var(--mermaid-textColor,var(--_pt));--_pt:var(--mermaid-primaryTextColor,#1f2240);--_ct:var(--mermaid-ink,color(from color(from #0f172a srgb-linear clamp(0,((0.2126*r + 0.7152*g + 0.0722*b) - 0.179129)*1e9,1) 0 0 / 1) srgb calc(1 + -1*r) calc(1 + -1*r) calc(1 + -1*r)))"><rect x="10" y="10" width="180" height="80" fill="var(--_bg)" stroke="var(--_st)" stroke-width="2"/><text x="100" y="50" fill="var(--_tx)">Hello</text><text x="100" y="70" fill="var(--_ct)">Ink</text></svg>"##;
+        let resolved = preprocess_svg_foreign_objects(svg);
+        let text = std::str::from_utf8(&resolved).expect("utf-8 svg");
+        assert!(!text.contains("var(--"), "{text}");
+        assert!(!text.contains("color-mix("), "{text}");
+        assert!(!text.contains("color(from "), "{text}");
+        assert!(text.contains(r##"stroke="#6a6fdc""##), "{text}");
+        assert!(text.contains(r##"fill="#1f2240""##), "{text}");
+        assert!(text.contains(r##"fill="#ffffff""##), "{text}");
+
+        #[cfg(feature = "svg")]
+        {
+            let tree = usvg::Tree::from_data(&resolved, &usvg::Options::default())
+                .expect("resolved Mermaid v13 SVG must parse in usvg");
+            assert!(tree.size().width() > 0.0);
+        }
+    }
+
+    #[test]
+    fn leaves_plain_svg_borrowed_without_allocation() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#123456"/></svg>"##;
+        let out = preprocess_svg_foreign_objects(svg);
+        assert!(matches!(out, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn bounds_cyclic_and_deeply_nested_css_vars_without_panic() {
+        let cyclic = br##"<svg xmlns="http://www.w3.org/2000/svg" style="--a:var(--b);--b:var(--a)"><rect fill="var(--a)"/></svg>"##;
+        let out = preprocess_svg_foreign_objects(cyclic);
+        assert!(std::str::from_utf8(&out).unwrap().starts_with("<svg"));
+
+        let deep_expr = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" style="--c:{}#ff0000{}"><rect fill="var(--c)"/></svg>"##,
+            "color-mix(in srgb,".repeat(40),
+            " 50%,#0000ff)".repeat(40)
+        );
+        let deep_out = preprocess_svg_foreign_objects(deep_expr.as_bytes());
+        assert!(std::str::from_utf8(&deep_out).unwrap().starts_with("<svg"));
+    }
 }
