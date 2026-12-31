@@ -2,10 +2,38 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-31
+
+### Added
+- **Comprehensive W3C JLREQ Line Composition, Ruby/Warichu/Hashira Parity & Kihon-Hanmen Grid (PR #35)**:
+  - Added combining voiced/semi-voiced kana cluster protection (`U+3099`/`U+309A`) in `iter_ivs_clusters`, expanded `JlreqDetailedClass`, prefix/postfix inseparability (`¥100`, `20℃`), comma/period + middle-dot `-0.5em` yakumono compression, JLREQ §3.1.7 post-divided-punctuation spacing (`！？‼⁇⁈⁉`), §3.8.2–§3.8.3 push-in-first 3-stage line adjustment, §3.8.4 priority justification tiers, and §3.1.5 paragraph-start opening bracket alignment (`-sorane-paragraph-start-bracket: auto | flush | half-width | full-width`) in both horizontal and vertical modes.
+  - Added horizontal `text-emphasis` marks (§3.5), horizontal ruby overhang onto adjacent kana/kanji (§3.3.3) with line-start/line-end flush alignment (§3.3.4), horizontal warichu (`.sorane-warichu`/`.warichu`, §3.4), and vertical `@page` margin boxes (`writing-mode`/`text-orientation`/`text-combine-upright` for `@left-*`/`@right-*` hashira and tate-chu-yoko page numbers, §2.6).
+  - Added heading line allocation (`-sorane-gyodori: 1..=16`, §4.1.6), character-span justification (`-sorane-jidori: 2..=64`, §4.1.7), figure/island line-grid integer snapping (§4.3.3), and vertical `column-count` multi-column flow (including `body` and scoped `<section>` containers with horizontal `column-rule`, §2.3).
+- **OpenType Vertical Polishing, Multi-Signature Booklets, Modern Font Formats & Beyond 64K (PR #35)**:
+  - Added `break-before`/`break-after: recto | verso` (with RTL vertical odd-page `:left` parity) and fixed `@page :blank` master application on inserted blank pages.
+  - Added multi-signature booklet imposition (`ImpositionOptions::with_signature_pages` / CLI `--signature-pages`) and registration-color stepped spine collation marks (`with_collation_marks` / CLI `--collation-marks`), exposed in `@sorane/typeset` TypeScript definitions.
+  - Added `text-spacing-trim: trim-all` (`halt`/`vhal`/`vkrn` OpenType feature activation), vertical `font-variation-settings` propagation, UAX #50 `Tr` 90° clockwise fallback for fonts missing `vert` GSUB, OpenType `SVG ` color glyph rendering (`krilla_svg::render_svg_glyph`), `FontFormatCapabilities` inspection (`CFF2`/`COLR` v0–v1/`SVG `/`sbix`/`CBDT`/`fvar`/`avar` v2/Beyond 64K `num_glyphs > 65_535`), and a safe vector-outline PDF bridge for glyph IDs `> 65,535`.
+- **Remaining JLREQ Gaps Closed — Bousen, Emphasis, Vertical Multi-Col, Warichu, Ruby, Aijirushi, Widow-Chars, BASE & Kanbun (PR #36)**:
+  - **Bousen & Emphasis (§3.3.9–§3.3.10)**: `text-decoration-style` (`solid`/`double`/`dotted`/`dashed`/`wavy` smooth cubic Bézier), `text-decoration-color`, `text-underline-position` (`auto`/`under`/`left`/`right` including vertical left/right 傍線), `text-emphasis-position` (`over`/`under`, `right`/`left`), `text-emphasis-color`, JLREQ §3.3.9 punctuation/bracket emphasis exemption (`is_jlreq_emphasis_exempt`), and ruby + emphasis opposite-side collision avoidance.
+  - **Vertical Multi-Column & Gyodori Trim (§2.3 / §4.1.4 / §4.1.6)**: vertical `column-span: all` (with clipped horizontal `column-rule`), vertical `column-fill: balance`, and page/column-start gyodori leading-space suppression (`-sorane-gyodori-trim: auto | start | none`, `margin-trim: block | block-start`).
+  - **Warichu, Ruby Controls & Vertical Aijirushi (§3.3.3 / §3.3.5 / §3.4.2–§3.4.3 / §4.2.5)**: horizontal & vertical warichu line-end splitting and automatic full-size surrounding brackets (`-sorane-warichu-brackets: auto`), `ruby-overhang: auto | none`, `ruby-merge: separate | collapse | auto`, and upright right-shoulder TCY footnote call labels (合印) in vertical mode.
+  - **Extended Appendix A, Widow-Char Prevention, BASE Central Baseline & Kanbun Kundoku**: `JlreqDetailedClass` extensions (`cl-09` `IterationMark`, `cl-10` `ProlongedSound`, `cl-24` `GroupedNumber`, `cl-25` `UnitSymbol`, `cl-26` `WesternSpace`) with `line-break: strict | normal | loose` differentiation, paragraph final-line orphan-char prevention (`-sorane-widow-chars: 2..=6` in horizontal & vertical greedy + Knuth-Plass), OpenType `BASE`/`OS/2` vertical sideways Latin central baseline precision (`FontBundle::face_central_baseline_offset_em`, §3.2.1), and vertical Kanbun Kundoku (`KanbunMarkKind`: `.sorane-kaeriten`/`.sorane-okurigana`/`.sorane-tateten` + Unicode `U+3190..=U+319F` auto-positioning with fallback glyphs).
+
+### Changed
+- **Text Shaping Engine Migrated from `rustybuzz` to `harfrust 0.16` (PR #35)**:
+  - Replaced `rustybuzz` with pure-Rust `harfrust` (HarfBuzz 15.2 port, `#![forbid(unsafe_code)]`) with native 32-bit `GlyphId` support and zero-copy `Blob::Shared`, improving OpenType layout fidelity and Beyond 64K readiness while maintaining byte-identical determinism.
+- **Security CI Triad & Signed Release Hardening (PR #34)**:
+  - Added the Security CI Triad (`CODE-CI-02`) and removed caches from signed release builds.
+- **EPUB 3.3 Vertical Stylesheet Polish**:
+  - Added reflowable CSS styling for `.sorane-tcy`, `.sorane-emphasis`, `.sorane-warichu`/`.warichu`, and Kanbun Kundoku classes in `EPUB_VERTICAL_RL_BASE_CSS`.
+
+### Documentation
+- Updated `docs/css-typesetting-spec.md`, `docs/prepress-pdfx4-spec.md`, `crates/sorane-typeset/README.md`, and `crates/sorane-typeset/wasm/loader.d.mts` for v1.6.0.
+
 ## [1.5.0] - 2026-12-31
 
 ### Added
-- **Mermaid v13 Direct Markdown Typesetting (`sorane-mark` 1.3)**:
+- **Mermaid v13 Direct Markdown Typesetting (`sorane-mark` 1.3, PR #33)**:
   - Upgraded the `cli` Markdown pipeline dependency from `sorane-mark` `1.2` to `1.3`, bringing full Mermaid v13 support (all 34 diagram types including `json` / `yaml` data diagrams, `c4-beta`, embedded diagrams, `swimlane`, `layout: grid`, and `$$...$$` math labels) with statically resolved SVG colors directly into PDF and EPUB CLI rendering.
 - **Compact `VariantGroups` Packing in Glyph Catalog Engine (PR #32)**:
   - Added compact 1-, 2-, and 3-column packing for `VariantGroups` in the streaming glyph catalog and variant-group specimen engine.

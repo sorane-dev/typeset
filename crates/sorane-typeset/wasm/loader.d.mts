@@ -54,6 +54,8 @@ export interface ImpositionOptions {
   first_page_alone?: boolean;
   creep_pt?: number;
   spine_width_pt?: number;
+  signature_pages?: number;
+  collation_marks?: boolean;
 }
 
 export interface PrepressOptions {
