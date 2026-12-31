@@ -2347,8 +2347,14 @@ fn run() -> Result<(), String> {
             let pdf_bytes = if cfg.check {
                 Vec::new()
             } else {
-                render_pdf_with_metadata(&tree, &fonts, &effective_pdf, &cfg.pdf_metadata)
-                    .map_err(|e| e.to_string())?
+                render_pdf_with_prepress(
+                    &tree,
+                    &fonts,
+                    &effective_pdf,
+                    &cfg.pdf_metadata,
+                    &cfg.prepress,
+                )
+                .map_err(|e| e.to_string())?
             };
             (tree, pdf_bytes)
         }

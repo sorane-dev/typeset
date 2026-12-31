@@ -1001,11 +1001,15 @@ fn new_page(
     PageFragment {
         page_number,
         display_page_number: page_number,
+        page_counter_style: None,
         page_name: None,
         size: page_size,
         margin_pt: margins,
         bleed_pt: 0.0,
         marks: PageMarks::default(),
+        marks_style: crate::style::MarkStyle::default(),
+        fold_marks_x_pt: Vec::new(),
+        baseline_grid_pt: None,
         items,
     }
 }
@@ -1657,6 +1661,7 @@ pub fn paginate_catalog(
                     page_index: section_start_page,
                     y_pt: margins.top,
                     html_id: Some(format!("sec-{sec_idx}")),
+                    open: None,
                 });
                 let cols = columns.unwrap_or(doc.page.columns).max(1);
                 let rws = rows.unwrap_or(doc.page.rows).max(1);
@@ -1833,6 +1838,7 @@ pub fn paginate_catalog(
                                 page_index: page_num - 1,
                                 y_pt: y,
                                 html_id: (!entry.id.is_empty()).then(|| entry.id.clone()),
+                                open: None,
                             });
                         }
 
@@ -1931,6 +1937,7 @@ pub fn paginate_catalog(
                     page_index: section_start_page,
                     y_pt: margins.top,
                     html_id: Some(format!("sec-{sec_idx}")),
+                    open: None,
                 });
                 let cpr = chips_per_row.unwrap_or(8).max(1);
                 let chip_gap = 3.2_f32;
@@ -2104,6 +2111,7 @@ pub fn paginate_catalog(
                             page_index: pages.len(),
                             y_pt: cur_y,
                             html_id: Some(group_anchor),
+                            open: None,
                         });
                     }
                     if page_first_head.is_empty() {
@@ -2235,5 +2243,6 @@ pub fn paginate_catalog(
             converged: true,
         },
         index_entries: Vec::new(),
+        reading_progression: crate::style::WritingMode::HorizontalTb,
     })
 }
