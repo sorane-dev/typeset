@@ -107,7 +107,9 @@ impl Paginator<'_> {
             loop {
                 for (i, side) in sides.iter().enumerate() {
                     if left[i] == 0 {
-                        let id = *side.last().unwrap();
+                        let Some(&id) = side.last() else {
+                            return false;
+                        };
                         let BoxKind::TableCell {
                             colspan: 1,
                             rowspan: n @ 1..,
@@ -160,14 +162,9 @@ impl Paginator<'_> {
                         ids.len() == 1 && self.tree.get(ids[0]).tag.as_deref() == Some("th")
                     })
             }) {
-            Some(self.shape_pair(
-                pairs.next().unwrap(),
-                half,
-                false,
-                table.id,
-                0,
-                max_page_strip_w.min(140.0),
-            ))
+            pairs.next().map(|pair| {
+                self.shape_pair(pair, half, false, table.id, 0, max_page_strip_w.min(140.0))
+            })
         } else {
             None
         };
@@ -545,6 +542,9 @@ impl Paginator<'_> {
         let b = self.tree.get(box_id).clone();
         match kind {
             ReplacedKind::Svg { xml } => {
+                if xml.len() > crate::svg_compat::MAX_SVG_BYTES {
+                    return None;
+                }
                 let bytes = xml.as_bytes();
                 let (iw, ih) = measure_svg_intrinsic_size(bytes, &self.usvg_fontdb, (72.0, 48.0));
                 let scale = (max_w / iw).min(max_h / ih).min(1.0);
@@ -897,6 +897,13 @@ impl Paginator<'_> {
     }
 
     fn comparison_content(&self, id: BoxId) -> bool {
+        self.comparison_content_depth(id, 0)
+    }
+
+    fn comparison_content_depth(&self, id: BoxId, depth: usize) -> bool {
+        if depth >= crate::layout::MAX_LAYOUT_DEPTH {
+            return false;
+        }
         let parent = self.tree.get(id);
         parent.children.iter().all(|&child| {
             let b = self.tree.get(child);
@@ -913,7 +920,7 @@ impl Paginator<'_> {
                         || (matches!(parent.kind, BoxKind::TableCell { .. })
                             && (matches!(b.tag.as_deref(), Some("p" | "figure" | "div"))
                                 || matches!(b.kind, BoxKind::AnonymousBlock))))
-                        && self.comparison_content(child)
+                        && self.comparison_content_depth(child, depth + 1)
                 }
             }
         })

@@ -1,7 +1,129 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const loaded = new Map();
+const initializedModules = new WeakMap();
+const fontBundleStates = new WeakMap();
 const MAX_LOADED_CACHE = 16;
+const MAX_BINARY_OPTION_BYTES = 16 * 1024 * 1024;
+const DISALLOWED_ASSET_PROTOCOLS = new Set(["data:", "blob:", "javascript:", "vbscript:"]);
+const SHA384_SRI_RE = /^sha384-[A-Za-z0-9+/]{64}$/;
+const BUILTIN_WASM_INTEGRITY = /* @WASM_INTEGRITY_MAP@ */ null;
+const manifestCache = new Map();
+const textEncoder = new TextEncoder();
+
+function toDigestBytes(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (typeof input === "string") return textEncoder.encode(input);
+  throw new TypeError("input must be a Uint8Array, ArrayBuffer, ArrayBufferView, or string");
+}
+
+function bytesToBase64Integrity(bytes) {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Compute a CNSA 2.0 compliant SHA-384 SRI digest (`sha384-<base64>`) for raw bytes.
+ */
+export async function computeBytesSha384Sri(input) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error("SubtleCrypto is required to verify WebAssembly integrity");
+  }
+  const bytes = toDigestBytes(input);
+  const digest = new Uint8Array(await subtle.digest("SHA-384", bytes));
+  return `sha384-${bytesToBase64Integrity(digest)}`;
+}
+
+/**
+ * Verify raw bytes against an expected SHA-384 SRI digest (`sha384-<64 base64 chars>`).
+ * Fails closed on invalid digest format or mismatch.
+ */
+export async function verifyBytesSha384(input, expectedSri, label = "@sorane/typeset WebAssembly artifact") {
+  if (typeof expectedSri !== "string" || !SHA384_SRI_RE.test(expectedSri)) {
+    throw new Error(`Invalid SHA-384 SRI digest for ${label}: ${String(expectedSri)}`);
+  }
+  const actual = await computeBytesSha384Sri(input);
+  if (actual !== expectedSri) {
+    throw new Error(`SHA-384 integrity mismatch for ${label} (expected ${expectedSri}, got ${actual})`);
+  }
+  return actual;
+}
+
+async function readManifestIntegrity(manifestUrl, key) {
+  const url = typeof manifestUrl === "string" ? new URL(manifestUrl, import.meta.url) : manifestUrl;
+  let pending = manifestCache.get(url.href);
+  if (!pending) {
+    pending = (async () => {
+      if (url.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
+        const { readFile } = await import("node:fs/promises");
+        return JSON.parse(await readFile(url, "utf8"));
+      }
+      const res = await fetch(url, { credentials: "same-origin", redirect: "error" });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch @sorane/typeset manifest (${res.status}): ${url.href}`);
+      }
+      return res.json();
+    })();
+    manifestCache.set(url.href, pending);
+    pending.catch(() => {
+      if (manifestCache.get(url.href) === pending) manifestCache.delete(url.href);
+    });
+  }
+  const manifest = await pending;
+  const entry = manifest?.files?.[key];
+  const sri = typeof entry?.integrity === "string"
+    ? entry.integrity
+    : typeof entry?.sha384 === "string"
+      ? entry.sha384
+      : null;
+  if (!sri || !SHA384_SRI_RE.test(sri)) {
+    throw new Error(`Missing or invalid SHA-384 integrity entry for "${key}" in ${url.href}`);
+  }
+  return sri;
+}
+
+async function resolveExpectedIntegrity(options, variant, hasCustomWasm) {
+  const explicitSri = own(options, "wasmIntegrity");
+  if (explicitSri !== undefined && explicitSri !== null) {
+    if (typeof explicitSri !== "string" || !SHA384_SRI_RE.test(explicitSri)) {
+      throw new Error(`Invalid SHA-384 SRI digest for @sorane/typeset: ${String(explicitSri)}`);
+    }
+    return explicitSri;
+  }
+  if (own(options, "allowUnverified") === true) {
+    return null;
+  }
+  if (hasCustomWasm) {
+    throw new Error(
+      "Missing required SHA-384 wasmIntegrity for custom @sorane/typeset Wasm input; pass options.wasmIntegrity or explicitly set allowUnverified: true",
+    );
+  }
+  const key = `${variant}/sorane_typeset_bg.wasm`;
+  const builtin = BUILTIN_WASM_INTEGRITY && typeof BUILTIN_WASM_INTEGRITY === "object"
+    ? BUILTIN_WASM_INTEGRITY[key]
+    : undefined;
+  if (typeof builtin === "string" && SHA384_SRI_RE.test(builtin)) {
+    return builtin;
+  }
+  const manifestTarget = own(options, "manifestUrl") ?? new URL("./manifest.json", import.meta.url);
+  return readManifestIntegrity(manifestTarget, key);
+}
+
+function own(obj, key) {
+  return obj !== null && typeof obj === "object" && Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
 
 function resolveVariant(variant) {
   const name = variant ?? "full";
@@ -11,40 +133,117 @@ function resolveVariant(variant) {
   return name;
 }
 
+function validateAssetUrl(raw, label) {
+  if (typeof raw !== "string" && !(raw instanceof URL)) {
+    throw new TypeError(`${label} must be a string or URL`);
+  }
+  const url = typeof raw === "string" ? new URL(raw, import.meta.url) : raw;
+  if (DISALLOWED_ASSET_PROTOCOLS.has(url.protocol.toLowerCase())) {
+    throw new Error(`${label} uses disallowed protocol "${url.protocol}"`);
+  }
+  return url;
+}
+
 /**
  * Initialize and cache the `@sorane/typeset` WebAssembly module.
  * Works seamlessly in both browsers (`fetch`) and Node.js (`file://`).
  */
 export async function initTypeset(options = {}) {
-  const variant = resolveVariant(options.variant);
+  const variant = resolveVariant(own(options, "variant"));
+  const rawModuleUrl = own(options, "moduleUrl");
+  const rawWasmUrl = own(options, "wasmUrl");
+  const rawWasmBytes = own(options, "wasmBytes");
+  const rawWasmIntegrity = own(options, "wasmIntegrity");
+  const rawManifestUrl = own(options, "manifestUrl");
+  const allowUnverified = own(options, "allowUnverified") === true;
+  const isCompiledModule =
+    typeof WebAssembly !== "undefined" && rawWasmBytes instanceof WebAssembly.Module;
+
+  const moduleUrl =
+    rawModuleUrl !== undefined
+      ? validateAssetUrl(rawModuleUrl, "options.moduleUrl")
+      : new URL(`./${variant}/sorane_typeset.js`, import.meta.url);
+  const wasmUrl =
+    rawWasmUrl !== undefined
+      ? validateAssetUrl(rawWasmUrl, "options.wasmUrl")
+      : new URL(`./${variant}/sorane_typeset_bg.wasm`, import.meta.url);
+
   const customKey =
-    options.moduleUrl || options.wasmUrl || options.wasmBytes
-      ? `${variant}:${String(options.moduleUrl ?? "")}:${String(options.wasmUrl ?? "")}:${options.wasmBytes ? "bytes" : ""}`
+    rawModuleUrl !== undefined || rawWasmUrl !== undefined || rawWasmBytes !== undefined ||
+    rawWasmIntegrity !== undefined || rawManifestUrl !== undefined || allowUnverified
+      ? JSON.stringify([
+          variant,
+          moduleUrl.href,
+          wasmUrl.href,
+          rawWasmIntegrity ?? "",
+          rawManifestUrl !== undefined ? String(rawManifestUrl) : "",
+          allowUnverified,
+          Boolean(rawWasmBytes),
+        ])
       : variant;
 
   const existing = loaded.get(customKey);
-  if (existing && !options.wasmBytes) return existing;
+  if (existing && !rawWasmBytes) return existing;
 
   const ready = (async () => {
-    const moduleTarget = options.moduleUrl ?? new URL(`./${variant}/sorane_typeset.js`, import.meta.url);
-    const mod = await import(typeof moduleTarget === "string" ? moduleTarget : moduleTarget.href);
+    const mod = await import(moduleUrl.href);
+    const initIdentity = rawWasmBytes ? Symbol("wasmBytes") : wasmUrl.href;
+    const prevIdentity = initializedModules.get(mod);
+    if (prevIdentity !== undefined) {
+      if (prevIdentity !== initIdentity) {
+        throw new Error(
+          `Cannot re-initialize already loaded @sorane/typeset module "${moduleUrl.href}" with different WASM source`,
+        );
+      }
+      return mod;
+    }
 
-    if (options.wasmBytes) {
-      await mod.default({ module_or_path: options.wasmBytes });
-    } else {
-      const wasmTarget = options.wasmUrl ?? new URL(`./${variant}/sorane_typeset_bg.wasm`, import.meta.url);
-      const url = typeof wasmTarget === "string" ? new URL(wasmTarget, import.meta.url) : wasmTarget;
-      if (url.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
-        const { readFile } = await import("node:fs/promises");
-        await mod.default({ module_or_path: await readFile(url) });
+    if (isCompiledModule) {
+      await mod.default({ module_or_path: rawWasmBytes });
+    } else if (rawWasmBytes) {
+      const expectedSri = await resolveExpectedIntegrity(options, variant, true);
+      const bytes = toDigestBytes(rawWasmBytes);
+      if (expectedSri) {
+        await verifyBytesSha384(bytes, expectedSri, "@sorane/typeset Wasm bytes");
+        const compiled = await WebAssembly.compile(bytes);
+        await mod.default({ module_or_path: compiled });
       } else {
-        await mod.default({ module_or_path: url });
+        await mod.default({ module_or_path: bytes });
+      }
+    } else {
+      const expectedSri = await resolveExpectedIntegrity(options, variant, rawWasmUrl !== undefined);
+      if (wasmUrl.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
+        const { readFile } = await import("node:fs/promises");
+        const bytes = await readFile(wasmUrl);
+        if (expectedSri) {
+          await verifyBytesSha384(bytes, expectedSri, wasmUrl.href);
+          const compiled = await WebAssembly.compile(bytes);
+          await mod.default({ module_or_path: compiled });
+        } else {
+          await mod.default({ module_or_path: bytes });
+        }
+      } else if (expectedSri) {
+        const res = await fetch(wasmUrl, {
+          integrity: expectedSri,
+          credentials: "same-origin",
+          redirect: "error",
+        });
+        if (!res.ok) {
+          throw new Error(`Failed to fetch @sorane/typeset Wasm (${res.status}): ${wasmUrl.href}`);
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        await verifyBytesSha384(bytes, expectedSri, wasmUrl.href);
+        const compiled = await WebAssembly.compile(bytes);
+        await mod.default({ module_or_path: compiled });
+      } else {
+        await mod.default({ module_or_path: wasmUrl });
       }
     }
+    initializedModules.set(mod, initIdentity);
     return mod;
   })();
 
-  if (!options.wasmBytes) {
+  if (!rawWasmBytes) {
     if (loaded.size >= MAX_LOADED_CACHE && !loaded.has(customKey)) {
       const oldestKey = loaded.keys().next().value;
       if (oldestKey !== undefined) loaded.delete(oldestKey);
@@ -57,11 +256,45 @@ export async function initTypeset(options = {}) {
   return ready;
 }
 
-function isFontBundleHandle(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) && "raw" in value;
+function getFontBundleState(value) {
+  if (value === null || typeof value !== "object") return undefined;
+  return fontBundleStates.get(value);
 }
 
-function bytesToBase64(bytes) {
+function validateFaceIndex(value, label) {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new RangeError(`${label} must be a non-negative 32-bit integer`);
+  }
+  return value;
+}
+
+function validateFontWeight(value, label) {
+  if (!Number.isInteger(value) || value < 1 || value > 1000) {
+    throw new RangeError(`${label} must be an integer between 1 and 1000`);
+  }
+  return value;
+}
+
+function validateExtraCss(options) {
+  const extraCss = own(options, "extraCss");
+  if (extraCss !== undefined && typeof extraCss !== "string") {
+    throw new TypeError("options.extraCss must be a string");
+  }
+  return extraCss;
+}
+
+function serializeJsonArg(value, label) {
+  if (typeof value === "string") return value;
+  if (value !== null && typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  throw new TypeError(`${label} must be a JSON string or object`);
+}
+
+function bytesToBase64(bytes, label) {
+  if (bytes.byteLength > MAX_BINARY_OPTION_BYTES) {
+    throw new RangeError(`${label} exceeds ${MAX_BINARY_OPTION_BYTES} byte limit`);
+  }
   if (typeof Buffer !== "undefined") {
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
   }
@@ -76,21 +309,34 @@ function bytesToBase64(bytes) {
 function toPdfOptionsJson(options) {
   if (!options) return undefined;
   const payload = {};
-  if (options.title !== undefined) payload.title = options.title;
-  if (options.lang !== undefined) payload.lang = options.lang;
-  if (options.author !== undefined) payload.author = options.author;
-  if (options.authors !== undefined) payload.authors = options.authors;
-  if (options.subject !== undefined) payload.subject = options.subject;
-  if (options.keywords !== undefined) payload.keywords = options.keywords;
-  if (options.creator !== undefined) payload.creator = options.creator;
-  if (options.documentId !== undefined) payload.document_id = options.documentId;
-  if (options.tagged !== undefined) payload.tagged = options.tagged;
-  if (options.standard !== undefined) payload.standard = options.standard;
-  if (options.enableLinks !== undefined) payload.enable_links = options.enableLinks;
-  if (options.outputIntentName !== undefined) payload.output_intent_name = options.outputIntentName;
-  if (options.cmykProfile !== undefined) {
-    const view = toUint8Array(options.cmykProfile, "options.cmykProfile");
-    payload.cmyk_profile_base64 = bytesToBase64(view);
+  const title = own(options, "title");
+  const lang = own(options, "lang");
+  const author = own(options, "author");
+  const authors = own(options, "authors");
+  const subject = own(options, "subject");
+  const keywords = own(options, "keywords");
+  const creator = own(options, "creator");
+  const documentId = own(options, "documentId");
+  const tagged = own(options, "tagged");
+  const standard = own(options, "standard");
+  const enableLinks = own(options, "enableLinks");
+  const outputIntentName = own(options, "outputIntentName");
+  const cmykProfile = own(options, "cmykProfile");
+  if (title !== undefined) payload.title = title;
+  if (lang !== undefined) payload.lang = lang;
+  if (author !== undefined) payload.author = author;
+  if (authors !== undefined) payload.authors = authors;
+  if (subject !== undefined) payload.subject = subject;
+  if (keywords !== undefined) payload.keywords = keywords;
+  if (creator !== undefined) payload.creator = creator;
+  if (documentId !== undefined) payload.document_id = documentId;
+  if (tagged !== undefined) payload.tagged = tagged;
+  if (standard !== undefined) payload.standard = standard;
+  if (enableLinks !== undefined) payload.enable_links = enableLinks;
+  if (outputIntentName !== undefined) payload.output_intent_name = outputIntentName;
+  if (cmykProfile !== undefined) {
+    const view = toUint8Array(cmykProfile, "options.cmykProfile");
+    payload.cmyk_profile_base64 = bytesToBase64(view, "options.cmykProfile");
   }
   if (options.pageLayout !== undefined) payload.page_layout = options.pageLayout;
   if (options.prepress !== undefined) payload.prepress = options.prepress;
@@ -117,65 +363,75 @@ function addFontEntry(bundle, entry, index = 0) {
   if (!entry || typeof entry !== "object") {
     throw new TypeError(`fonts[${index}] must be an object with { role | family, bytes }`);
   }
-  const label = "family" in entry && entry.family !== undefined
-    ? `fonts[${index}] ("${entry.family}")`
-    : `fonts[${index}] (role "${entry.role}")`;
-  const view = toUint8Array(entry.bytes, `${label}.bytes`);
-  const faceIndex = entry.faceIndex ?? 0;
-  if ("family" in entry && entry.family !== undefined) {
-    if (typeof entry.family !== "string" || entry.family.trim().length === 0) {
+  const family = own(entry, "family");
+  const role = own(entry, "role");
+  const label = family !== undefined
+    ? `fonts[${index}] ("${family}")`
+    : `fonts[${index}] (role "${role}")`;
+  const view = toUint8Array(own(entry, "bytes"), `${label}.bytes`);
+  const faceIndex = validateFaceIndex(own(entry, "faceIndex") ?? 0, `${label}.faceIndex`);
+  if (family !== undefined) {
+    if (typeof family !== "string" || family.trim().length === 0) {
       throw new TypeError(`fonts[${index}].family must be a non-empty string`);
     }
-    return bundle.addNamedFont(entry.family, entry.weight ?? 400, Boolean(entry.italic), view, faceIndex);
+    const weight = validateFontWeight(own(entry, "weight") ?? 400, `${label}.weight`);
+    return bundle.addNamedFont(family, weight, Boolean(own(entry, "italic")), view, faceIndex);
   }
-  if (typeof entry.role !== "string" || entry.role.trim().length === 0) {
+  if (typeof role !== "string" || role.trim().length === 0) {
     throw new TypeError(`fonts[${index}] must specify a non-empty role or family`);
   }
-  return bundle.addFont(entry.role, view, faceIndex);
+  return bundle.addFont(role, view, faceIndex);
 }
 
 function wrapFontBundle(raw) {
-  let freed = false;
+  const state = { raw, freed: false };
   const ensureLive = () => {
-    if (freed) {
+    if (state.freed) {
       throw new Error("FontBundle handle has already been freed");
     }
   };
   const handle = {
-    raw,
+    get raw() {
+      ensureLive();
+      return state.raw;
+    },
     addFont(role, bytes, faceIndex = 0) {
       ensureLive();
       const view = toUint8Array(bytes, `addFont("${role}").bytes`);
-      return raw.addFont(role, view, faceIndex);
+      const idx = validateFaceIndex(faceIndex, `addFont("${role}").faceIndex`);
+      return state.raw.addFont(role, view, idx);
     },
     addNamedFont(family, bytes, options = {}) {
       ensureLive();
       const view = toUint8Array(bytes, `addNamedFont("${family}").bytes`);
-      return raw.addNamedFont(
+      const weight = validateFontWeight(own(options, "weight") ?? 400, `addNamedFont("${family}").weight`);
+      const idx = validateFaceIndex(own(options, "faceIndex") ?? 0, `addNamedFont("${family}").faceIndex`);
+      return state.raw.addNamedFont(
         family,
-        options.weight ?? 400,
-        Boolean(options.italic),
+        weight,
+        Boolean(own(options, "italic")),
         view,
-        options.faceIndex ?? 0,
+        idx,
       );
     },
     len() {
       ensureLive();
-      return raw.len();
+      return state.raw.len();
     },
     isEmpty() {
       ensureLive();
-      return raw.isEmpty();
+      return state.raw.isEmpty();
     },
     free() {
-      if (freed) return;
-      freed = true;
-      raw.free();
+      if (state.freed) return;
+      state.freed = true;
+      state.raw.free();
     },
   };
   if (typeof Symbol.dispose === "symbol") {
     handle[Symbol.dispose] = () => handle.free();
   }
+  fontBundleStates.set(handle, state);
   return handle;
 }
 
@@ -184,6 +440,9 @@ function wrapFontBundle(raw) {
  * Remember to call `bundle.free()` when finished (or pass an array directly to render functions).
  */
 export async function createFontBundle(fonts = [], initOptions = {}) {
+  if (!Array.isArray(fonts)) {
+    throw new TypeError("fonts must be an array of { role | family, bytes, ... }");
+  }
   const mod = await initTypeset(initOptions);
   const raw = new mod.WasmFontBundle();
   const handle = wrapFontBundle(raw);
@@ -199,8 +458,12 @@ export async function createFontBundle(fonts = [], initOptions = {}) {
 }
 
 async function withFontBundle(mod, fonts, fn) {
-  if (isFontBundleHandle(fonts)) {
-    return fn(fonts.raw);
+  const state = getFontBundleState(fonts);
+  if (state !== undefined) {
+    if (state.freed) {
+      throw new Error("FontBundle handle has already been freed");
+    }
+    return fn(state.raw);
   }
   if (!Array.isArray(fonts)) {
     throw new TypeError("fonts must be a FontBundle handle or an array of { role | family, bytes, ... }");
@@ -216,6 +479,19 @@ async function withFontBundle(mod, fonts, fn) {
   }
 }
 
+function renderInitOptions(options) {
+  const out = {};
+  const variant = own(options, "variant");
+  const wasmIntegrity = own(options, "wasmIntegrity");
+  const manifestUrl = own(options, "manifestUrl");
+  const allowUnverified = own(options, "allowUnverified");
+  if (variant !== undefined) out.variant = variant;
+  if (wasmIntegrity !== undefined) out.wasmIntegrity = wasmIntegrity;
+  if (manifestUrl !== undefined) out.manifestUrl = manifestUrl;
+  if (allowUnverified !== undefined) out.allowUnverified = allowUnverified;
+  return out;
+}
+
 /**
  * Lay out and serialize HTML5 + CSS Paged Media directly into deterministic PDF bytes.
  */
@@ -223,10 +499,11 @@ export async function renderHtmlToPdf(html, fonts, options = {}) {
   if (typeof html !== "string") {
     throw new TypeError("html must be a string");
   }
-  const mod = await initTypeset(options);
+  const extraCss = validateExtraCss(options);
+  const mod = await initTypeset(renderInitOptions(options));
   const optionsJson = toPdfOptionsJson(options);
   return withFontBundle(mod, fonts, (bundle) =>
-    mod.renderHtmlToPdf(html, options.extraCss ?? undefined, bundle, optionsJson),
+    mod.renderHtmlToPdf(html, extraCss, bundle, optionsJson),
   );
 }
 
@@ -252,9 +529,10 @@ export async function renderHtmlToFragmentJson(html, fonts, options = {}) {
   if (typeof html !== "string") {
     throw new TypeError("html must be a string");
   }
-  const mod = await initTypeset(options);
+  const extraCss = validateExtraCss(options);
+  const mod = await initTypeset(renderInitOptions(options));
   return withFontBundle(mod, fonts, (bundle) =>
-    mod.renderHtmlToFragmentJson(html, options.extraCss ?? undefined, bundle),
+    mod.renderHtmlToFragmentJson(html, extraCss, bundle),
   );
 }
 
@@ -263,9 +541,9 @@ export async function renderHtmlToFragmentJson(html, fonts, options = {}) {
  * into a single deterministic PDF.
  */
 export async function renderWebPubToPdf(manifest, resources, fonts, options = {}) {
-  const mod = await initTypeset(options);
-  const manifestJson = typeof manifest === "string" ? manifest : JSON.stringify(manifest);
-  const resourcesJson = typeof resources === "string" ? resources : JSON.stringify(resources);
+  const manifestJson = serializeJsonArg(manifest, "manifest");
+  const resourcesJson = serializeJsonArg(resources, "resources");
+  const mod = await initTypeset(renderInitOptions(options));
   const optionsJson = toPdfOptionsJson(options);
   return withFontBundle(mod, fonts, (bundle) =>
     mod.renderWebPubToPdf(manifestJson, resourcesJson, bundle, optionsJson),
@@ -275,25 +553,41 @@ export async function renderWebPubToPdf(manifest, resources, fonts, options = {}
 function toEpubOptionsJson(options) {
   if (!options) return undefined;
   const payload = {};
-  if (options.title !== undefined) payload.title = options.title;
-  if (options.lang !== undefined) payload.lang = options.lang;
-  if (options.identifier !== undefined) payload.identifier = options.identifier;
-  if (options.modified !== undefined) payload.modified = options.modified;
-  if (options.author !== undefined) payload.author = options.author;
-  if (options.authors !== undefined) payload.authors = options.authors;
-  if (options.publisher !== undefined) payload.publisher = options.publisher;
-  if (options.description !== undefined) payload.description = options.description;
-  if (options.subjects !== undefined) payload.subjects = options.subjects;
-  if (options.rights !== undefined) payload.rights = options.rights;
-  if (options.writingMode !== undefined) payload.writing_mode = options.writingMode;
-  if (options.includeBaseCss !== undefined) payload.include_base_css = options.includeBaseCss;
-  if (options.includeNcx !== undefined) payload.include_ncx = options.includeNcx;
-  if (options.tocTitle !== undefined) payload.toc_title = options.tocTitle;
-  if (options.coverImage !== undefined) {
-    const view = toUint8Array(options.coverImage, "options.coverImage");
-    payload.cover_image_base64 = bytesToBase64(view);
+  const title = own(options, "title");
+  const lang = own(options, "lang");
+  const identifier = own(options, "identifier");
+  const modified = own(options, "modified");
+  const author = own(options, "author");
+  const authors = own(options, "authors");
+  const publisher = own(options, "publisher");
+  const description = own(options, "description");
+  const subjects = own(options, "subjects");
+  const rights = own(options, "rights");
+  const writingMode = own(options, "writingMode");
+  const includeBaseCss = own(options, "includeBaseCss");
+  const includeNcx = own(options, "includeNcx");
+  const tocTitle = own(options, "tocTitle");
+  const coverImage = own(options, "coverImage");
+  const coverMediaType = own(options, "coverMediaType");
+  if (title !== undefined) payload.title = title;
+  if (lang !== undefined) payload.lang = lang;
+  if (identifier !== undefined) payload.identifier = identifier;
+  if (modified !== undefined) payload.modified = modified;
+  if (author !== undefined) payload.author = author;
+  if (authors !== undefined) payload.authors = authors;
+  if (publisher !== undefined) payload.publisher = publisher;
+  if (description !== undefined) payload.description = description;
+  if (subjects !== undefined) payload.subjects = subjects;
+  if (rights !== undefined) payload.rights = rights;
+  if (writingMode !== undefined) payload.writing_mode = writingMode;
+  if (includeBaseCss !== undefined) payload.include_base_css = includeBaseCss;
+  if (includeNcx !== undefined) payload.include_ncx = includeNcx;
+  if (tocTitle !== undefined) payload.toc_title = tocTitle;
+  if (coverImage !== undefined) {
+    const view = toUint8Array(coverImage, "options.coverImage");
+    payload.cover_image_base64 = bytesToBase64(view, "options.coverImage");
   }
-  if (options.coverMediaType !== undefined) payload.cover_media_type = options.coverMediaType;
+  if (coverMediaType !== undefined) payload.cover_media_type = coverMediaType;
   return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined;
 }
 
@@ -304,9 +598,10 @@ export async function renderHtmlToEpub(html, options = {}) {
   if (typeof html !== "string") {
     throw new TypeError("html must be a string");
   }
-  const mod = await initTypeset(options);
+  const extraCss = validateExtraCss(options);
+  const mod = await initTypeset(renderInitOptions(options));
   const optionsJson = toEpubOptionsJson(options);
-  return mod.renderHtmlToEpub(html, options.extraCss ?? undefined, optionsJson);
+  return mod.renderHtmlToEpub(html, extraCss, optionsJson);
 }
 
 /**
@@ -314,9 +609,9 @@ export async function renderHtmlToEpub(html, options = {}) {
  * directly into deterministic EPUB 3.3 bytes (no fonts required).
  */
 export async function renderWebPubToEpub(manifest, resources, options = {}) {
-  const mod = await initTypeset(options);
-  const manifestJson = typeof manifest === "string" ? manifest : JSON.stringify(manifest);
-  const resourcesJson = typeof resources === "string" ? resources : JSON.stringify(resources);
+  const manifestJson = serializeJsonArg(manifest, "manifest");
+  const resourcesJson = serializeJsonArg(resources, "resources");
+  const mod = await initTypeset(renderInitOptions(options));
   const optionsJson = toEpubOptionsJson(options);
   return mod.renderWebPubToEpub(manifestJson, resourcesJson, optionsJson);
 }

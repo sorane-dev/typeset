@@ -17,7 +17,8 @@ build_variant() {
     "$target/wasm32-unknown-unknown/wasm-release/sorane_typeset.wasm"
   if command -v wasm-opt >/dev/null 2>&1; then
     wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
-      "$scratch/$variant/sorane_typeset_bg.wasm" -o "$scratch/$variant/sorane_typeset_bg.wasm"
+      "$scratch/$variant/sorane_typeset_bg.wasm" -o "$scratch/$variant/sorane_typeset_bg.opt.wasm"
+    mv -- "$scratch/$variant/sorane_typeset_bg.opt.wasm" "$scratch/$variant/sorane_typeset_bg.wasm"
   fi
 }
 
@@ -29,7 +30,13 @@ cp "$repo/crates/sorane-typeset/wasm/loader.mjs" \
   "$repo/crates/sorane-typeset/wasm/README.md" \
   "$repo/LICENSE-APACHE" "$repo/LICENSE-MIT" "$scratch/"
 
+node "$repo/crates/sorane-typeset/wasm/emit-manifest.mjs" "$scratch"
+
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$repo/crates/sorane-typeset/Cargo.toml" | head -n 1)
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+  echo "error: invalid crate version parsed from Cargo.toml: $version" >&2
+  exit 1
+fi
 cat > "$scratch/package.json" <<EOF
 {
   "name": "@sorane/typeset",
@@ -58,6 +65,8 @@ cat > "$scratch/package.json" <<EOF
   "files": [
     "loader.mjs",
     "loader.d.mts",
+    "manifest.json",
+    "SHA256SUMS.txt",
     "README.md",
     "LICENSE-APACHE",
     "LICENSE-MIT",
@@ -73,11 +82,12 @@ cat > "$scratch/package.json" <<EOF
       "types": "./loader.d.mts",
       "import": "./loader.mjs"
     },
+    "./manifest.json": "./manifest.json",
     "./full/*": "./full/*",
     "./compact/*": "./compact/*"
   }
 }
 EOF
 
-mkdir -p "$output"
-cp -R "$scratch/." "$output/"
+mkdir -p -- "$output"
+cp -R -- "$scratch/." "$output/"

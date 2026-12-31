@@ -75,6 +75,12 @@ fn fitness_class(r: f64) -> u8 {
 ///
 /// Returns `None` only when an unbreakable box exceeds the available measure even with
 /// emergency stretch, allowing callers to fall back safely to greedy + grapheme wrapping.
+/// Maximum Knuth-Plass stream items before falling back cleanly to linear greedy wrapping.
+pub(crate) const MAX_KP_ITEMS: usize = 8192;
+
+/// Maximum concurrent active breakpoint nodes retained per step to prevent zero-width O(N^2) blowup.
+const MAX_ACTIVE_NODES: usize = 128;
+
 pub fn solve_knuth_plass<F>(
     items: &[BreakItem],
     line_width_sp: F,
@@ -86,6 +92,9 @@ where
     if items.is_empty() {
         return Some(Vec::new());
     }
+    if items.len() > MAX_KP_ITEMS {
+        return None;
+    }
 
     // Precompute O(1) prefix sums of natural width, stretch, and shrink.
     let mut prefix = Vec::with_capacity(items.len() + 1);
@@ -95,10 +104,14 @@ where
         shrink: 0,
     });
     for &item in items {
-        let prev = *prefix.last().unwrap();
+        let prev = prefix.last().copied().unwrap_or(PrefixSums {
+            width: 0,
+            stretch: 0,
+            shrink: 0,
+        });
         let next = match item {
             BreakItem::Box { width_sp } => PrefixSums {
-                width: prev.width + width_sp,
+                width: prev.width.saturating_add(width_sp),
                 stretch: prev.stretch,
                 shrink: prev.shrink,
             },
@@ -108,9 +121,9 @@ where
                 shrink_sp,
                 ..
             } => PrefixSums {
-                width: prev.width + width_sp,
-                stretch: prev.stretch + stretch_sp,
-                shrink: prev.shrink + shrink_sp,
+                width: prev.width.saturating_add(width_sp),
+                stretch: prev.stretch.saturating_add(stretch_sp),
+                shrink: prev.shrink.saturating_add(shrink_sp),
             },
             BreakItem::Penalty { .. } => prev,
         };
@@ -200,17 +213,29 @@ where
         for &node_idx in &active {
             let a = arena[node_idx];
             let start = a.next_start;
+            if start > b {
+                if !is_forced {
+                    next_active.push(node_idx);
+                }
+                continue;
+            }
             let target = line_width_sp(a.line_num).max(1);
 
-            let line_w = (prefix[b].width - prefix[start].width) + pen_w;
+            let line_w = prefix[b]
+                .width
+                .saturating_sub(prefix[start].width)
+                .saturating_add(pen_w);
             let extra_ratio = params.ragged_stretch_ratio + emergency_ratio;
             let extra_sp = if extra_ratio > 0.0 {
                 (target as f64 * extra_ratio).round() as i64
             } else {
                 0
             };
-            let line_y = (prefix[b].stretch - prefix[start].stretch) + extra_sp;
-            let line_z = prefix[b].shrink - prefix[start].shrink;
+            let line_y = prefix[b]
+                .stretch
+                .saturating_sub(prefix[start].stretch)
+                .saturating_add(extra_sp);
+            let line_z = prefix[b].shrink.saturating_sub(prefix[start].shrink);
 
             let r = if line_w < target {
                 if line_y > 0 {
@@ -264,8 +289,19 @@ where
 
             // Discourage tiny orphan/widow trailing line on multi-line paragraphs.
             if b == final_idx && a.line_num >= 1 && params.short_last_line_demerit > 0 {
-                let content_end = if has_finishing_glue { b - 1 } else { b };
-                let natural_w = (prefix[content_end].width - prefix[start].width).max(0);
+                let content_end = if has_finishing_glue {
+                    b.saturating_sub(1)
+                } else {
+                    b
+                };
+                let natural_w = if content_end >= start {
+                    prefix[content_end]
+                        .width
+                        .saturating_sub(prefix[start].width)
+                        .max(0)
+                } else {
+                    0
+                };
                 let min_nice_w = (target as f64 * params.short_last_line_ratio).round() as i64;
                 if natural_w > 0 && natural_w < min_nice_w {
                     d += params.short_last_line_demerit;
@@ -306,6 +342,17 @@ where
             let idx = arena.len();
             arena.push(cand);
             next_active.push(idx);
+        }
+        if next_active.len() > MAX_ACTIVE_NODES {
+            next_active.select_nth_unstable_by(MAX_ACTIVE_NODES, |&lhs, &rhs| {
+                (arena[lhs].demerits, arena[lhs].line_num, lhs).cmp(&(
+                    arena[rhs].demerits,
+                    arena[rhs].line_num,
+                    rhs,
+                ))
+            });
+            next_active.truncate(MAX_ACTIVE_NODES);
+            next_active.sort_unstable();
         }
 
         active = next_active;
