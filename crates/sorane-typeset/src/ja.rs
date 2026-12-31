@@ -829,3 +829,144 @@ pub(crate) fn distribute_jlreq_justification(
     prefix[n] = cum;
     (deltas, prefix)
 }
+
+/// Map a base hiragana character to its vowel row (`あ`/`い`/`う`/`え`/`お`) for prolonged sound (`ー`) expansion.
+fn hiragana_vowel(ch: char) -> Option<char> {
+    match ch {
+        'あ' | 'ぁ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ'
+        | 'ま' | 'や' | 'ゃ' | 'ら' | 'わ' | 'ゎ' | 'ゕ' => Some('あ'),
+        'い' | 'ぃ' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ'
+        | 'み' | 'り' | 'ゐ' => Some('い'),
+        'う' | 'ぅ' | 'ゔ' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'っ' | 'ぬ' | 'ふ'
+        | 'ぶ' | 'ぷ' | 'む' | 'ゆ' | 'ゅ' | 'る' => Some('う'),
+        'え' | 'ぇ' | 'け' | 'げ' | 'ゖ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ'
+        | 'ぺ' | 'め' | 'れ' | 'ゑ' => Some('え'),
+        'お' | 'ぉ' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ'
+        | 'も' | 'よ' | 'ょ' | 'ろ' | 'を' => Some('お'),
+        _ => None,
+    }
+}
+
+/// Normalize a single hiragana character into `(primary_seion_kana, diacritic_rank)` per JIS X 4061
+/// (`0` = seion, `1` = small kana, `2` = dakuon, `3` = handakuon).
+fn normalize_hiragana_base(ch: char) -> (char, char) {
+    match ch {
+        'ぁ' => ('あ', '1'),
+        'ぃ' => ('い', '1'),
+        'ぅ' => ('う', '1'),
+        'ぇ' => ('え', '1'),
+        'ぉ' => ('お', '1'),
+        'っ' => ('つ', '1'),
+        'ゃ' => ('や', '1'),
+        'ゅ' => ('ゆ', '1'),
+        'ょ' => ('よ', '1'),
+        'ゎ' => ('わ', '1'),
+        'ゕ' => ('か', '1'),
+        'ゖ' => ('け', '1'),
+        'ゔ' => ('う', '2'),
+        'が' => ('か', '2'),
+        'ぎ' => ('き', '2'),
+        'ぐ' => ('く', '2'),
+        'げ' => ('け', '2'),
+        'ご' => ('こ', '2'),
+        'ざ' => ('さ', '2'),
+        'じ' => ('し', '2'),
+        'ず' => ('す', '2'),
+        'ぜ' => ('せ', '2'),
+        'ぞ' => ('そ', '2'),
+        'だ' => ('た', '2'),
+        'ぢ' => ('ち', '2'),
+        'づ' => ('つ', '2'),
+        'で' => ('て', '2'),
+        'ど' => ('と', '2'),
+        'ば' => ('は', '2'),
+        'び' => ('ひ', '2'),
+        'ぶ' => ('ふ', '2'),
+        'べ' => ('へ', '2'),
+        'ぼ' => ('ほ', '2'),
+        'ぱ' => ('は', '3'),
+        'ぴ' => ('ひ', '3'),
+        'ぷ' => ('ふ', '3'),
+        'ぺ' => ('へ', '3'),
+        'ぽ' => ('ほ', '3'),
+        other => (other, '0'),
+    }
+}
+
+/// Convert a character to lowercase ASCII (handling fullwidth forms) or hiragana (from katakana).
+fn to_hiragana_or_ascii(ch: char) -> char {
+    let cp = ch as u32;
+    if (0x30A1..=0x30F6).contains(&cp) {
+        return char::from_u32(cp - 0x60).unwrap_or(ch);
+    }
+    if (0xFF01..=0xFF5E).contains(&cp) {
+        let ascii = char::from_u32(cp - 0xFEE0).unwrap_or(ch);
+        return ascii.to_ascii_lowercase();
+    }
+    ch.to_ascii_lowercase()
+}
+
+/// Build a deterministic Japanese Gojuon (五十音順 / JIS X 4061) collation key from `raw`.
+///
+/// Converts katakana to hiragana, normalizes fullwidth ASCII, expands prolonged sound marks (`ー`)
+/// to the preceding vowel, strips dakuten/handakuten/small-kana into the primary key, and appends
+/// a secondary diacritic tie-breaker so `清音 < 拗促音 < 濁音 < 半濁音` sorts deterministically.
+pub fn normalize_ja_gojuon_key(raw: &str) -> String {
+    let mut primary = String::with_capacity(raw.len());
+    let mut secondary = String::with_capacity(raw.len());
+    let mut prev_kana: Option<char> = None;
+
+    for raw_ch in raw.trim().chars() {
+        if raw_ch.is_whitespace() || matches!(raw_ch, '・' | '　' | '-' | '‐' | '―') {
+            continue;
+        }
+        let ch = if raw_ch == 'ー' {
+            prev_kana.and_then(hiragana_vowel).unwrap_or('あ')
+        } else {
+            to_hiragana_or_ascii(raw_ch)
+        };
+        if ('\u{3041}'..='\u{3096}').contains(&ch) {
+            prev_kana = Some(ch);
+            let (base, rank) = normalize_hiragana_base(ch);
+            primary.push(base);
+            secondary.push(rank);
+        } else {
+            prev_kana = None;
+            primary.push(ch);
+            secondary.push('0');
+        }
+    }
+
+    primary.push('\0');
+    primary.push_str(&secondary);
+    primary
+}
+
+/// Classify a Japanese index entry into its Gojuon row heading `(sort_rank, heading)`.
+///
+/// Returns `(0, "あ") ..= (9, "わ")` for kana-headed entries and `(10, "英数・記号")` for
+/// ASCII, symbols, or un-annotated kanji entries.
+pub fn ja_gojuon_group_heading(raw: &str) -> (u8, &'static str) {
+    let first = raw
+        .trim()
+        .chars()
+        .find(|c| !c.is_whitespace() && !matches!(c, '「' | '『' | '（' | '(' | '[' | '"' | '\''))
+        .map(to_hiragana_or_ascii);
+    let Some(ch) = first else {
+        return (10, "英数・記号");
+    };
+    let (base, _) = normalize_hiragana_base(ch);
+    match base {
+        'あ' | 'い' | 'う' | 'え' | 'お' => (0, "あ"),
+        'か' | 'き' | 'く' | 'け' | 'こ' => (1, "か"),
+        'さ' | 'し' | 'す' | 'せ' | 'そ' => (2, "さ"),
+        'た' | 'ち' | 'つ' | 'て' | 'と' => (3, "た"),
+        'な' | 'に' | 'ぬ' | 'ね' | 'の' => (4, "な"),
+        'は' | 'ひ' | 'ふ' | 'へ' | 'ほ' => (5, "は"),
+        'ま' | 'み' | 'む' | 'め' | 'も' => (6, "ま"),
+        'や' | 'ゆ' | 'よ' => (7, "や"),
+        'ら' | 'り' | 'る' | 'れ' | 'ろ' => (8, "ら"),
+        'わ' | 'ゐ' | 'ゑ' | 'を' | 'ん' => (9, "わ"),
+        _ => (10, "英数・記号"),
+    }
+}

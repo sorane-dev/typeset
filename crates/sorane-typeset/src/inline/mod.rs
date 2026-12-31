@@ -1075,9 +1075,10 @@ impl PendingLine {
         {
             self.footnote_calls.push(fc);
         }
+        let eff_fs = fonts.effective_font_size(font_id, span.font_size_pt);
         let resolved_vars = fonts.resolve_variations(
             font_id,
-            span.font_size_pt,
+            eff_fs,
             span.font_weight,
             span.optical_sizing == FontOpticalSizing::Auto,
             &span.font_variations,
@@ -1089,7 +1090,7 @@ impl PendingLine {
             (session.measure_run_advance_full(
                 font_id,
                 run_text,
-                span.font_size_pt,
+                eff_fs,
                 is_rtl,
                 &eff_features,
                 &resolved_vars,
@@ -1156,16 +1157,18 @@ impl PendingLine {
             .max(lh)
             .max(self.ascent_pt + self.descent_pt + 1.5);
 
-        let baseline_shift_pt = if span.superscript {
-            -(span.font_size_pt * 0.35)
-        } else if span.subscript {
-            span.font_size_pt * 0.22
-        } else {
-            0.0
-        };
+        let face_shift_pt = -(fonts.face_baseline_shift_em(font_id) * span.font_size_pt);
+        let baseline_shift_pt = face_shift_pt
+            + if span.superscript {
+                -(span.font_size_pt * 0.35)
+            } else if span.subscript {
+                span.font_size_pt * 0.22
+            } else {
+                0.0
+            };
         self.runs.push(PositionedRun {
             font_id,
-            font_size_pt: span.font_size_pt,
+            font_size_pt: eff_fs,
             font_features: eff_features.into_owned(),
             font_variations: resolved_vars,
             bidi_level: span.bidi_level,
@@ -2444,10 +2447,11 @@ pub(crate) fn layout_inline_spans_with_widow_session(
                         .unwrap_or(FontId(0));
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
+                    let eff_fs = fonts.effective_font_size(fid, span.font_size_pt);
                     total_w += session.measure_run_advance_full(
                         fid,
                         s,
-                        span.font_size_pt,
+                        eff_fs,
                         false,
                         &[],
                         &[],
@@ -2810,9 +2814,10 @@ fn measure_run_width(
     session: &mut crate::font::ShapingSession<'_>,
 ) -> f32 {
     let fonts = session.bundle();
+    let eff_fs = fonts.effective_font_size(fid, span.font_size_pt);
     let resolved_vars = fonts.resolve_variations(
         fid,
-        span.font_size_pt,
+        eff_fs,
         span.font_weight,
         span.optical_sizing == FontOpticalSizing::Auto,
         &span.font_variations,
@@ -2821,7 +2826,7 @@ fn measure_run_width(
     (session.measure_run_advance_full(
         fid,
         text,
-        span.font_size_pt,
+        eff_fs,
         is_rtl,
         &span.font_features,
         &resolved_vars,

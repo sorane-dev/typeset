@@ -20,12 +20,12 @@ pub use types::{
     ComputedStyle, Direction, Display, FlexDirectionStyle, FlexWrapStyle, FloatValue,
     FontOpticalSizing, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
     JustifyContentStyle, LineBreak, LineGrid, LineSnap, ListStylePosition, LogicalEdges,
-    MarginTrim, ObjectFit, Overflow, OverflowWrap, OverprintMode, ParagraphStartBracket,
-    PhysicalEdges, PositionValue, ProcessingStep, PseudoStyles, RubyAlign, RubyMerge, RubyOverhang,
-    RubyPosition, StyledTree, TableLayout, TextAlign, TextAlignLast, TextAutospace,
-    TextCombineUpright, TextDecorationStyle, TextEmphasisPosition, TextOrientation,
-    TextSpacingTrim, TextTransform, TextUnderlinePosition, TextWrap, UnicodeBidi, VerticalAlign,
-    Visibility, WritingMode,
+    MarginTrim, MojigumiPreset, ObjectFit, Overflow, OverflowWrap, OverprintMode,
+    ParagraphStartBracket, PhysicalEdges, PositionValue, ProcessingStep, PseudoStyles, RubyAlign,
+    RubyMerge, RubyOverhang, RubyPosition, RunningFit, StyledTree, TableLayout, TextAlign,
+    TextAlignLast, TextAutospace, TextCombineUpright, TextDecorationStyle, TextEmphasisPosition,
+    TextOrientation, TextSpacingTrim, TextTransform, TextUnderlinePosition, TextWrap, UnicodeBidi,
+    VerticalAlign, Visibility, WritingMode,
 };
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.

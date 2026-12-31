@@ -2497,6 +2497,64 @@ fn apply_property(
                     .insert("--sorane-widow-chars".to_owned(), n.min(6).to_string());
             }
         }
+        "-sorane-mojigumi-preset" => {
+            if let Some(preset) = super::MojigumiPreset::parse_css(trimmed) {
+                style.custom_properties.insert(
+                    "--sorane-mojigumi-preset".to_owned(),
+                    preset.css_name().to_owned(),
+                );
+                match preset {
+                    super::MojigumiPreset::Standard => {
+                        style.text_spacing_trim = TextSpacingTrim::Normal;
+                        style.space_all = false;
+                        style.custom_properties.insert(
+                            "--sorane-paragraph-start-bracket".to_owned(),
+                            super::ParagraphStartBracket::Auto.css_name().to_owned(),
+                        );
+                    }
+                    super::MojigumiPreset::YakumonoHankaku => {
+                        style.text_spacing_trim = TextSpacingTrim::TrimAll;
+                        style.space_all = false;
+                        style.custom_properties.insert(
+                            "--sorane-paragraph-start-bracket".to_owned(),
+                            super::ParagraphStartBracket::Flush.css_name().to_owned(),
+                        );
+                    }
+                    super::MojigumiPreset::GyomatsuHankaku => {
+                        style.text_spacing_trim = TextSpacingTrim::Normal;
+                        style.space_all = false;
+                        style.hanging_punctuation = HangingPunctuation::AllowEnd;
+                        style.custom_properties.insert(
+                            "--sorane-paragraph-start-bracket".to_owned(),
+                            super::ParagraphStartBracket::HalfWidth
+                                .css_name()
+                                .to_owned(),
+                        );
+                    }
+                    super::MojigumiPreset::GyomatsuZenkaku => {
+                        style.text_spacing_trim = TextSpacingTrim::SpaceAll;
+                        style.space_all = true;
+                        style.hanging_punctuation = HangingPunctuation::None;
+                        style.custom_properties.insert(
+                            "--sorane-paragraph-start-bracket".to_owned(),
+                            super::ParagraphStartBracket::FullWidth
+                                .css_name()
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        "-sorane-spread-span" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "none" || lower == "auto" {
+                style.custom_properties.remove("--sorane-local-spread-span");
+            } else if lower == "both" || lower == "spread" {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-spread-span".to_owned(), "both".to_owned());
+            }
+        }
         // Screen-only and currently unmodeled properties are safely ignored per spec.
         _ => {}
     }

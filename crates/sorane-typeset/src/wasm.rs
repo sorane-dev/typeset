@@ -108,11 +108,12 @@ pub fn parse_pdf_standard(raw: &str) -> Result<PdfStandard, String> {
         "pdf-a3b" | "pdf/a-3b" | "pdfa3b" => Ok(PdfStandard::PdfA3b),
         "pdf-a4" | "pdf/a-4" | "pdfa4" => Ok(PdfStandard::PdfA4),
         "pdf-x4" | "pdf/x-4" | "pdfx4" => Ok(PdfStandard::PdfX4),
+        "pdf-x6" | "pdf/x-6" | "pdfx6" => Ok(PdfStandard::PdfX6),
         "pdf-ua1" | "pdf/ua-1" | "pdfua1" => Ok(PdfStandard::PdfUa1),
         "pdf-a2b-ua1" | "pdf/a-2b+ua-1" | "pdfa2b-ua1" | "pdfa2bua1" => Ok(PdfStandard::PdfA2bUa1),
         "pdf-a3b-ua1" | "pdf/a-3b+ua-1" | "pdfa3b-ua1" | "pdfa3bua1" => Ok(PdfStandard::PdfA3bUa1),
         other => Err(format!(
-            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a3b, pdf-a4, pdf-x4, pdf-ua1, pdf-a2b-ua1, or pdf-a3b-ua1"
+            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a3b, pdf-a4, pdf-x4, pdf-x6, pdf-ua1, pdf-a2b-ua1, or pdf-a3b-ua1"
         )),
     }
 }
@@ -497,6 +498,87 @@ mod bindings {
             Ok(pdf_bytes) => crate::pdf::preflight_pdf(&tree, &pdf_bytes, &pdf_opts, &prepress),
             Err(_) => crate::pdf::preflight_fragment_tree(&tree, &pdf_opts, &prepress),
         };
+        serde_json::to_string(&report).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Run commercial offset prepress preflight and return a standalone HTML certificate.
+    #[wasm_bindgen(js_name = preflightHtmlToHtmlReport)]
+    pub fn preflight_html_to_html_report_js(
+        html: &str,
+        extra_css: Option<String>,
+        fonts: &WasmFontBundle,
+        options_json: Option<String>,
+    ) -> Result<String, JsError> {
+        let (pdf_opts, pdf_meta, prepress) =
+            parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
+                .map_err(|e| JsError::new(&e))?;
+        let css_slices: Vec<&str> = extra_css
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .collect();
+        let doc = prepare_document(html, &css_slices);
+        let effective_fonts = fonts.inner.effective_for_stylesheet(&doc.stylesheet);
+        let tree =
+            paginate_document(&doc, &effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+        let mut non_strict = prepress.clone();
+        non_strict.strict_preflight = false;
+        let report = match crate::pdf::render_pdf_with_prepress(
+            &tree,
+            &effective_fonts,
+            &pdf_opts,
+            &pdf_meta,
+            &non_strict,
+        ) {
+            Ok(pdf_bytes) => crate::pdf::preflight_pdf(&tree, &pdf_bytes, &pdf_opts, &prepress),
+            Err(_) => crate::pdf::preflight_fragment_tree(&tree, &pdf_opts, &prepress),
+        };
+        Ok(crate::pdf::preflight_report_to_html(&report))
+    }
+
+    /// Paginate two HTML5 editions and return their structured [`crate::diff::DocumentDiffReport`] JSON.
+    #[wasm_bindgen(js_name = diffHtmlToJson)]
+    pub fn diff_html_to_json_js(
+        old_html: &str,
+        new_html: &str,
+        extra_css: Option<String>,
+        fonts: &WasmFontBundle,
+    ) -> Result<String, JsError> {
+        let css_slices: Vec<&str> = extra_css
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .collect();
+        let old_doc = prepare_document(old_html, &css_slices);
+        let new_doc = prepare_document(new_html, &css_slices);
+        let old_fonts = fonts.inner.effective_for_stylesheet(&old_doc.stylesheet);
+        let new_fonts = fonts.inner.effective_for_stylesheet(&new_doc.stylesheet);
+        let old_tree =
+            paginate_document(&old_doc, &old_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+        let new_tree =
+            paginate_document(&new_doc, &new_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+        let report = crate::diff::diff_fragment_trees(&old_tree, &new_tree);
+        serde_json::to_string(&report).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Paginate HTML5 and return commercial book structure / signature plan diagnostics JSON.
+    #[wasm_bindgen(js_name = analyzeBookStructureToJson)]
+    pub fn analyze_book_structure_to_json_js(
+        html: &str,
+        extra_css: Option<String>,
+        fonts: &WasmFontBundle,
+        signature_pages: Option<u32>,
+    ) -> Result<String, JsError> {
+        let css_slices: Vec<&str> = extra_css
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .collect();
+        let doc = prepare_document(html, &css_slices);
+        let effective_fonts = fonts.inner.effective_for_stylesheet(&doc.stylesheet);
+        let tree =
+            paginate_document(&doc, &effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+        let report = tree.analyze_book_structure(signature_pages.unwrap_or(16) as usize);
         serde_json::to_string(&report).map_err(|e| JsError::new(&e.to_string()))
     }
 

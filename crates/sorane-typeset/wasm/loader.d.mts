@@ -15,6 +15,7 @@ export type PdfStandard =
   | "pdf-a3b"
   | "pdf-a4"
   | "pdf-x4"
+  | "pdf-x6"
   | "pdf-ua1"
   | "pdf-a2b-ua1"
   | "pdf-a3b-ua1";
@@ -86,6 +87,15 @@ export interface PrepressOptions {
   strict_preflight?: boolean;
   imposition?: ImpositionOptions;
   debug_overlay?: boolean;
+  convert_rgb_to_cmyk?: boolean;
+  rendering_intent?:
+    | "perceptual"
+    | "relative-colorimetric"
+    | "saturation"
+    | "absolute-colorimetric";
+  black_point_compensation?: boolean;
+  tac_heatmap?: boolean;
+  separation_plate?: "cyan" | "magenta" | "yellow" | "black";
 }
 
 export interface RenderPdfOptions extends InitOptions {
@@ -170,6 +180,26 @@ export function preflightHtmlToJson(
   html: string,
   fonts: FontsArg,
   options?: RenderPdfOptions,
+): Promise<string>;
+
+export function preflightHtmlToHtmlReport(
+  html: string,
+  fonts: FontsArg,
+  options?: RenderPdfOptions,
+): Promise<string>;
+
+export function diffHtmlToJson(
+  oldHtml: string,
+  newHtml: string,
+  fonts: FontsArg,
+  options?: RenderFragmentOptions,
+): Promise<string>;
+
+export function analyzeBookStructureToJson(
+  html: string,
+  fonts: FontsArg,
+  signaturePages?: number,
+  options?: RenderFragmentOptions,
 ): Promise<string>;
 
 export function renderHtmlToFragmentJson(

@@ -23,8 +23,8 @@ fn parse_page_length_pt(val: &str, fs: f32, root_fs: f32) -> Option<f32> {
 use super::{
     cascade::{extract_border_style_token, extract_color_token, parse_border_width_pt},
     types::{
-        BorderStyle, PhysicalEdges, TextAlign, TextCombineUpright, TextOrientation, VerticalAlign,
-        WritingMode,
+        BorderStyle, PhysicalEdges, RunningFit, TextAlign, TextCombineUpright, TextOrientation,
+        VerticalAlign, WritingMode,
     },
 };
 
@@ -70,6 +70,9 @@ pub struct MarginBoxDecorations {
     pub border_bottom: Option<MarginBoxBorder>,
     /// Optional left border stroke.
     pub border_left: Option<MarginBoxBorder>,
+    /// Running header overflow fit policy (`-sorane-running-fit` / `text-overflow: ellipsis`).
+    #[serde(default)]
+    pub running_fit: RunningFit,
 }
 
 impl Default for MarginBoxDecorations {
@@ -93,6 +96,7 @@ impl Default for MarginBoxDecorations {
             border_right: None,
             border_bottom: None,
             border_left: None,
+            running_fit: RunningFit::None,
         }
     }
 }
@@ -918,6 +922,18 @@ impl PageMasterSet {
                                     style: BorderStyle::Solid,
                                 })
                                 .color = Some(trimmed.to_owned());
+                        }
+                        "-sorane-running-fit" => {
+                            if let Some(fit) = RunningFit::parse_css(trimmed) {
+                                entry.running_fit = fit;
+                            }
+                        }
+                        "text-overflow" => {
+                            if trimmed.eq_ignore_ascii_case("ellipsis") {
+                                entry.running_fit = RunningFit::Ellipsis;
+                            } else if trimmed.eq_ignore_ascii_case("clip") {
+                                entry.running_fit = RunningFit::None;
+                            }
                         }
                         _ => {}
                     }

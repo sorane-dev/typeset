@@ -29,6 +29,7 @@ use sorane_mark::{
 };
 use sorane_typeset::{
     catalog::{paginate_catalog, parse_catalog_json},
+    diff::build_revision_proof_tree,
     epub::{
         EpubAsset, EpubOptions, EpubWritingMode, render_html_to_epub,
         render_webpub_chapters_to_epub, render_webpub_manifest_file_to_epub_with_transform,
@@ -40,7 +41,8 @@ use sorane_typeset::{
     },
     pdf::{
         PdfAttachment, PdfAttachmentRelationship, PdfMetadata, PdfOptions, PreflightSeverity,
-        PrepressOptions, preflight_fragment_tree, preflight_pdf, render_pdf_with_prepress,
+        PrepressOptions, RenderingIntent, SeparationPlate, preflight_fragment_tree, preflight_pdf,
+        preflight_report_to_html, render_pdf_with_prepress,
     },
     prepare_document,
     style::MarkStyle,
@@ -118,15 +120,20 @@ CSS, PDF & EPUB options:
       --attach PATH[:MIME[:DESC]]   Embed associated file in PDF/A-3 / PDF (repeatable, max 16 MiB)
       --no-tagged                   Disable Tagged PDF (/StructTreeRoot)
       --no-links                    Disable clickable PDF link annotations
-      --pdf-standard default|pdf-a2b|pdf-a3b|pdf-a4|pdf-x4|pdf-ua1|pdf-a2b-ua1|pdf-a3b-ua1
+      --pdf-standard default|pdf-a2b|pdf-a3b|pdf-a4|pdf-x4|pdf-x6|pdf-ua1|pdf-a2b-ua1|pdf-a3b-ua1
       --pdf-page-layout MODE        Initial PDF viewer layout (single-page, one-column, two-page-left, two-page-right, etc.)
-      --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4)
-      --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4 /OutputIntents
+      --cmyk-profile PATH           4-channel CMYK ICC profile (max 16 MiB; required for pdf-x4/pdf-x6)
+      --output-intent-name NAME     ICC OutputConditionIdentifier for pdf-x4/pdf-x6 /OutputIntents
       --marks-style western|japanese
                                     Override print marks geometry (Japanese double tonbo vs. Western)
       --color-bars                  Draw CMYK + spot color bars in the mark margin
       --page-info                   Draw registration-color page info slug in the mark margin
       --preserve-rgb-black          Keep neutral sRGB black/gray as ICCBased sRGB in pdf-x4 (default converts to K-only)
+      --convert-rgb-to-cmyk         Separate sRGB vectors, gradients, and FlateDecode rasters to DeviceCMYK via Pure Rust ICC CMM
+      --rendering-intent INTENT     ICC intent for RGB->CMYK (perceptual, relative-colorimetric, saturation, absolute-colorimetric)
+      --no-bpc                      Disable Adobe Black Point Compensation during ICC RGB->CMYK conversion
+      --tac-heatmap                 Overlay Total Area Coverage (>300%/320%) & overprint heatmap proof
+      --separation-plate PLATE      Render single-plate monochrome separation proof (cyan|magenta|yellow|black)
       --no-overprint-black          Disable automatic K100% small-text fill overprint in pdf-x4
       --overprint-black-max-pt PT   Maximum font size in pt for automatic K100% text overprint (default 12)
       --imposition none|spread|booklet
@@ -134,13 +141,19 @@ CSS, PDF & EPUB options:
       --binding left|right          Binding edge for imposition (left=LTR horizontal, right=Japanese vertical RTL)
       --creep-mm MM                 Total outer-to-inner booklet creep compensation in mm (default 0)
       --spine-width-mm MM           Optional spine/gutter width in mm between left & right halves (default 0)
-      --signature-pages N           Pages per folded signature in booklet mode (multiple of 4, e.g. 8, 16, 32)
+      --signature-pages N           Pages per folded signature in booklet mode / book-plan (multiple of 4, e.g. 8, 16, 32)
       --collation-marks             Draw K100% spine collation step marks (背丁) on signature fronts
       --no-first-page-alone         Pair pages sequentially (1,2),(3,4) in spread mode (e.g. wrap-around covers)
       --preflight                   Print commercial offset preflight summary to stderr
-      --preflight-json PATH         Write JSON prepress preflight report (ISO 15930-7 + GWG 2022)
+      --preflight-json PATH         Write JSON prepress preflight report (ISO 15930-7/9 + GWG 2022)
+      --preflight-report-html PATH  Write standalone HTML press-readiness preflight certificate
       --strict-preflight            Fail export if any prepress preflight error is detected
       --debug-layout                Overlay DTP proofing guides (margins, baseline grid, overflows)
+      --book-plan                   Print commercial book structure / signature plan (台割) to stderr
+      --book-plan-json PATH         Write book structure / signature plan JSON diagnostics
+      --diff-against OLD_FILE       Compare paginated layout against a baseline HTML/Markdown edition
+      --diff-pdf PATH               Write redline visual revision proof PDF (highlights + outer-margin change bars)
+      --diff-json PATH              Write structured JSON revision diff report
       --cover PATH                  EPUB cover image file (PNG, JPEG, WebP, SVG; max 16 MiB)
       --publisher TEXT              EPUB dc:publisher metadata
       --rights TEXT                 EPUB dc:rights copyright/license statement
@@ -220,6 +233,12 @@ struct CliConfig {
     prepress: PrepressOptions,
     preflight: bool,
     preflight_json: Option<PathBuf>,
+    preflight_html: Option<PathBuf>,
+    book_plan: bool,
+    book_plan_json: Option<PathBuf>,
+    diff_against: Option<PathBuf>,
+    diff_pdf: Option<PathBuf>,
+    diff_json: Option<PathBuf>,
     epub_cover: Option<PathBuf>,
     epub_publisher: Option<String>,
     epub_rights: Option<String>,
@@ -268,6 +287,12 @@ impl Default for CliConfig {
             prepress: PrepressOptions::default(),
             preflight: false,
             preflight_json: None,
+            preflight_html: None,
+            book_plan: false,
+            book_plan_json: None,
+            diff_against: None,
+            diff_pdf: None,
+            diff_json: None,
             epub_cover: None,
             epub_publisher: None,
             epub_rights: None,
@@ -665,6 +690,43 @@ where
             "--page-info" => cfg.prepress.page_info = true,
             "--debug-layout" => cfg.prepress.debug_overlay = true,
             "--preserve-rgb-black" => cfg.prepress.convert_neutral_black_to_k = false,
+            "--convert-rgb-to-cmyk" => cfg.prepress.convert_rgb_to_cmyk = true,
+            "--rendering-intent" => {
+                let val = next_value(&mut args, "--rendering-intent")?;
+                cfg.prepress.rendering_intent = match val.trim().to_ascii_lowercase().as_str() {
+                    "perceptual" => RenderingIntent::Perceptual,
+                    "relative-colorimetric" | "relative" | "rel" => {
+                        RenderingIntent::RelativeColorimetric
+                    }
+                    "saturation" => RenderingIntent::Saturation,
+                    "absolute-colorimetric" | "absolute" | "abs" => {
+                        RenderingIntent::AbsoluteColorimetric
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid --rendering-intent {other:?}: expected perceptual, relative-colorimetric, saturation, or absolute-colorimetric"
+                        ));
+                    }
+                };
+            }
+            "--no-bpc" => cfg.prepress.black_point_compensation = false,
+            "--tac-heatmap" => cfg.prepress.tac_heatmap = true,
+            "--separation-plate" => {
+                let val = next_value(&mut args, "--separation-plate")?;
+                cfg.prepress.separation_plate = Some(
+                    match val.trim().to_ascii_lowercase().as_str() {
+                        "cyan" | "c" => SeparationPlate::Cyan,
+                        "magenta" | "m" => SeparationPlate::Magenta,
+                        "yellow" | "y" => SeparationPlate::Yellow,
+                        "black" | "k" => SeparationPlate::Black,
+                        other => {
+                            return Err(format!(
+                                "invalid --separation-plate {other:?}: expected cyan, magenta, yellow, or black"
+                            ));
+                        }
+                    },
+                );
+            }
             "--no-overprint-black" => cfg.prepress.overprint_black_text = false,
             "--overprint-black-max-pt" => {
                 let raw = next_value(&mut args, "--overprint-black-max-pt")?;
@@ -782,7 +844,27 @@ where
                 cfg.preflight_json =
                     Some(PathBuf::from(next_value(&mut args, "--preflight-json")?));
             }
+            "--preflight-report-html" => {
+                cfg.preflight_html = Some(PathBuf::from(next_value(
+                    &mut args,
+                    "--preflight-report-html",
+                )?));
+            }
             "--strict-preflight" => cfg.prepress.strict_preflight = true,
+            "--book-plan" => cfg.book_plan = true,
+            "--book-plan-json" => {
+                cfg.book_plan_json =
+                    Some(PathBuf::from(next_value(&mut args, "--book-plan-json")?));
+            }
+            "--diff-against" => {
+                cfg.diff_against = Some(PathBuf::from(next_value(&mut args, "--diff-against")?));
+            }
+            "--diff-pdf" => {
+                cfg.diff_pdf = Some(PathBuf::from(next_value(&mut args, "--diff-pdf")?));
+            }
+            "--diff-json" => {
+                cfg.diff_json = Some(PathBuf::from(next_value(&mut args, "--diff-json")?));
+            }
             "--author" => {
                 let val = next_value(&mut args, "--author")?;
                 cfg.pdf_metadata = cfg.pdf_metadata.with_author(val);
@@ -2636,7 +2718,7 @@ fn run() -> Result<(), String> {
         }
     };
 
-    if cfg.preflight || cfg.preflight_json.is_some() {
+    if cfg.preflight || cfg.preflight_json.is_some() || cfg.preflight_html.is_some() {
         let report = if pdf_bytes.is_empty() {
             preflight_fragment_tree(&tree, &cfg.pdf, &cfg.prepress)
         } else {
@@ -2649,6 +2731,15 @@ fn run() -> Result<(), String> {
                 format!(
                     "failed to write preflight report to {}: {e}",
                     json_path.display()
+                )
+            })?;
+        }
+        if let Some(ref html_path) = cfg.preflight_html {
+            let html = preflight_report_to_html(&report);
+            fs::write(html_path, html).map_err(|e| {
+                format!(
+                    "failed to write HTML preflight certificate to {}: {e}",
+                    html_path.display()
                 )
             })?;
         }
@@ -2681,6 +2772,102 @@ fn run() -> Result<(), String> {
                 report.error_count
             ));
         }
+    }
+
+    if cfg.book_plan || cfg.book_plan_json.is_some() {
+        let sig_pages = cfg
+            .prepress
+            .imposition
+            .as_ref()
+            .and_then(|i| i.signature_pages)
+            .unwrap_or(16);
+        let plan = tree.analyze_book_structure(sig_pages);
+        if let Some(ref json_path) = cfg.book_plan_json {
+            let json = serde_json::to_string_pretty(&plan)
+                .map_err(|e| format!("failed to serialize book plan JSON: {e}"))?;
+            fs::write(json_path, json).map_err(|e| {
+                format!(
+                    "failed to write book plan JSON to {}: {e}",
+                    json_path.display()
+                )
+            })?;
+        }
+        if cfg.book_plan {
+            eprintln!(
+                "book-plan: {} page(s), {} signature(s) x {}p (padding {}p, {} chapter(s), {} blank, {} short-page warning(s))",
+                plan.total_pages,
+                plan.signature_count,
+                plan.signature_pages,
+                plan.padding_pages_needed,
+                plan.chapters.len(),
+                plan.blank_pages.len(),
+                plan.short_page_warnings.len(),
+            );
+            for ch in &plan.chapters {
+                let parity = if ch.starts_on_recto { "recto" } else { "verso" };
+                eprintln!(
+                    "  [H{} p.{}-{} ({parity}, {}p)] {}",
+                    ch.level, ch.start_page, ch.end_page, ch.page_count, ch.title
+                );
+            }
+            for warn in &plan.short_page_warnings {
+                eprintln!(
+                    "  [SHORT p.{}] {} line(s) (near chapter end)",
+                    warn.page, warn.line_count
+                );
+            }
+        }
+    }
+
+    if let Some(ref old_path) = cfg.diff_against {
+        let old_path_str = old_path.to_string_lossy();
+        let old_tree = paginate_baseline_for_diff(&old_path_str, &cfg, &css_refs, &fonts)?;
+        let (proof_tree, diff_report) = build_revision_proof_tree(&old_tree, &tree);
+        if let Some(ref json_path) = cfg.diff_json {
+            let json = serde_json::to_string_pretty(&diff_report)
+                .map_err(|e| format!("failed to serialize diff report JSON: {e}"))?;
+            fs::write(json_path, json).map_err(|e| {
+                format!(
+                    "failed to write diff report JSON to {}: {e}",
+                    json_path.display()
+                )
+            })?;
+        }
+        if let Some(ref diff_pdf_path) = cfg.diff_pdf {
+            let diff_pdf_bytes = render_pdf_with_prepress(
+                &proof_tree,
+                &fonts,
+                &cfg.pdf,
+                &cfg.pdf_metadata,
+                &cfg.prepress,
+            )
+            .map_err(|e| format!("failed to render revision diff PDF: {e}"))?;
+            fs::write(diff_pdf_path, &diff_pdf_bytes).map_err(|e| {
+                format!(
+                    "failed to write revision diff PDF to {}: {e}",
+                    diff_pdf_path.display()
+                )
+            })?;
+        }
+        let total_added: usize = diff_report.pages.iter().map(|p| p.added).sum();
+        let total_removed: usize = diff_report.pages.iter().map(|p| p.removed).sum();
+        let total_modified: usize = diff_report.pages.iter().map(|p| p.modified).sum();
+        eprintln!(
+            "diff: {} (baseline {}p -> revised {}p, {} changed page(s): +{} -{} ~{})",
+            if diff_report.identical {
+                "IDENTICAL"
+            } else {
+                "CHANGED"
+            },
+            diff_report.old_page_count,
+            diff_report.new_page_count,
+            diff_report.changed_pages.len(),
+            total_added,
+            total_removed,
+            total_modified,
+        );
+    } else if cfg.diff_pdf.is_some() || cfg.diff_json.is_some() {
+        return Err("--diff-pdf and --diff-json require --diff-against OLD_FILE".to_owned());
     }
 
     if let Some(ir_path) = &cfg.dump_ir {
@@ -2752,6 +2939,100 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     write_output(&cfg.out, &pdf_bytes)
+}
+
+fn paginate_baseline_for_diff(
+    baseline_path: &str,
+    cfg: &CliConfig,
+    css_refs: &[&str],
+    fonts: &FontBundle,
+) -> Result<FragmentTree, String> {
+    let mode = detect_mode(baseline_path, cfg.mode);
+    match mode {
+        InputMode::Catalog => {
+            let source = read_input_text(baseline_path)?;
+            let doc = parse_catalog_json(&source).map_err(|e| e.to_string())?;
+            paginate_catalog(&doc, fonts).map_err(|e| e.to_string())
+        }
+        InputMode::Html | InputMode::Legislation | InputMode::Markdown => {
+            let source = read_input_text(baseline_path)?;
+            let html = match mode {
+                InputMode::Legislation => sorane_mark::legislation::render_with_profile(
+                    &source,
+                    cfg.part.as_deref(),
+                    cfg.profile,
+                    cfg.writing_mode,
+                )?,
+                InputMode::Markdown => {
+                    let render_opts = RenderOptions {
+                        heading_ids: HeadingIds::Docs,
+                        footnotes: if cfg.inline_footnotes {
+                            FootnoteMode::InlinePaged
+                        } else {
+                            FootnoteMode::Endnotes
+                        },
+                        sectionize: cfg.sectionize,
+                        highlight_code: cfg.highlight,
+                        allow_safe_html: cfg.allow_safe_html,
+                        ..RenderOptions::default()
+                    };
+                    let mut standalone_opts = StandaloneOptions {
+                        print_styles: !cfg.no_print_styles,
+                        page_size: cfg.page_size.clone(),
+                        page_margin: cfg.page_margin.clone(),
+                        writing_mode: cfg.writing_mode.unwrap_or_default(),
+                        typesetting: cfg.profile.map(Settings::new),
+                        spread: cfg.spread,
+                        target_counter_pages: cfg.target_counter_pages,
+                        heading_numbers: cfg.heading_numbers,
+                        heading_number_style: cfg.heading_number_style.clone(),
+                        frontmatter_roman_pages: cfg.frontmatter_roman_pages,
+                        paged_footnotes_css: cfg.inline_footnotes,
+                        include_title_page: cfg.title_page,
+                        ..StandaloneOptions::default()
+                    };
+                    if let Some(d) = cfg.heading_number_depth {
+                        standalone_opts.heading_number_depth = d;
+                    }
+                    let rendered = sorane_mark::Renderer::with_options(&render_opts)
+                        .render(&source)
+                        .map_err(|e| format!("failed to render baseline Markdown: {e}"))?;
+                    if let Some(ref meta) = rendered.document.metadata {
+                        Settings::from_metadata(meta)?;
+                        standalone_opts.apply_metadata(meta);
+                    }
+                    if let Some(wm) = cfg.writing_mode {
+                        standalone_opts.writing_mode = wm;
+                        if let Some(s) = &mut standalone_opts.typesetting {
+                            s.writing_mode = Some(wm);
+                        }
+                    }
+                    enhance_markdown_figures(&rendered.standalone_html(&standalone_opts))
+                }
+                InputMode::Html => source,
+                _ => unreachable!(),
+            };
+            let html = if baseline_path != "-" {
+                let input_dir = Path::new(baseline_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Ok(canon_root) = fs::canonicalize(input_dir) {
+                    inline_local_images_in_html(&html, input_dir, &canon_root)
+                } else {
+                    html
+                }
+            } else {
+                html
+            };
+            let doc = prepare_document(&html, css_refs);
+            let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
+            paginate_document(&doc, &effective_fonts).map_err(|e| e.to_string())
+        }
+        InputMode::WebPub | InputMode::ProjectConfig => Err(format!(
+            "--diff-against does not support manifest/project mode for {baseline_path:?}; pass an HTML or Markdown file"
+        )),
+    }
 }
 
 fn main() -> ExitCode {

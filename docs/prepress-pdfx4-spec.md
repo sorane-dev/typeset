@@ -224,3 +224,29 @@ With $D_c = B + L / 2$, $S_{\text{long}} = \min(12.0\text{ mm},\; \max(3.0\text{
 | **PF-08** | White object overprint request | `CMYK(0,0,0,0)` / `RGB(255,255,255)` / `0%` spot tint with overprint (suppressed in PDF) | Error |
 | **PF-09** | ISO 19593-1 processing step interaction | Non-spot color on overlapping step (`Warning`); explicit `-sorane-overprint: none` knockout (`Error`) | Error / Warning |
 | **PF-10** | Visual layout debug overlay enabled in PDF/X-4 | `PrepressOptions::debug_overlay` (`--debug-layout`) active on PDF/X-4 export | Warning |
+
+---
+
+## 8. Pure Rust ICC Color Management, Visual Proofing & PDF/X-6 (ISO 15930-9:2020)
+
+### 8.1 Pure Rust ICC RGB→CMYK Color Management Module (`IccCmykTransform`)
+
+When `PrepressOptions::convert_rgb_to_cmyk` (`--convert-rgb-to-cmyk`) is enabled:
+
+- **Profile Parsing (`src/pdf/cmm.rs`)**: Parses CMYK printer (`prtr`) ICC v2 (`mft1` 8-bit LUT / `mft2` 16-bit LUT) and ICC v4 (`mBA ` LUT with B-curves, 3×3 matrix, M-curves, CLUT, and A-curves) `B2A0` / `B2A1` / `B2A2` tags in pure safe Rust (`#![forbid(unsafe_code)]`), with automatic Bradford D65→D50 chromatic adaptation, XYZ/CIELAB PCS conversion, optional Adobe Black Point Compensation (`black_point_compensation`, `--no-bpc`), and all four ICC rendering intents (`Perceptual`, `RelativeColorimetric`, `Saturation`, `AbsoluteColorimetric`). Profiles lacking a `B2A*` table fall back deterministically to TAC-clamped analytic GCR.
+- **Vectors, Gradients & FlateDecode Rasters**: All sRGB vector fills, strokes, linear/radial gradient stops, and 8-bit FlateDecode RGB Image XObjects are separated to `/DeviceCMYK` (using a pre-baked $17^3$ trilinear lookup grid for rasters), clearing `PF-04` sRGB warnings in PDF/X-4 and PDF/X-6 preflight.
+
+### 8.2 Single-Plate Separation Proof, TAC Heatmap & HTML Preflight Certificate
+
+- **Single-Plate Proofs (`SeparationPlate::{Cyan, Magenta, Yellow, Black}` / `--separation-plate`)**: Renders any single process ink channel as a deterministic monochrome `/DeviceGray` plate proof across vectors, gradients, and FlateDecode rasters.
+- **TAC & Overprint Heatmap (`PrepressOptions::tac_heatmap` / `--tac-heatmap`)**: Overlays translucent warning/critical ink-density highlights (`>300%` amber, `>320%` magenta/red), green outlines on overprinting objects, and a compact legend bar onto each page for visual press proofing.
+- **HTML Preflight Certificate (`preflight_report_to_html` / `--preflight-report-html`)**: Generates a deterministic, self-contained HTML5 press-readiness certificate summarizing the PDF/X standard, PASS/FAIL badge, maximum TAC %, raster color-space breakdown, and every preflight finding.
+
+### 8.3 PDF/X-6 (ISO 15930-9:2020)
+
+`PdfStandard::PdfX6` (`--pdf-standard pdf-x6`) extends the strict PDF/X-4 prepress pipeline to **PDF 2.0 (ISO 32000-2)**:
+
+- Emits `%PDF-2.0` header (`PdfVersion::Pdf20`) with mandatory CMYK `prtr` ICC profile supporting up to **ICC v4.4** (`major <= 4`, rejecting `major >= 5`).
+- Embeds `/OutputIntents` with `/S /GTS_PDFX`, `/DestOutputProfile`, and `/OutputConditionIdentifier`, writes `PDF/X-6` XMP metadata (`pdfxid:GTS_PDFXVersion`) + `/Info /GTS_PDFXVersion (PDF/X-6)`, and strips forbidden interactive/encryption features.
+- Verified structurally by `audit_pdfx6_bytes(&[u8]) -> Vec<PreflightFinding>` (`X6-*` conformance checks).
+

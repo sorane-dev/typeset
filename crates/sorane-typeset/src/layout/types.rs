@@ -2,7 +2,7 @@
 
 //! Public layout intermediate representation types and shared pagination helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -563,6 +563,218 @@ impl FragmentTree {
         }
         out
     }
+
+    /// Analyze paginated book structure (台割 / signature plan) for commercial offset binding.
+    ///
+    /// Reports total pages, blank pages, signature count and padding needed for `signature_pages`
+    /// (clamped to `>= 4`, typically `4`, `8`, `16`, or `32`), chapter start/end ranges and
+    /// recto-opening alignment, and warnings for trailing short pages (`1..=3` body text lines).
+    pub fn analyze_book_structure(&self, signature_pages: usize) -> BookStructureReport {
+        let sig_pages = signature_pages.max(4);
+        let total_pages = self.pages.len();
+        let signature_count = if total_pages == 0 {
+            0
+        } else {
+            total_pages.div_ceil(sig_pages)
+        };
+        let padded_pages = signature_count * sig_pages;
+        let padding_pages_needed = padded_pages.saturating_sub(total_pages);
+
+        let mut blank_pages = Vec::new();
+        let mut page_line_counts: Vec<usize> = Vec::with_capacity(total_pages);
+        let mut page_has_non_text_media: Vec<bool> = Vec::with_capacity(total_pages);
+        let is_vertical = self.reading_progression.is_vertical();
+
+        for (idx, page) in self.pages.iter().enumerate() {
+            let mut has_content = false;
+            let mut has_media = false;
+            let mut line_buckets: Vec<i32> = Vec::new();
+
+            for tagged in &page.items {
+                if matches!(tagged.tag, SemanticTag::Artifact) {
+                    continue;
+                }
+                match &tagged.item {
+                    DrawItem::ClipPush { .. }
+                    | DrawItem::ClipPathPush { .. }
+                    | DrawItem::ClipPop
+                    | DrawItem::TransformPush { .. }
+                    | DrawItem::TransformPop
+                    | DrawItem::BlendModePush { .. }
+                    | DrawItem::BlendModePop
+                    | DrawItem::PrepressPush { .. }
+                    | DrawItem::PrepressPop => {}
+                    DrawItem::TextRun {
+                        x,
+                        baseline_y,
+                        text,
+                        ..
+                    } => {
+                        if !text.trim().is_empty() {
+                            has_content = true;
+                            let axis = if is_vertical { *x } else { *baseline_y };
+                            let bucket = (axis / 3.0).round() as i32;
+                            if !line_buckets.iter().any(|&b| (b - bucket).abs() <= 1) {
+                                line_buckets.push(bucket);
+                            }
+                        }
+                    }
+                    DrawItem::Svg { .. } | DrawItem::RasterImage { .. } => {
+                        has_content = true;
+                        has_media = true;
+                    }
+                    DrawItem::Rect { .. }
+                    | DrawItem::RoundedRect { .. }
+                    | DrawItem::Path { .. }
+                    | DrawItem::Line { .. }
+                    | DrawItem::LinearGradient { .. }
+                    | DrawItem::RadialGradient { .. } => {
+                        has_content = true;
+                    }
+                }
+            }
+            if !has_content {
+                blank_pages.push(idx + 1);
+            }
+            page_line_counts.push(line_buckets.len());
+            page_has_non_text_media.push(has_media);
+        }
+
+        // Derive chapters from the shallowest outline level present (typically `h1`).
+        let chapter_level = self.outlines.iter().map(|o| o.level).min();
+        let mut chapters = Vec::new();
+        if let Some(min_lvl) = chapter_level {
+            let top_entries: Vec<&OutlineEntry> = self
+                .outlines
+                .iter()
+                .filter(|o| o.level == min_lvl)
+                .collect();
+            for (i, entry) in top_entries.iter().enumerate() {
+                let start_page = (entry.page_index + 1).min(total_pages.max(1));
+                let next_start = top_entries
+                    .get(i + 1)
+                    .map(|n| n.page_index + 1)
+                    .unwrap_or(total_pages + 1);
+                let end_page = next_start
+                    .saturating_sub(1)
+                    .max(start_page)
+                    .min(total_pages);
+                let page_count = if total_pages == 0 {
+                    0
+                } else {
+                    end_page.saturating_sub(start_page) + 1
+                };
+                chapters.push(ChapterPlanEntry {
+                    title: entry.title.clone(),
+                    level: entry.level,
+                    start_page,
+                    end_page,
+                    page_count,
+                    starts_on_recto: start_page % 2 == 1,
+                });
+            }
+        }
+
+        // Inspect trailing pages of each chapter (and final non-blank page of the book) for short pages (1..=3 lines).
+        let mut candidate_end_pages = BTreeSet::new();
+        for ch in &chapters {
+            if ch.page_count >= 2 && ch.end_page >= 1 {
+                // Skip blank page inserted before next chapter; inspect the last non-blank page of the chapter.
+                let mut p = ch.end_page;
+                while p > ch.start_page && blank_pages.contains(&p) {
+                    p -= 1;
+                }
+                if p > ch.start_page {
+                    candidate_end_pages.insert(p);
+                }
+            }
+        }
+        if total_pages >= 2 {
+            let mut last = total_pages;
+            while last > 1 && blank_pages.contains(&last) {
+                last -= 1;
+            }
+            if last > 1 {
+                candidate_end_pages.insert(last);
+            }
+        }
+
+        let mut short_page_warnings = Vec::new();
+        for p in candidate_end_pages {
+            let idx = p - 1;
+            let lines = page_line_counts.get(idx).copied().unwrap_or(0);
+            let has_media = page_has_non_text_media.get(idx).copied().unwrap_or(false);
+            if !has_media && (1..=3).contains(&lines) {
+                short_page_warnings.push(ShortPageWarning {
+                    page: p,
+                    line_count: lines,
+                    message: format!(
+                        "page {p} ends a section with only {lines} text line(s); consider tightening tracking or copyfitting"
+                    ),
+                });
+            }
+        }
+
+        BookStructureReport {
+            total_pages,
+            blank_pages,
+            signature_pages: sig_pages,
+            signature_count,
+            padded_pages,
+            padding_pages_needed,
+            chapters,
+            short_page_warnings,
+        }
+    }
+}
+
+/// One chapter span in a commercial book structure / signature plan (台割).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChapterPlanEntry {
+    /// Chapter heading title.
+    pub title: String,
+    /// Outline heading level (`1..=6`).
+    pub level: u8,
+    /// 1-based physical starting page.
+    pub start_page: usize,
+    /// 1-based physical ending page.
+    pub end_page: usize,
+    /// Number of physical pages spanned by this chapter.
+    pub page_count: usize,
+    /// Whether this chapter opens on a recto (odd-numbered) page.
+    pub starts_on_recto: bool,
+}
+
+/// Warning emitted when a chapter or document ends on a nearly-empty trailing page (`1..=3` lines).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShortPageWarning {
+    /// 1-based physical page number.
+    pub page: usize,
+    /// Estimated body text line count on this page.
+    pub line_count: usize,
+    /// Human-readable editorial diagnostic.
+    pub message: String,
+}
+
+/// Commercial book structure / signature plan (台割) diagnostic report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BookStructureReport {
+    /// Total physical page count before signature padding.
+    pub total_pages: usize,
+    /// 1-based physical page numbers that contain no non-artifact body content.
+    pub blank_pages: Vec<usize>,
+    /// Pages per press signature (折り丁, typically `4`, `8`, `16`, or `32`).
+    pub signature_pages: usize,
+    /// Total signatures required (`ceil(total_pages / signature_pages)`).
+    pub signature_count: usize,
+    /// Total padded page count (`signature_count * signature_pages`).
+    pub padded_pages: usize,
+    /// Additional blank pages required to complete the final signature (`padded_pages - total_pages`).
+    pub padding_pages_needed: usize,
+    /// Ordered top-level chapters extracted from the document outline.
+    pub chapters: Vec<ChapterPlanEntry>,
+    /// Trailing short-page / widow-page warnings (`1..=3` text lines at chapter or book end).
+    pub short_page_warnings: Vec<ShortPageWarning>,
 }
 
 fn compact_context_snippet(text: &str, byte_offset: usize) -> String {
