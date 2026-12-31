@@ -1251,9 +1251,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oxmaid"
-version = "0.7.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcf318e0a5494a72727269ef0837f7c94676f1ab61debcb58d0fbbc1211aa9b5"
+checksum = "84f0c7a0fd484f14e0fce8f62a053be6805ff41d21b52674358f7424246a507a"
 
 [[package]]
 name = "parking_lot"
@@ -1943,9 +1943,9 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "sorane-mark"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a97ce384e48502ab8f632bd7e16dd69c74078f0b7cf73be9ac9853dc9a78d8a8"
+checksum = "e55f6f36248501a34c6743190954432dc5e966b67cbc9bb50f250935956279f9"
 dependencies = [
  "base64 0.23.1",
  "charts-rs",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "sorane-typeset"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64 0.23.1",
  "cssparser",
