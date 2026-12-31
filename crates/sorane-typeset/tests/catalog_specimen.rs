@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use sorane_typeset::{
+    catalog::{paginate_catalog, parse_catalog_json, render_catalog_to_pdf},
+    font::FontBundle,
+    layout::DrawItem,
+    pdf::{PdfMetadata, PdfOptions},
+};
+
+fn build_test_fonts() -> FontBundle {
+    let font_bytes = load_test_font();
+    let mut fonts = FontBundle::new();
+    let _ = fonts
+        .add_named_font("文選明朝", 400, false, font_bytes.clone(), 0)
+        .expect("load font");
+    let _ = fonts
+        .add_named_font("UI Sans", 400, false, font_bytes.clone(), 0)
+        .expect("load ui font");
+    let _ = fonts
+        .add_named_font("Mono", 400, false, font_bytes, 0)
+        .expect("load mono font");
+    fonts
+}
+
+fn page_texts(page: &sorane_typeset::layout::PageFragment) -> Vec<String> {
+    page.items
+        .iter()
+        .filter_map(|ti| match &ti.item {
+            DrawItem::TextRun { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn load_test_font() -> Vec<u8> {
+    for path in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/Users/masanork/Library/Fonts/IBMPlexSansJP-Regular.otf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            return bytes;
+        }
+    }
+    panic!("no test font found");
+}
+
+#[test]
+fn catalog_pagination_and_pdf_are_deterministic() {
+    let fonts = build_test_fonts();
+
+    let json = r#"{
+      "title": "Test Catalog",
+      "subtitle": "Grid + Variant Groups",
+      "edition": "v0.1",
+      "license_note": "Test attribution notice",
+      "page": { "size": "A4", "columns": 4, "rows": 2 },
+      "typography": { "glyph_family": "文選明朝", "ui_family": "UI Sans", "mono_family": "Mono", "glyph_size_pt": 20.0 },
+      "sections": [
+        {
+          "kind": "grid",
+          "title": "Part I",
+          "thumb_label": "P1",
+          "entries": [
+            { "id": "A001", "glyph": "A", "codepoint": "U+0041", "badge": "B", "sub_line": "base", "tone": "default" },
+            { "id": "A002", "glyph": "B", "codepoint": "U+0042", "badge": "V", "sub_line": "ivs", "tone": "ivs" },
+            { "id": "A003", "glyph": "C", "codepoint": "U+0043", "badge": "G", "sub_line": "gj", "tone": "gj" }
+          ]
+        },
+        {
+          "kind": "variant-groups",
+          "title": "Part II",
+          "thumb_label": "VG",
+          "chips_per_row": 4,
+          "groups": [
+            {
+              "head_glyph": "A",
+              "head_codepoint": "U+0041",
+              "head_label": "Latin A",
+              "note": "sample",
+              "members": [
+                { "id": "A001", "glyph": "A", "codepoint": "U+0041", "tag": "DEF", "tone": "default" },
+                { "id": "A002", "glyph": "a", "codepoint": "U+0061", "tag": "ALT", "tone": "ivs" }
+              ]
+            }
+          ]
+        }
+      ]
+    }"#;
+
+    let doc = parse_catalog_json(json).expect("parse catalog json");
+    let tree = paginate_catalog(&doc, &fonts).expect("paginate catalog");
+    assert_eq!(tree.pages.len(), 3, "cover + 1 grid page + 1 variant page");
+    assert_eq!(tree.outlines.len(), 2, "one outline per section");
+
+    let opts = PdfOptions::default();
+    let meta = PdfMetadata::default();
+    let pdf1 = render_catalog_to_pdf(&doc, &fonts, &opts, &meta).expect("render pdf 1");
+    let pdf2 = render_catalog_to_pdf(&doc, &fonts, &opts, &meta).expect("render pdf 2");
+    assert_eq!(pdf1, pdf2, "catalog PDF output must be deterministic");
+    assert!(pdf1.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn catalog_anchors_links_outlines_wrap_and_continuation() {
+    let fonts = build_test_fonts();
+
+    let mut members = Vec::new();
+    for i in 0..120 {
+        members.push(serde_json::json!({
+            "id": format!("MJ{:06}", i + 1),
+            "glyph": "A",
+            "codepoint": format!("U+{:04X}", 0x0041 + (i % 26)),
+            "tag": if i == 0 { "DEF" } else { "IVS" },
+            "tone": if i == 0 { "default" } else { "ivs" }
+        }));
+    }
+
+    let doc_json = serde_json::json!({
+        "title": "Sample Catalog with PUP\nand Long Subtitle Title",
+        "subtitle": "Testing CC BY-SA 2.1 JP wrapping behavior",
+        "edition": "v1.0",
+        "license_note": "This catalog includes administrative standard character data, PUP backward-compatibility tables, and CC BY-SA 2.1 JP attribution notice with long English acronyms like MJIH00201 and MJSU1.2.0.",
+        "page": { "size": "A4", "columns": 4, "rows": 2 },
+        "typography": { "glyph_family": "文選明朝", "ui_family": "UI Sans", "mono_family": "Mono", "glyph_size_pt": 20.0 },
+        "sections": [
+            {
+                "kind": "grid",
+                "title": "Part I",
+                "thumb_label": "MJ",
+                "entries": [
+                    {
+                        "id": "MJ000001",
+                        "glyph": "A",
+                        "codepoint": "U+0041",
+                        "badge": "J1",
+                        "sub_line": "-> A",
+                        "tone": "default",
+                        "group_key": "U+0041",
+                        "outline_marker": "MJ000001-"
+                    },
+                    {
+                        "id": "MJ000002",
+                        "glyph": "B",
+                        "codepoint": "U+0042",
+                        "badge": "J1",
+                        "sub_line": "base",
+                        "tone": "ivs"
+                    }
+                ]
+            },
+            {
+                "kind": "variant-groups",
+                "title": "Part II",
+                "thumb_label": "VG",
+                "chips_per_row": 8,
+                "groups": [
+                    {
+                        "head_glyph": "A",
+                        "head_codepoint": "U+0041",
+                        "head_label": "Latin A",
+                        "note": "120 variants",
+                        "outline_marker": "Group U+0041",
+                        "members": members
+                    }
+                ]
+            }
+        ]
+    });
+
+    let doc = parse_catalog_json(&doc_json.to_string()).expect("parse catalog json");
+    let tree = paginate_catalog(&doc, &fonts).expect("paginate catalog");
+
+    // 1. Anchors registered for sections, Part I entries, and Part II groups.
+    assert!(tree.anchors.contains_key("sec-0"));
+    assert!(tree.anchors.contains_key("sec-1"));
+    assert!(tree.anchors.contains_key("MJ000001"));
+    assert!(tree.anchors.contains_key("MJ000002"));
+    assert!(tree.anchors.contains_key("group-U+0041"));
+
+    // 2. Second-level outlines emitted at exact marker positions.
+    let level2: Vec<&str> = tree
+        .outlines
+        .iter()
+        .filter(|o| o.level == 2)
+        .map(|o| o.title.as_str())
+        .collect();
+    assert_eq!(level2, vec!["MJ000001-", "Group U+0041"]);
+
+    // 3. Variant group with 120 members spans multiple pages with （承前） header.
+    assert!(
+        tree.pages.len() >= 4,
+        "expected cover + grid + multi-page variant group, got {}",
+        tree.pages.len()
+    );
+    let has_cont = tree.pages[2..]
+        .iter()
+        .any(|p| page_texts(p).iter().any(|t| t.contains("（承前）")));
+    assert!(
+        has_cont,
+        "expected continuation header （承前） on overflow page"
+    );
+
+    // 4. Cover title honors explicit newline and license note keeps ASCII tokens intact.
+    let cover_texts = page_texts(&tree.pages[0]);
+    assert!(
+        cover_texts.iter().any(|t| t == "Sample Catalog with PUP"),
+        "title should honor explicit newline before 'and Long Subtitle Title': {cover_texts:?}"
+    );
+    assert!(
+        cover_texts.iter().any(|t| t.contains("CC BY-SA")),
+        "license note should keep CC BY-SA intact: {cover_texts:?}"
+    );
+    assert!(
+        cover_texts.iter().any(|t| t.contains("PUP")),
+        "license note should keep PUP intact: {cover_texts:?}"
+    );
+
+    // 5. Internal links emitted on FragmentTree and in PDF bytes (/Link annotations).
+    let hrefs: Vec<String> = tree
+        .pages
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter_map(|ti| match &ti.item {
+            DrawItem::TextRun { href, .. } => href.clone(),
+            _ => None,
+        })
+        .collect();
+    assert!(hrefs.iter().any(|h| h == "#sec-0"));
+    assert!(hrefs.iter().any(|h| h == "#sec-1"));
+    assert!(hrefs.iter().any(|h| h == "#group-U+0041"));
+    assert!(hrefs.iter().any(|h| h == "#MJ000001"));
+    assert!(hrefs.iter().any(|h| h == "#MJ000002"));
+
+    let pdf = render_catalog_to_pdf(
+        &doc,
+        &fonts,
+        &PdfOptions::default(),
+        &PdfMetadata::default(),
+    )
+    .expect("render pdf");
+    let link_count = pdf.windows(5).filter(|w| *w == b"/Link").count();
+    assert!(
+        link_count >= 4,
+        "expected internal PDF /Link annotations (cover + grid + chips), got {link_count}"
+    );
+}

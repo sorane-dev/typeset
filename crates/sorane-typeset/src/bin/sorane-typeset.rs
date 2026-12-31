@@ -27,6 +27,7 @@ use sorane_mark::{
     generate_publication_toc_html, should_include_chapter_in_toc,
 };
 use sorane_typeset::{
+    catalog::{paginate_catalog, parse_catalog_json, render_catalog_to_pdf},
     epub::{
         EpubAsset, EpubOptions, EpubWritingMode, render_html_to_epub,
         render_webpub_chapters_to_epub, render_webpub_manifest_file_to_epub_with_transform,
@@ -60,7 +61,7 @@ a sorane-mark.toml project config, a WebPub/project directory,
 or '-' for stdin (default: '-').
 
 Mode & Output:
-      --from markdown|html|webpub|project|legislation
+      --from markdown|html|webpub|project|legislation|catalog
                                     Override input format detection
       --format pdf|epub             Output format (auto-detects epub when -o ends with .epub)
       --part NAME                   Legislative paper: outline, bill, reason, comparison, references
@@ -154,6 +155,7 @@ enum InputMode {
     Html,
     WebPub,
     ProjectConfig,
+    Catalog,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,8 +371,9 @@ fn parse_mode(raw: &str) -> Result<InputMode, String> {
         "html" | "htm" => Ok(InputMode::Html),
         "webpub" | "publication" => Ok(InputMode::WebPub),
         "project" | "toml" => Ok(InputMode::ProjectConfig),
+        "catalog" => Ok(InputMode::Catalog),
         other => Err(format!(
-            "unknown --from mode {other:?}; expected markdown, html, legislation, webpub, or project"
+            "unknown --from mode {other:?}; expected markdown, html, legislation, webpub, project, or catalog"
         )),
     }
 }
@@ -1051,6 +1054,9 @@ fn detect_mode(input: &str, explicit: Option<InputMode>) -> InputMode {
     }
     if input.ends_with(".law.json") {
         return InputMode::Legislation;
+    }
+    if input.ends_with(".catalog.json") {
+        return InputMode::Catalog;
     }
     let path = Path::new(input);
     if path.is_dir() {
@@ -2218,6 +2224,9 @@ fn run_epub_output(cfg: &CliConfig, mode: InputMode, css_refs: &[&str]) -> Resul
     }
     let mut epub_opts = build_cli_epub_options(cfg)?;
     match mode {
+        InputMode::Catalog => {
+            Err("EPUB output is not supported for --from catalog (use PDF output)".to_owned())
+        }
         InputMode::WebPub => run_epub_webpub_mode(cfg, css_refs, &epub_opts),
         InputMode::ProjectConfig => run_epub_project_config_mode(cfg, css_refs, &epub_opts),
         InputMode::Html | InputMode::Legislation | InputMode::Markdown => {
@@ -2263,7 +2272,7 @@ fn run_epub_output(cfg: &CliConfig, mode: InputMode, css_refs: &[&str]) -> Resul
                     enhance_markdown_figures(&rendered.standalone_html(&standalone_opts))
                 }
                 InputMode::Html => source,
-                InputMode::WebPub | InputMode::ProjectConfig => unreachable!(),
+                InputMode::WebPub | InputMode::ProjectConfig | InputMode::Catalog => unreachable!(),
             };
             let html = if cfg.input != "-" {
                 let input_dir = Path::new(&cfg.input)
@@ -2323,6 +2332,25 @@ fn run() -> Result<(), String> {
 
     let fonts = load_fonts(&cfg)?;
     let (tree, pdf_bytes) = match mode {
+        InputMode::Catalog => {
+            let source = read_input_text(&cfg.input)?;
+            let doc = parse_catalog_json(&source).map_err(|e| e.to_string())?;
+            let tree = paginate_catalog(&doc, &fonts).map_err(|e| e.to_string())?;
+            let mut effective_pdf = cfg.pdf.clone();
+            if effective_pdf.title.is_none() {
+                effective_pdf.title = Some(doc.title.clone());
+            }
+            if effective_pdf.lang.is_none() {
+                effective_pdf.lang = Some("ja".to_owned());
+            }
+            let pdf_bytes = if cfg.check {
+                Vec::new()
+            } else {
+                render_catalog_to_pdf(&doc, &fonts, &effective_pdf, &cfg.pdf_metadata)
+                    .map_err(|e| e.to_string())?
+            };
+            (tree, pdf_bytes)
+        }
         InputMode::WebPub => run_webpub_mode(&cfg, &css_refs, &fonts)?,
         InputMode::ProjectConfig => run_project_config_mode(&cfg, &css_refs, &fonts)?,
         InputMode::Html | InputMode::Legislation | InputMode::Markdown => {
@@ -2381,7 +2409,7 @@ fn run() -> Result<(), String> {
                     enhance_markdown_figures(&rendered.standalone_html(&standalone_opts))
                 }
                 InputMode::Html => source,
-                InputMode::WebPub | InputMode::ProjectConfig => unreachable!(),
+                InputMode::WebPub | InputMode::ProjectConfig | InputMode::Catalog => unreachable!(),
             };
             let html = if cfg.input != "-" {
                 let input_dir = Path::new(&cfg.input)
