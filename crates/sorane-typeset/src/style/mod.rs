@@ -21,9 +21,10 @@ pub use types::{
     FontOpticalSizing, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
     JustifyContentStyle, LineBreak, LineGrid, LineSnap, ListStylePosition, LogicalEdges,
     MarginTrim, ObjectFit, Overflow, OverflowWrap, OverprintMode, ParagraphStartBracket,
-    PhysicalEdges, PositionValue, ProcessingStep, PseudoStyles, RubyAlign, RubyPosition,
-    StyledTree, TableLayout, TextAlign, TextAlignLast, TextAutospace, TextCombineUpright,
-    TextOrientation, TextSpacingTrim, TextTransform, TextWrap, UnicodeBidi, VerticalAlign,
+    PhysicalEdges, PositionValue, ProcessingStep, PseudoStyles, RubyAlign, RubyMerge, RubyOverhang,
+    RubyPosition, StyledTree, TableLayout, TextAlign, TextAlignLast, TextAutospace,
+    TextCombineUpright, TextDecorationStyle, TextEmphasisPosition, TextOrientation,
+    TextSpacingTrim, TextTransform, TextUnderlinePosition, TextWrap, UnicodeBidi, VerticalAlign,
     Visibility, WritingMode,
 };
 

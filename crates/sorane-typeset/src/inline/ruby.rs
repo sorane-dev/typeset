@@ -83,6 +83,9 @@ pub struct HorizontalRubyBox {
     /// Effective ruby font size (`pt`), for JLREQ §3.3.3 overhang limit calculation.
     #[serde(skip)]
     pub(crate) ruby_font_size_pt: f32,
+    /// Whether JLREQ §3.3.3 overhang onto adjacent characters is permitted (`ruby-overhang: auto`).
+    #[serde(skip)]
+    pub(crate) allow_overhang: bool,
 }
 
 struct RubyPartStyle<'a> {
@@ -323,6 +326,7 @@ pub fn layout_horizontal_ruby(
         natural_base_width_pt: base_w,
         natural_base_glyph_advances,
         ruby_font_size_pt: ruby_fs,
+        allow_overhang: span.ruby_overhang != crate::style::RubyOverhang::None,
     }
 }
 
@@ -482,6 +486,7 @@ pub fn layout_horizontal_double_ruby(
         natural_base_width_pt: base_w,
         natural_base_glyph_advances,
         ruby_font_size_pt: ruby_fs,
+        allow_overhang: span.ruby_overhang != crate::style::RubyOverhang::None,
     }
 }
 
@@ -574,8 +579,11 @@ pub struct HorizontalEmphasisMark {
     pub glyphs: Vec<ShapedGlyph>,
     /// Horizontal advance width of one mark in points (`pt`).
     pub advance_pt: f32,
-    /// Baseline Y offset relative to the enclosing line baseline (`pt`, negative = above).
+    /// Baseline Y offset relative to the enclosing line baseline (`pt`, negative = above, positive = below).
     pub y_offset_pt: f32,
+    /// Optional explicit emphasis mark fill color (`text-emphasis-color`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<PaintColor>,
 }
 
 /// Horizontal two-line inline note (`<span class="sorane-warichu">`, JLREQ §3.4) carried on
@@ -609,6 +617,19 @@ pub fn layout_horizontal_warichu(
     max_w: f32,
     fonts: &FontBundle,
 ) -> Vec<HorizontalWarichuBox> {
+    layout_horizontal_warichu_with_first_w(warichu, span, max_w, max_w, fonts)
+}
+
+/// Lay out a horizontal two-line warichu note using `first_max_w` for the first chunk (so an
+/// inline warichu can split cleanly across the remaining width at the end of a partially-filled
+/// line per JLREQ §3.4.2) and `next_max_w` for continuation chunks.
+pub(crate) fn layout_horizontal_warichu_with_first_w(
+    warichu: &InlineWarichu,
+    span: &InlineSpan,
+    first_max_w: f32,
+    next_max_w: f32,
+    fonts: &FontBundle,
+) -> Vec<HorizontalWarichuBox> {
     use crate::ja::{is_inseparable_pair, is_kinsoku_no_end, is_kinsoku_no_start};
     use crate::style::LineBreak;
 
@@ -619,7 +640,8 @@ pub fn layout_horizontal_warichu(
     let base_fs = span.font_size_pt.max(4.0);
     let sub_fs = (base_fs * 0.5).max(4.5);
     let paint = span.effective_paint();
-    let capacity = ((max_w.max(sub_fs * 2.0)) / sub_fs).floor().max(1.0) as usize;
+    let first_capacity = ((first_max_w.max(sub_fs * 2.0)) / sub_fs).floor().max(1.0) as usize;
+    let next_capacity = ((next_max_w.max(sub_fs * 2.0)) / sub_fs).floor().max(1.0) as usize;
     let boundaries: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new()
         .segment_str(text)
         .collect();
@@ -673,6 +695,11 @@ pub fn layout_horizontal_warichu(
     let mut out = Vec::new();
     let mut start = 0usize;
     while start < count {
+        let capacity = if out.is_empty() {
+            first_capacity
+        } else {
+            next_capacity
+        };
         let max_end = (start + 2 * capacity).min(count);
         let end = (start + 1..=max_end)
             .rev()

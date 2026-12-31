@@ -1636,6 +1636,97 @@ impl ComputedStyle {
             .map(|n| n.min(64))
     }
 
+    /// Return whether a `-sorane-gyodori` heading trims its leading blank grid lines when placed
+    /// at the start of a page or column band (JLREQ §4.1.4 / §4.1.6).
+    ///
+    /// Enabled by `-sorane-gyodori-trim: auto | start` or CSS `margin-trim: block | block-start`;
+    /// defaults to `false` to preserve symmetric N-line centered allocation unless requested.
+    pub fn gyodori_trim(&self) -> bool {
+        if let Some(raw) = self.custom_properties.get("--sorane-local-gyodori-trim") {
+            let t = raw.trim();
+            return t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("start");
+        }
+        matches!(self.margin_trim, MarginTrim::Block | MarginTrim::BlockStart)
+    }
+
+    /// Return the resolved CSS `text-decoration-style` (`solid` | `double` | `dotted` | `dashed` | `wavy`).
+    pub fn text_decoration_style(&self) -> TextDecorationStyle {
+        self.custom_properties
+            .get("--sorane-local-text-decoration-style")
+            .and_then(|s| TextDecorationStyle::parse_css(s))
+            .unwrap_or(TextDecorationStyle::Solid)
+    }
+
+    /// Return the resolved CSS `text-decoration-color` raw CSS color string, if explicitly set.
+    pub fn text_decoration_color(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-local-text-decoration-color")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("currentcolor"))
+    }
+
+    /// Return the resolved CSS `text-underline-position` (`auto` | `under` | `left` | `right` | `under left` | `under right`, inherited).
+    pub fn text_underline_position(&self) -> TextUnderlinePosition {
+        self.custom_properties
+            .get("--sorane-text-underline-position")
+            .and_then(|s| TextUnderlinePosition::parse_css(s))
+            .unwrap_or(TextUnderlinePosition::Auto)
+    }
+
+    /// Return the resolved CSS `text-emphasis-position` (`over right` | `over left` | `under right` | `under left`, inherited).
+    pub fn text_emphasis_position(&self) -> TextEmphasisPosition {
+        self.custom_properties
+            .get("--sorane-text-emphasis-position")
+            .and_then(|s| TextEmphasisPosition::parse_css(s))
+            .unwrap_or(TextEmphasisPosition::OverRight)
+    }
+
+    /// Return the resolved CSS `text-emphasis-color` raw CSS color string (inherited), if explicitly set.
+    pub fn text_emphasis_color(&self) -> Option<&str> {
+        self.custom_properties
+            .get("--sorane-text-emphasis-color")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("currentcolor"))
+    }
+
+    /// Return the resolved CSS Ruby `ruby-overhang` mode (`auto` | `none`, inherited).
+    pub fn ruby_overhang(&self) -> RubyOverhang {
+        self.custom_properties
+            .get("--sorane-ruby-overhang")
+            .and_then(|s| RubyOverhang::parse_css(s))
+            .unwrap_or(RubyOverhang::Auto)
+    }
+
+    /// Return the resolved CSS Ruby `ruby-merge` mode (`separate` | `collapse` | `auto`, inherited).
+    pub fn ruby_merge(&self) -> RubyMerge {
+        self.custom_properties
+            .get("--sorane-ruby-merge")
+            .and_then(|s| RubyMerge::parse_css(s))
+            .unwrap_or(RubyMerge::Separate)
+    }
+
+    /// Return whether automatic warichu surrounding brackets (`（` / `）`, JLREQ §3.4.3) are
+    /// enabled via `-sorane-warichu-brackets: auto` (inherited, default `false`).
+    pub fn warichu_brackets(&self) -> bool {
+        self.custom_properties
+            .get("--sorane-warichu-brackets")
+            .is_some_and(|s| {
+                let t = s.trim();
+                t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("always")
+            })
+    }
+
+    /// Return the minimum character count for a paragraph's final line (`-sorane-widow-chars`,
+    /// clamped to `2..=6`, or `0` when disabled, inherited).
+    pub fn widow_chars(&self) -> u8 {
+        self.custom_properties
+            .get("--sorane-widow-chars")
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|&n| n >= 2)
+            .map(|n| n.min(6))
+            .unwrap_or(0)
+    }
+
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
         if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
@@ -1943,6 +2034,271 @@ impl ParagraphStartBracket {
             Self::Flush => "flush",
             Self::HalfWidth => "half-width",
             Self::FullWidth => "full-width",
+        }
+    }
+}
+
+/// CSS Text Decoration 3/4 `text-decoration-style` line style (JLREQ §3.3.10 傍線線種).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextDecorationStyle {
+    /// Single solid line (`solid`).
+    #[default]
+    Solid,
+    /// Twin parallel lines (`double`, 二重傍線).
+    Double,
+    /// Dotted line (`dotted`, 点線傍線).
+    Dotted,
+    /// Dashed line (`dashed`, 破線傍線).
+    Dashed,
+    /// Smooth periodic wave (`wavy`, 波線傍線).
+    Wavy,
+}
+
+impl TextDecorationStyle {
+    /// Parse a CSS `text-decoration-style` keyword.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "solid" => Some(Self::Solid),
+            "double" => Some(Self::Double),
+            "dotted" => Some(Self::Dotted),
+            "dashed" => Some(Self::Dashed),
+            "wavy" => Some(Self::Wavy),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Double => "double",
+            Self::Dotted => "dotted",
+            Self::Dashed => "dashed",
+            Self::Wavy => "wavy",
+        }
+    }
+}
+
+/// CSS Text Decoration 3/4 `text-underline-position` (JLREQ §3.3.10 左右傍線・下線位置).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextUnderlinePosition {
+    /// Default UA position (`auto` / `from-font`: below baseline in horizontal, right side in vertical).
+    #[default]
+    Auto,
+    /// Below descenders in horizontal (`under`).
+    Under,
+    /// Left side in vertical writing (`left`, 左傍線).
+    Left,
+    /// Right side in vertical writing (`right`, 右傍線).
+    Right,
+    /// Below descenders in horizontal + left side in vertical (`under left`).
+    UnderLeft,
+    /// Below descenders in horizontal + right side in vertical (`under right`).
+    UnderRight,
+}
+
+impl TextUnderlinePosition {
+    /// Parse a CSS `text-underline-position` value.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        let mut has_under = false;
+        let mut has_left = false;
+        let mut has_right = false;
+        let mut matched = false;
+        for tok in raw.split_ascii_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                "auto" | "from-font" => {
+                    matched = true;
+                }
+                "under" => {
+                    has_under = true;
+                    matched = true;
+                }
+                "left" => {
+                    has_left = true;
+                    has_right = false;
+                    matched = true;
+                }
+                "right" => {
+                    has_right = true;
+                    has_left = false;
+                    matched = true;
+                }
+                _ => {}
+            }
+        }
+        if !matched {
+            return None;
+        }
+        Some(match (has_under, has_left, has_right) {
+            (true, true, _) => Self::UnderLeft,
+            (true, false, true) => Self::UnderRight,
+            (true, false, false) => Self::Under,
+            (false, true, _) => Self::Left,
+            (false, false, true) => Self::Right,
+            (false, false, false) => Self::Auto,
+        })
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Under => "under",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::UnderLeft => "under left",
+            Self::UnderRight => "under right",
+        }
+    }
+
+    /// Whether vertical underline (傍線) should be placed on the left side of the column.
+    pub fn vertical_is_left(self) -> bool {
+        matches!(self, Self::Left | Self::UnderLeft)
+    }
+
+    /// Whether horizontal underline should drop below descenders (`under`).
+    pub fn horizontal_is_under(self) -> bool {
+        matches!(self, Self::Under | Self::UnderLeft | Self::UnderRight)
+    }
+}
+
+/// CSS Text Decoration 3/4 `text-emphasis-position` (JLREQ §3.3.9 圏点位置).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum TextEmphasisPosition {
+    /// Above text in horizontal, right side in vertical (`over right`, JLREQ default).
+    #[default]
+    OverRight,
+    /// Above text in horizontal, left side in vertical (`over left`).
+    OverLeft,
+    /// Below text in horizontal, right side in vertical (`under right`).
+    UnderRight,
+    /// Below text in horizontal, left side in vertical (`under left`).
+    UnderLeft,
+}
+
+impl TextEmphasisPosition {
+    /// Parse a CSS `text-emphasis-position` value (accepts 1 or 2 tokens in either order).
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        let mut is_under = false;
+        let mut is_left = false;
+        let mut matched = false;
+        for tok in raw.split_ascii_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                "over" => {
+                    is_under = false;
+                    matched = true;
+                }
+                "under" => {
+                    is_under = true;
+                    matched = true;
+                }
+                "right" => {
+                    is_left = false;
+                    matched = true;
+                }
+                "left" => {
+                    is_left = true;
+                    matched = true;
+                }
+                _ => {}
+            }
+        }
+        if !matched {
+            return None;
+        }
+        Some(match (is_under, is_left) {
+            (false, false) => Self::OverRight,
+            (false, true) => Self::OverLeft,
+            (true, false) => Self::UnderRight,
+            (true, true) => Self::UnderLeft,
+        })
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::OverRight => "over right",
+            Self::OverLeft => "over left",
+            Self::UnderRight => "under right",
+            Self::UnderLeft => "under left",
+        }
+    }
+
+    /// Whether horizontal emphasis marks are placed below the baseline (`under`).
+    pub fn horizontal_is_under(self) -> bool {
+        matches!(self, Self::UnderRight | Self::UnderLeft)
+    }
+
+    /// Whether vertical emphasis marks are placed on the left side of the column (`left`).
+    pub fn vertical_is_left(self) -> bool {
+        matches!(self, Self::OverLeft | Self::UnderLeft)
+    }
+}
+
+/// CSS Ruby `ruby-overhang` policy (JLREQ §3.3.3 ルビはみ出し掛け込み制御).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum RubyOverhang {
+    /// Allow JLREQ §3.3.3 ruby overhang onto eligible adjacent kana/ideographs (`auto`).
+    #[default]
+    Auto,
+    /// Prohibit ruby overhang onto adjacent characters (`none`).
+    None,
+}
+
+impl RubyOverhang {
+    /// Parse a CSS `ruby-overhang` value.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+        }
+    }
+}
+
+/// CSS Ruby `ruby-merge` policy (JLREQ §3.3.5 モノルビ / グループルビ / 熟語ルビ切替).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum RubyMerge {
+    /// Keep each `<rb>`/`<rt>` pair separate (`separate`, mono-ruby).
+    #[default]
+    Separate,
+    /// Merge all `<rb>`/`<rt>` pairs inside `<ruby>` into a single group ruby (`collapse`).
+    Collapse,
+    /// Jukugo-ruby (`auto`): keep mono-ruby when every `<rt>` fits its `<rb>`, merging across
+    /// bases when any `<rt>` overflows its base character.
+    Auto,
+}
+
+impl RubyMerge {
+    /// Parse a CSS `ruby-merge` value.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "separate" => Some(Self::Separate),
+            "collapse" => Some(Self::Collapse),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Separate => "separate",
+            Self::Collapse => "collapse",
+            Self::Auto => "auto",
         }
     }
 }

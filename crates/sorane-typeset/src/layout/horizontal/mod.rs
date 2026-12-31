@@ -267,7 +267,7 @@ impl Paginator<'_> {
         } else {
             (b.style.text_align, b.style.text_align_last)
         };
-        let mut lines = crate::inline::layout_inline_spans_with_policy_session(
+        let mut lines = crate::inline::layout_inline_spans_with_widow_session(
             &spans,
             layout_w,
             InlineLayoutOptions {
@@ -277,6 +277,7 @@ impl Paginator<'_> {
                 first_line_indent_pt: 0.0,
             },
             HorizontalTextPolicy::from(&b.style),
+            b.style.widow_chars(),
             &mut self.shaping.borrow_mut(),
         );
         if let Some(target_w) = jidori_target_w {
@@ -340,8 +341,18 @@ impl Paginator<'_> {
                 self.advance_column_or_page();
                 band_top = self.current.content_y();
             }
+            let at_page_or_col_start = (band_top - self.current.content_y()).abs() < 0.5;
+            let raw_lead = (band_h - block_h).max(0.0) * 0.5;
+            let (eff_lead, eff_band_h) =
+                if at_page_or_col_start && b.style.gyodori_trim() && raw_lead > 0.01 {
+                    let trimmed_rows = (raw_lead / grid_unit).ceil().max(1.0);
+                    let trimmed_h = (trimmed_rows * grid_unit).min(band_h - block_h);
+                    (0.0, (band_h - trimmed_h).max(block_h))
+                } else {
+                    (raw_lead, band_h)
+                };
             self.current.cursor_y = band_top;
-            Some((band_top, band_h))
+            Some((band_top, eff_band_h, eff_lead))
         } else {
             let needed_h = (top_gap + block_h + est_bottom_gap + follow_h)
                 .min(self.current.content_h() * 0.85);
@@ -358,8 +369,8 @@ impl Paginator<'_> {
         // Update running strings (e.g. `h1 { string-set: doc-title content(text); }`).
         self.apply_string_set(b, Some(&plain_title));
 
-        let box_top_y = if let Some((band_top, band_h)) = gyodori_band {
-            band_top + (band_h - block_h).max(0.0) * 0.5
+        let box_top_y = if let Some((band_top, _band_h, lead)) = gyodori_band {
+            band_top + lead
         } else {
             self.current.cursor_y
         };
@@ -423,7 +434,7 @@ impl Paginator<'_> {
 
         let x_origin = box_x + pad_left;
         let tag = SemanticTag::Heading(level);
-        if let Some((band_top, band_h)) = gyodori_band {
+        if let Some((band_top, band_h, _)) = gyodori_band {
             let mut line_y = box_top_y + pad_top;
             for line in &lines {
                 self.emit_line_at(line, x_origin, line_y, &tag);
@@ -914,7 +925,7 @@ impl Paginator<'_> {
         } else {
             (b.style.text_align, b.style.text_align_last)
         };
-        let mut lines = crate::inline::layout_inline_spans_with_policy_session(
+        let mut lines = crate::inline::layout_inline_spans_with_widow_session(
             &spans,
             layout_w,
             InlineLayoutOptions {
@@ -924,6 +935,7 @@ impl Paginator<'_> {
                 first_line_indent_pt,
             },
             HorizontalTextPolicy::from(&b.style),
+            b.style.widow_chars(),
             &mut self.shaping.borrow_mut(),
         );
         if let Some(target_w) = jidori_target_w {

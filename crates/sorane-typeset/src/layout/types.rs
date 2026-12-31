@@ -1515,6 +1515,142 @@ pub(super) fn push_styled_line(
     }
 }
 
+/// Emit an `Artifact`-tagged text decoration stroke (`underline` / `line-through` / vertical 傍線)
+/// supporting CSS `text-decoration-style` (`solid`, `double`, `dotted`, `dashed`, `wavy`, JLREQ §3.3.10).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_text_decoration_stroke(
+    out: &mut Vec<TaggedDrawItem>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    color: &PaintColor,
+    width_pt: f32,
+    style: crate::style::TextDecorationStyle,
+) {
+    use crate::style::TextDecorationStyle;
+    if width_pt <= 0.0 {
+        return;
+    }
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.01 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+    match style {
+        TextDecorationStyle::Solid => {
+            out.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color: color.clone(),
+                    width_pt,
+                },
+            });
+        }
+        TextDecorationStyle::Double => {
+            let sub_w = (width_pt * 0.85).clamp(0.35, 0.9);
+            let off = (width_pt * 1.15).max(0.85);
+            for sign in [-1.0_f32, 1.0_f32] {
+                out.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Line {
+                        x1: x1 + nx * off * sign,
+                        y1: y1 + ny * off * sign,
+                        x2: x2 + nx * off * sign,
+                        y2: y2 + ny * off * sign,
+                        color: color.clone(),
+                        width_pt: sub_w,
+                    },
+                });
+            }
+        }
+        TextDecorationStyle::Dotted => {
+            let dot = width_pt.max(0.75);
+            let step = (dot * 2.5).max(2.0);
+            let mut t = 0.0_f32;
+            while t < len {
+                let t_end = (t + dot).min(len);
+                out.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Line {
+                        x1: x1 + ux * t,
+                        y1: y1 + uy * t,
+                        x2: x1 + ux * t_end,
+                        y2: y1 + uy * t_end,
+                        color: color.clone(),
+                        width_pt,
+                    },
+                });
+                t += step;
+            }
+        }
+        TextDecorationStyle::Dashed => {
+            let dash = (width_pt * 3.5).max(2.8);
+            let gap = (width_pt * 2.0).max(1.8);
+            let mut t = 0.0_f32;
+            while t < len {
+                let t_end = (t + dash).min(len);
+                out.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Line {
+                        x1: x1 + ux * t,
+                        y1: y1 + uy * t,
+                        x2: x1 + ux * t_end,
+                        y2: y1 + uy * t_end,
+                        color: color.clone(),
+                        width_pt,
+                    },
+                });
+                t += dash + gap;
+            }
+        }
+        TextDecorationStyle::Wavy => {
+            let half_wl = (width_pt * 2.8).clamp(1.8, 3.6);
+            let amp = (width_pt * 1.45).clamp(0.85, 2.0);
+            let mut cmds = Vec::with_capacity(((len / half_wl) as usize).min(2048) + 2);
+            cmds.push(PathCommand::MoveTo { x: x1, y: y1 });
+            let mut t = 0.0_f32;
+            let mut sign = 1.0_f32;
+            let mut steps = 0usize;
+            while t < len - 0.05 && steps < 2048 {
+                let t_end = (t + half_wl).min(len);
+                let seg = t_end - t;
+                let a = amp * sign * (seg / half_wl);
+                let t1 = t + seg * 0.33;
+                let t2 = t + seg * 0.67;
+                cmds.push(PathCommand::CubicTo {
+                    cx1: x1 + ux * t1 + nx * a,
+                    cy1: y1 + uy * t1 + ny * a,
+                    cx2: x1 + ux * t2 + nx * a,
+                    cy2: y1 + uy * t2 + ny * a,
+                    x: x1 + ux * t_end,
+                    y: y1 + uy * t_end,
+                });
+                t = t_end;
+                sign = -sign;
+                steps += 1;
+            }
+            out.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::Path {
+                    commands: cmds,
+                    fill: None,
+                    stroke: Some((color.clone(), width_pt)),
+                },
+            });
+        }
+    }
+}
+
 /// Build an exact cubic-Bezier rounded rectangle path supporting distinct per-corner radii
 /// `[top_left, top_right, bottom_right, bottom_left]`.
 fn make_per_corner_rounded_path(
@@ -3459,40 +3595,84 @@ fn push_decorated_run_inner(
                 },
             });
         }
+        if let Some(ref emph) = run.emphasis_mark {
+            let emph_paint = emph.color.as_ref().unwrap_or(&paint);
+            for br in &ruby.base_runs {
+                let mut gx = x + br.x_pt;
+                let mut idx = 0usize;
+                while idx < br.glyphs.len() {
+                    let cluster = br.glyphs[idx].cluster;
+                    let mut cluster_adv = 0.0_f32;
+                    while idx < br.glyphs.len() && br.glyphs[idx].cluster == cluster {
+                        cluster_adv += br.glyphs[idx].x_advance_pt;
+                        idx += 1;
+                    }
+                    let ch = br
+                        .text
+                        .get(cluster as usize..)
+                        .and_then(|s| s.chars().next());
+                    if let Some(c) = ch
+                        && !crate::ja::is_jlreq_emphasis_exempt(c)
+                        && cluster_adv > 0.0
+                    {
+                        let mark_x = gx + (cluster_adv - emph.advance_pt) * 0.5;
+                        items.push(TaggedDrawItem {
+                            tag: SemanticTag::Artifact,
+                            item: DrawItem::TextRun {
+                                x: mark_x,
+                                baseline_y: by + emph.y_offset_pt,
+                                font_id: emph.font_id,
+                                font_size_pt: emph.font_size_pt,
+                                color: emph_paint.clone(),
+                                text: emph.text.clone(),
+                                glyphs: emph.glyphs.clone(),
+                                advance_pt: emph.advance_pt,
+                                rotation_deg: 0.0,
+                                href: None,
+                                font_variations: Vec::new(),
+                                lang: None,
+                            },
+                        });
+                    }
+                    gx += cluster_adv;
+                }
+            }
+        }
         if ruby.width_pt > 0.0 {
             let stroke_w = run
                 .decoration_thickness_pt
                 .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
+            let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
             if run.underline {
-                let y = by
-                    + run
-                        .underline_offset_pt
-                        .unwrap_or_else(|| (fs * 0.14).max(1.2));
-                items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::Line {
-                        x1: x,
-                        y1: y,
-                        x2: x + ruby.width_pt,
-                        y2: y,
-                        color: paint.clone(),
-                        width_pt: stroke_w,
-                    },
-                });
+                let default_off = if run.underline_position.horizontal_is_under() {
+                    (fs * 0.28).max(2.2)
+                } else {
+                    (fs * 0.14).max(1.2)
+                };
+                let y = by + run.underline_offset_pt.unwrap_or(default_off);
+                push_text_decoration_stroke(
+                    items,
+                    x,
+                    y,
+                    x + ruby.width_pt,
+                    y,
+                    dec_color,
+                    stroke_w,
+                    run.decoration_style,
+                );
             }
             if run.line_through {
                 let y = by - fs * 0.30;
-                items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::Line {
-                        x1: x,
-                        y1: y,
-                        x2: x + ruby.width_pt,
-                        y2: y,
-                        color: paint,
-                        width_pt: stroke_w,
-                    },
-                });
+                push_text_decoration_stroke(
+                    items,
+                    x,
+                    y,
+                    x + ruby.width_pt,
+                    y,
+                    dec_color,
+                    stroke_w,
+                    run.decoration_style,
+                );
             }
         }
         return;
@@ -3544,36 +3724,37 @@ fn push_decorated_run_inner(
             let stroke_w = run
                 .decoration_thickness_pt
                 .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
+            let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
             if run.underline {
-                let y = by
-                    + run
-                        .underline_offset_pt
-                        .unwrap_or_else(|| (fs * 0.14).max(1.2));
-                items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::Line {
-                        x1: x,
-                        y1: y,
-                        x2: x + warichu.width_pt,
-                        y2: y,
-                        color: paint.clone(),
-                        width_pt: stroke_w,
-                    },
-                });
+                let default_off = if run.underline_position.horizontal_is_under() {
+                    (fs * 0.28).max(2.2)
+                } else {
+                    (fs * 0.14).max(1.2)
+                };
+                let y = by + run.underline_offset_pt.unwrap_or(default_off);
+                push_text_decoration_stroke(
+                    items,
+                    x,
+                    y,
+                    x + warichu.width_pt,
+                    y,
+                    dec_color,
+                    stroke_w,
+                    run.decoration_style,
+                );
             }
             if run.line_through {
                 let y = by - fs * 0.30;
-                items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::Line {
-                        x1: x,
-                        y1: y,
-                        x2: x + warichu.width_pt,
-                        y2: y,
-                        color: paint,
-                        width_pt: stroke_w,
-                    },
-                });
+                push_text_decoration_stroke(
+                    items,
+                    x,
+                    y,
+                    x + warichu.width_pt,
+                    y,
+                    dec_color,
+                    stroke_w,
+                    run.decoration_style,
+                );
             }
         }
         return;
@@ -3710,8 +3891,10 @@ fn push_decorated_run_inner(
         },
     });
 
-    // JLREQ §3.5: emit horizontal emphasis marks (圏点・傍点) centered above each non-whitespace cluster.
+    // JLREQ §3.3.9 / §3.5: emit horizontal emphasis marks (圏点・傍点) centered over/under
+    // each non-exempt character cluster (skipping whitespace, control chars, and punctuation).
     if let Some(ref emph) = run.emphasis_mark {
+        let emph_paint = emph.color.as_ref().unwrap_or(&paint);
         let mut gx = x;
         let mut idx = 0usize;
         while idx < run.glyphs.len() {
@@ -3726,8 +3909,7 @@ fn push_decorated_run_inner(
                 .get(cluster as usize..)
                 .and_then(|s| s.chars().next());
             if let Some(c) = ch
-                && !c.is_whitespace()
-                && !c.is_control()
+                && !crate::ja::is_jlreq_emphasis_exempt(c)
                 && cluster_adv > 0.0
             {
                 let mark_x = gx + (cluster_adv - emph.advance_pt) * 0.5;
@@ -3738,7 +3920,7 @@ fn push_decorated_run_inner(
                         baseline_y: by + emph.y_offset_pt,
                         font_id: emph.font_id,
                         font_size_pt: emph.font_size_pt,
-                        color: paint.clone(),
+                        color: emph_paint.clone(),
                         text: emph.text.clone(),
                         glyphs: emph.glyphs.clone(),
                         advance_pt: emph.advance_pt,
@@ -3757,36 +3939,37 @@ fn push_decorated_run_inner(
         let stroke_w = run
             .decoration_thickness_pt
             .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
+        let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
         if run.underline {
-            let y = by
-                + run
-                    .underline_offset_pt
-                    .unwrap_or_else(|| (fs * 0.14).max(1.2));
-            items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: DrawItem::Line {
-                    x1: x,
-                    y1: y,
-                    x2: x + run.advance_pt,
-                    y2: y,
-                    color: paint.clone(),
-                    width_pt: stroke_w,
-                },
-            });
+            let default_off = if run.underline_position.horizontal_is_under() {
+                (fs * 0.28).max(2.2)
+            } else {
+                (fs * 0.14).max(1.2)
+            };
+            let y = by + run.underline_offset_pt.unwrap_or(default_off);
+            push_text_decoration_stroke(
+                items,
+                x,
+                y,
+                x + run.advance_pt,
+                y,
+                dec_color,
+                stroke_w,
+                run.decoration_style,
+            );
         }
         if run.line_through {
             let y = by - fs * 0.30;
-            items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: DrawItem::Line {
-                    x1: x,
-                    y1: y,
-                    x2: x + run.advance_pt,
-                    y2: y,
-                    color: paint,
-                    width_pt: stroke_w,
-                },
-            });
+            push_text_decoration_stroke(
+                items,
+                x,
+                y,
+                x + run.advance_pt,
+                y,
+                dec_color,
+                stroke_w,
+                run.decoration_style,
+            );
         }
     }
 }

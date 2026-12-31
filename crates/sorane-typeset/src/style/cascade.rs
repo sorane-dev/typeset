@@ -27,9 +27,10 @@ use super::{
         ColumnFill, ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle,
         FlexWrapStyle, FloatValue, FontOpticalSizing, FootnoteDisplay, FootnotePolicy,
         HangingPunctuation, Hyphens, JustifyContentStyle, LineBreak, LogicalEdges, MarginTrim,
-        ObjectFit, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyPosition, StyledTree,
-        TextAlign, TextAlignLast, TextAutospace, TextCombineUpright, TextOrientation,
-        TextSpacingTrim, TextWrap, UnicodeBidi, WritingMode,
+        ObjectFit, PhysicalEdges, PositionValue, PseudoStyles, RubyAlign, RubyMerge, RubyOverhang,
+        RubyPosition, StyledTree, TextAlign, TextAlignLast, TextAutospace, TextCombineUpright,
+        TextDecorationStyle, TextEmphasisPosition, TextOrientation, TextSpacingTrim,
+        TextUnderlinePosition, TextWrap, UnicodeBidi, WritingMode,
     },
     ua_print_stylesheet_cached,
 };
@@ -896,7 +897,69 @@ fn apply_property(
             };
         }
         "text-emphasis" | "-webkit-text-emphasis" => {
+            let mut style_parts: Vec<&str> = Vec::new();
+            let mut found_color: Option<&str> = None;
+            for tok in split_css_top_level_tokens(trimmed) {
+                let lower = tok.to_ascii_lowercase();
+                let is_style_kw = matches!(
+                    lower.as_str(),
+                    "none"
+                        | "filled"
+                        | "open"
+                        | "dot"
+                        | "circle"
+                        | "double-circle"
+                        | "triangle"
+                        | "sesame"
+                ) || tok.starts_with('"')
+                    || tok.starts_with('\'');
+                if is_style_kw {
+                    style_parts.push(tok);
+                } else if crate::inline::parse_css_paint_color(tok).is_some()
+                    || lower == "currentcolor"
+                {
+                    found_color = Some(tok);
+                } else {
+                    style_parts.push(tok);
+                }
+            }
+            if !style_parts.is_empty() {
+                style.text_emphasis = Some(style_parts.join(" "));
+            }
+            if let Some(c) = found_color {
+                if c.eq_ignore_ascii_case("currentcolor") {
+                    style
+                        .custom_properties
+                        .remove("--sorane-text-emphasis-color");
+                } else {
+                    style
+                        .custom_properties
+                        .insert("--sorane-text-emphasis-color".to_owned(), c.to_owned());
+                }
+            }
+        }
+        "text-emphasis-style" | "-webkit-text-emphasis-style" => {
             style.text_emphasis = Some(trimmed.to_owned());
+        }
+        "text-emphasis-color" | "-webkit-text-emphasis-color" => {
+            if trimmed.eq_ignore_ascii_case("currentcolor") {
+                style
+                    .custom_properties
+                    .remove("--sorane-text-emphasis-color");
+            } else if crate::inline::parse_css_paint_color(trimmed).is_some() {
+                style.custom_properties.insert(
+                    "--sorane-text-emphasis-color".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
+        }
+        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
+            if let Some(pos) = TextEmphasisPosition::parse_css(trimmed) {
+                style.custom_properties.insert(
+                    "--sorane-text-emphasis-position".to_owned(),
+                    pos.css_name().to_owned(),
+                );
+            }
         }
         "text-spacing-trim" => match trimmed.to_ascii_lowercase().as_str() {
             "space-all" => {
@@ -1034,6 +1097,21 @@ fn apply_property(
                 _ => RubyAlign::SpaceAround,
             };
         }
+        "ruby-overhang" => {
+            if let Some(mode) = RubyOverhang::parse_css(trimmed) {
+                style.custom_properties.insert(
+                    "--sorane-ruby-overhang".to_owned(),
+                    mode.css_name().to_owned(),
+                );
+            }
+        }
+        "ruby-merge" => {
+            if let Some(mode) = RubyMerge::parse_css(trimmed) {
+                style
+                    .custom_properties
+                    .insert("--sorane-ruby-merge".to_owned(), mode.css_name().to_owned());
+            }
+        }
         "font-weight" => {
             let lower = trimmed.to_ascii_lowercase();
             style.font_weight = match lower.as_str() {
@@ -1144,8 +1222,12 @@ fn apply_property(
             let mut underline = false;
             let mut line_through = false;
             let mut reset = false;
-            for tok in trimmed.split_ascii_whitespace() {
-                match tok.to_ascii_lowercase().as_str() {
+            let is_shorthand = name == "text-decoration";
+            let mut found_style: Option<TextDecorationStyle> = None;
+            let mut found_color: Option<&str> = None;
+            for tok in split_css_top_level_tokens(trimmed) {
+                let lower = tok.to_ascii_lowercase();
+                match lower.as_str() {
                     "none" => {
                         reset = true;
                         underline = false;
@@ -1153,12 +1235,29 @@ fn apply_property(
                     }
                     "underline" => underline = true,
                     "line-through" => line_through = true,
+                    _ if is_shorthand => {
+                        if let Some(ds) = TextDecorationStyle::parse_css(tok) {
+                            found_style = Some(ds);
+                        } else if lower == "currentcolor"
+                            || crate::inline::parse_css_paint_color(tok).is_some()
+                        {
+                            found_color = Some(tok);
+                        }
+                    }
                     _ => {}
                 }
             }
             if reset {
                 style.text_decoration_underline = false;
                 style.text_decoration_line_through = false;
+                if is_shorthand {
+                    style
+                        .custom_properties
+                        .remove("--sorane-local-text-decoration-style");
+                    style
+                        .custom_properties
+                        .remove("--sorane-local-text-decoration-color");
+                }
             } else {
                 if underline {
                     style.text_decoration_underline = true;
@@ -1166,6 +1265,52 @@ fn apply_property(
                 if line_through {
                     style.text_decoration_line_through = true;
                 }
+                if let Some(ds) = found_style {
+                    style.custom_properties.insert(
+                        "--sorane-local-text-decoration-style".to_owned(),
+                        ds.css_name().to_owned(),
+                    );
+                }
+                if let Some(c) = found_color {
+                    if c.eq_ignore_ascii_case("currentcolor") {
+                        style
+                            .custom_properties
+                            .remove("--sorane-local-text-decoration-color");
+                    } else {
+                        style.custom_properties.insert(
+                            "--sorane-local-text-decoration-color".to_owned(),
+                            c.to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        "text-decoration-style" => {
+            if let Some(ds) = TextDecorationStyle::parse_css(trimmed) {
+                style.custom_properties.insert(
+                    "--sorane-local-text-decoration-style".to_owned(),
+                    ds.css_name().to_owned(),
+                );
+            }
+        }
+        "text-decoration-color" => {
+            if trimmed.eq_ignore_ascii_case("currentcolor") {
+                style
+                    .custom_properties
+                    .remove("--sorane-local-text-decoration-color");
+            } else if crate::inline::parse_css_paint_color(trimmed).is_some() {
+                style.custom_properties.insert(
+                    "--sorane-local-text-decoration-color".to_owned(),
+                    trimmed.to_owned(),
+                );
+            }
+        }
+        "text-underline-position" => {
+            if let Some(pos) = TextUnderlinePosition::parse_css(trimmed) {
+                style.custom_properties.insert(
+                    "--sorane-text-underline-position".to_owned(),
+                    pos.css_name().to_owned(),
+                );
             }
         }
         "text-underline-offset" => {
@@ -2325,9 +2470,85 @@ fn apply_property(
                     .insert("--sorane-jidori".to_owned(), n.min(64).to_string());
             }
         }
+        "-sorane-gyodori-trim" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "auto" | "start" | "none") {
+                style
+                    .custom_properties
+                    .insert("--sorane-local-gyodori-trim".to_owned(), lower);
+            }
+        }
+        "-sorane-warichu-brackets" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "auto" | "always" | "none") {
+                style
+                    .custom_properties
+                    .insert("--sorane-warichu-brackets".to_owned(), lower);
+            }
+        }
+        "-sorane-widow-chars" => {
+            if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" || trimmed == "1" {
+                style.custom_properties.remove("--sorane-widow-chars");
+            } else if let Ok(n) = trimmed.parse::<u8>()
+                && n >= 2
+            {
+                style
+                    .custom_properties
+                    .insert("--sorane-widow-chars".to_owned(), n.min(6).to_string());
+            }
+        }
         // Screen-only and currently unmodeled properties are safely ignored per spec.
         _ => {}
     }
+}
+
+/// Split a CSS shorthand declaration on top-level ASCII whitespace while keeping function calls
+/// (such as `rgb(200, 0, 0)` or `device-cmyk(0, 1, 1, 0)`) and quoted strings intact.
+fn split_css_top_level_tokens(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start: Option<usize> = None;
+    let mut paren_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            if start.is_none() {
+                start = Some(i);
+            }
+            quote = Some(b);
+        } else if b == b'(' {
+            if start.is_none() {
+                start = Some(i);
+            }
+            paren_depth += 1;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if b.is_ascii_whitespace() && paren_depth == 0 {
+            if let Some(s) = start.take() {
+                out.push(&raw[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(s) = start {
+        out.push(&raw[s..]);
+    }
+    out
 }
 
 fn mark_explicit_border(style: &mut ComputedStyle) {

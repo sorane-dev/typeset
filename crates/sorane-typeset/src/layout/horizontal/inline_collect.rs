@@ -62,10 +62,15 @@ pub(super) struct InlineStyleCtx {
     pub(super) word_spacing_pt: f32,
     pub(super) underline_offset_pt: Option<f32>,
     pub(super) decoration_thickness_pt: Option<f32>,
+    pub(super) decoration_style: crate::style::TextDecorationStyle,
+    pub(super) decoration_color: Option<PaintColor>,
+    pub(super) underline_position: crate::style::TextUnderlinePosition,
     pub(super) no_wrap: bool,
     pub(super) footnote_seq: Option<usize>,
     pub(super) text_shadow: Option<String>,
     pub(super) emphasis_mark: Option<char>,
+    pub(super) emphasis_position: crate::style::TextEmphasisPosition,
+    pub(super) emphasis_color: Option<PaintColor>,
 }
 
 impl Default for InlineStyleCtx {
@@ -94,10 +99,15 @@ impl Default for InlineStyleCtx {
             word_spacing_pt: 0.0,
             underline_offset_pt: None,
             decoration_thickness_pt: None,
+            decoration_style: crate::style::TextDecorationStyle::Solid,
+            decoration_color: None,
+            underline_position: crate::style::TextUnderlinePosition::Auto,
             no_wrap: false,
             footnote_seq: None,
             text_shadow: None,
             emphasis_mark: None,
+            emphasis_position: crate::style::TextEmphasisPosition::OverRight,
+            emphasis_color: None,
         }
     }
 }
@@ -125,11 +135,18 @@ impl InlineStyleCtx {
             word_spacing_pt: style.word_spacing_pt(),
             underline_offset_pt: style.text_underline_offset_pt,
             decoration_thickness_pt: style.text_decoration_thickness_pt,
+            decoration_style: style.text_decoration_style(),
+            decoration_color: style
+                .text_decoration_color()
+                .and_then(parse_css_paint_color),
+            underline_position: style.text_underline_position(),
             text_shadow: style.text_shadow().map(str::to_owned),
             emphasis_mark: style
                 .text_emphasis
                 .as_deref()
                 .and_then(crate::ja::parse_emphasis_mark),
+            emphasis_position: style.text_emphasis_position(),
+            emphasis_color: style.text_emphasis_color().and_then(parse_css_paint_color),
             ..Default::default()
         }
     }
@@ -434,6 +451,16 @@ impl Paginator<'_> {
                         .or(ctx.emphasis_mark)
                 })
                 .flatten();
+            let emphasis_position = b.style.text_emphasis_position();
+            let emphasis_color = (!is_hidden)
+                .then(|| {
+                    b.style
+                        .text_emphasis_color()
+                        .and_then(parse_css_paint_color)
+                        .or_else(|| ctx.emphasis_color.clone())
+                })
+                .flatten();
+            let underline_position = b.style.text_underline_position();
 
             if is_pre_line && text.contains('\n') {
                 let mut segs = text.split('\n').peekable();
@@ -462,7 +489,12 @@ impl Paginator<'_> {
                             word_spacing_pt: ctx.word_spacing_pt,
                             underline_offset_pt: ctx.underline_offset_pt,
                             decoration_thickness_pt: ctx.decoration_thickness_pt,
+                            decoration_style: ctx.decoration_style,
+                            decoration_color: ctx.decoration_color.clone(),
+                            underline_position,
                             emphasis_mark,
+                            emphasis_position,
+                            emphasis_color: emphasis_color.clone(),
                             overprint,
                             processing_step: processing_step.clone(),
                             text_shadow: text_shadow.clone(),
@@ -514,7 +546,12 @@ impl Paginator<'_> {
                 word_spacing_pt: ctx.word_spacing_pt,
                 underline_offset_pt: ctx.underline_offset_pt,
                 decoration_thickness_pt: ctx.decoration_thickness_pt,
+                decoration_style: ctx.decoration_style,
+                decoration_color: ctx.decoration_color.clone(),
+                underline_position,
                 emphasis_mark,
+                emphasis_position,
+                emphasis_color,
                 overprint,
                 processing_step,
                 text_shadow,
@@ -648,6 +685,21 @@ impl Paginator<'_> {
                 .style
                 .text_decoration_thickness_pt
                 .or(ctx.decoration_thickness_pt),
+            decoration_style: if b
+                .style
+                .custom_properties
+                .contains_key("--sorane-local-text-decoration-style")
+            {
+                b.style.text_decoration_style()
+            } else {
+                ctx.decoration_style
+            },
+            decoration_color: b
+                .style
+                .text_decoration_color()
+                .and_then(parse_css_paint_color)
+                .or_else(|| ctx.decoration_color.clone()),
+            underline_position: b.style.text_underline_position(),
             no_wrap: ctx.no_wrap || b.style.white_space == "nowrap",
             footnote_seq: ctx.footnote_seq,
             text_shadow: b.style.text_shadow().map(str::to_owned),
@@ -657,6 +709,12 @@ impl Paginator<'_> {
                 .as_deref()
                 .and_then(crate::ja::parse_emphasis_mark)
                 .or(ctx.emphasis_mark),
+            emphasis_position: b.style.text_emphasis_position(),
+            emphasis_color: b
+                .style
+                .text_emphasis_color()
+                .and_then(parse_css_paint_color)
+                .or_else(|| ctx.emphasis_color.clone()),
         };
 
         if tag == "span"
@@ -685,6 +743,26 @@ impl Paginator<'_> {
                 } else {
                     paint
                 };
+                let add_brackets =
+                    b.style.warichu_brackets() && !text.starts_with('（') && !text.starts_with('(');
+                let w_fs = b.style.font_size_pt.clamp(6.0, 36.0);
+                if add_brackets {
+                    out.push(InlineSpan {
+                        font_weight: next_ctx.font_weight,
+                        italic: next_ctx.italic,
+                        font_family: next_ctx.font_family.clone(),
+                        lang: next_ctx.lang.clone(),
+                        overprint: b.style.overprint(),
+                        processing_step: b.style.processing_step(),
+                        ..InlineSpan::plain_paint(
+                            "（".to_owned(),
+                            w_fs,
+                            next_ctx.bold,
+                            next_ctx.mono,
+                            paint.clone(),
+                        )
+                    });
+                }
                 out.push(InlineSpan {
                     font_weight: next_ctx.font_weight,
                     italic: next_ctx.italic,
@@ -704,17 +782,37 @@ impl Paginator<'_> {
                         .flatten(),
                     underline_offset_pt: next_ctx.underline_offset_pt,
                     decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                    decoration_style: next_ctx.decoration_style,
+                    decoration_color: next_ctx.decoration_color.clone(),
+                    underline_position: next_ctx.underline_position,
                     overprint: b.style.overprint(),
                     processing_step: b.style.processing_step(),
                     inline_warichu: Some(InlineWarichu { text: text.clone() }),
                     ..InlineSpan::plain_paint(
                         text,
-                        b.style.font_size_pt.clamp(6.0, 36.0),
+                        w_fs,
                         next_ctx.bold,
                         next_ctx.mono,
-                        paint,
+                        paint.clone(),
                     )
                 });
+                if add_brackets {
+                    out.push(InlineSpan {
+                        font_weight: next_ctx.font_weight,
+                        italic: next_ctx.italic,
+                        font_family: next_ctx.font_family.clone(),
+                        lang: next_ctx.lang.clone(),
+                        overprint: b.style.overprint(),
+                        processing_step: b.style.processing_step(),
+                        ..InlineSpan::plain_paint(
+                            "）".to_owned(),
+                            w_fs,
+                            next_ctx.bold,
+                            next_ctx.mono,
+                            paint,
+                        )
+                    });
+                }
             }
             return;
         }
@@ -908,6 +1006,13 @@ impl Paginator<'_> {
                         letter_spacing_pt: next_ctx.letter_spacing_pt,
                         underline_offset_pt: next_ctx.underline_offset_pt,
                         decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                        decoration_style: next_ctx.decoration_style,
+                        decoration_color: next_ctx.decoration_color.clone(),
+                        underline_position: next_ctx.underline_position,
+                        emphasis_mark: next_ctx.emphasis_mark,
+                        emphasis_position: next_ctx.emphasis_position,
+                        emphasis_color: next_ctx.emphasis_color.clone(),
+                        ruby_overhang: b.style.ruby_overhang(),
                         inline_ruby: Some(primary),
                         secondary_ruby: secondary,
                         ..InlineSpan::plain_paint(
@@ -920,6 +1025,33 @@ impl Paginator<'_> {
                     });
                 }
                 return;
+            }
+
+            // CSS Ruby `ruby-merge` (JLREQ §3.3.5):
+            // - `separate`: keep 1-to-1 mono-ruby pairs separate
+            // - `collapse`: merge all pairs into a single group-ruby
+            // - `auto` (jukugo-ruby): merge into group-ruby when any pair's ruby overflows its base
+            let ruby_merge = b.style.ruby_merge();
+            if pairs.len() > 1
+                && pairs.iter().all(|(_, rt)| rt.is_some())
+                && (ruby_merge == crate::style::RubyMerge::Collapse
+                    || (ruby_merge == crate::style::RubyMerge::Auto
+                        && pairs.iter().any(|(bt, rt)| {
+                            let b_chars = bt.chars().count().max(1);
+                            let r_chars = rt.as_ref().map_or(0, |(t, _)| t.chars().count());
+                            r_chars > b_chars * 2
+                        })))
+            {
+                let joined_base: String = pairs.iter().map(|(bt, _)| bt.as_str()).collect();
+                let joined_rt: String = pairs
+                    .iter()
+                    .filter_map(|(_, rt)| rt.as_ref().map(|(t, _)| t.as_str()))
+                    .collect();
+                let rt_paint = pairs
+                    .iter()
+                    .find_map(|(_, rt)| rt.as_ref().map(|(_, p)| p.clone()))
+                    .unwrap_or_else(|| base_paint.clone());
+                pairs = vec![(joined_base, Some((joined_rt, rt_paint)))];
             }
 
             for (base_text, rt_opt) in pairs {
@@ -945,6 +1077,13 @@ impl Paginator<'_> {
                         letter_spacing_pt: next_ctx.letter_spacing_pt,
                         underline_offset_pt: next_ctx.underline_offset_pt,
                         decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                        decoration_style: next_ctx.decoration_style,
+                        decoration_color: next_ctx.decoration_color.clone(),
+                        underline_position: next_ctx.underline_position,
+                        emphasis_mark: next_ctx.emphasis_mark,
+                        emphasis_position: next_ctx.emphasis_position,
+                        emphasis_color: next_ctx.emphasis_color.clone(),
+                        ruby_overhang: b.style.ruby_overhang(),
                         inline_ruby: Some(InlineRuby {
                             base_text: base_text.clone(),
                             ruby_text,
@@ -978,6 +1117,12 @@ impl Paginator<'_> {
                         letter_spacing_pt: next_ctx.letter_spacing_pt,
                         underline_offset_pt: next_ctx.underline_offset_pt,
                         decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                        decoration_style: next_ctx.decoration_style,
+                        decoration_color: next_ctx.decoration_color.clone(),
+                        underline_position: next_ctx.underline_position,
+                        emphasis_mark: next_ctx.emphasis_mark,
+                        emphasis_position: next_ctx.emphasis_position,
+                        emphasis_color: next_ctx.emphasis_color.clone(),
                         ..InlineSpan::plain_paint(
                             base_text,
                             b.style.font_size_pt,

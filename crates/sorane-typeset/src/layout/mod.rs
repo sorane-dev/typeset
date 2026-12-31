@@ -65,6 +65,10 @@ struct VerticalGrid {
     rule: Option<(PaintColor, f32)>,
     line_length: Option<f32>,
     lines: Option<u16>,
+    /// Optional overridden start X after a `column-span: all` element on the current page.
+    x_start_override: Option<f32>,
+    /// Optional per-band block width cap used during `column-fill: balance`.
+    max_band_w: Option<f32>,
 }
 
 impl VerticalGrid {
@@ -120,6 +124,8 @@ impl VerticalGrid {
             line_length: positive("--sorane-characters-per-line")
                 .map(|n| f32::from(n) * primary.font_size_pt),
             lines: positive("--sorane-lines-per-column"),
+            x_start_override: None,
+            max_band_w: None,
         }
     }
 }
@@ -267,6 +273,9 @@ impl ActivePage {
     }
 
     fn vertical_start_x(&self) -> f32 {
+        if let Some(ov) = self.grid.x_start_override {
+            return ov;
+        }
         if self.vertical_lr {
             self.master.margin_pt.left
         } else {
@@ -275,10 +284,11 @@ impl ActivePage {
     }
 
     fn vertical_band_started(&self) -> bool {
+        let start = self.vertical_start_x();
         if self.vertical_lr {
-            self.cursor_x > self.master.margin_pt.left + 0.001
+            self.cursor_x > start + 0.001
         } else {
-            self.cursor_x + 0.001 < self.master.size.width_pt - self.master.margin_pt.right
+            self.cursor_x + 0.001 < start
         }
     }
 
@@ -299,10 +309,21 @@ impl ActivePage {
     }
 
     fn remaining_block_w(&self) -> f32 {
-        if self.vertical_lr {
+        let page_rem = if self.vertical_lr {
             (self.master.size.width_pt - self.master.margin_pt.right - self.cursor_x).max(0.0)
         } else {
             (self.cursor_x - self.page_content_x()).max(0.0)
+        };
+        if let Some(limit) = self.grid.max_band_w {
+            let start = self.vertical_start_x();
+            let used = if self.vertical_lr {
+                (self.cursor_x - start).max(0.0)
+            } else {
+                (start - self.cursor_x).max(0.0)
+            };
+            page_rem.min((limit - used).max(0.0))
+        } else {
+            page_rem
         }
     }
 
@@ -1332,6 +1353,7 @@ impl<'a> Paginator<'a> {
             .clone()
             .map(|mut g| {
                 g.index = 0;
+                g.x_start_override = None;
                 g
             })
             .unwrap_or_else(|| VerticalGrid::new(self.doc));

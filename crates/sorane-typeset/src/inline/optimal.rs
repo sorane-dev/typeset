@@ -61,6 +61,7 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
     first_start_bracket_trim: Option<bool>,
     opts: InlineLayoutOptions,
     policy: HorizontalTextPolicy,
+    widow_chars: u8,
     segmenter: &LineSegmenterBorrowed<'_>,
     session: &mut crate::font::ShapingSession<'_>,
 ) -> Option<Vec<ShapedLine>> {
@@ -475,7 +476,7 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                     if let Some(spacing) = &mut pending.spacing {
                         spacing.previous = Some((' ', 0.));
                     }
-                    pending.push_ruby_box(ruby, span, opts.line_height_override);
+                    pending.push_ruby_box(ruby, span, opts.line_height_override, fonts);
                 }
                 OptUnit::Math { math, span } => {
                     if let Some(spacing) = &mut pending.spacing {
@@ -500,6 +501,15 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
         }
         lines.push(pending.finish(true, session));
     }
+
+    super::apply_horizontal_widow_chars(
+        &mut lines,
+        max_w,
+        widow_chars,
+        &[],
+        policy.line_break,
+        session,
+    );
 
     super::finalize_horizontal_lines(
         &mut lines,

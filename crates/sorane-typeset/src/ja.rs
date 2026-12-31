@@ -242,13 +242,14 @@ pub fn is_uax50_transformed_rotated(ch: char) -> bool {
     )
 }
 
-/// Return whether `ch` is prohibited at the start of a line (行頭禁則 / JLREQ cl-02..cl-05, cl-13, etc.).
+/// Return whether `ch` is prohibited at the start of a line (行頭禁則 / JLREQ cl-02..cl-05, cl-09..cl-11, cl-13, etc.).
 pub fn is_kinsoku_no_start(ch: char, mode: LineBreak) -> bool {
     if mode == LineBreak::Anywhere {
         return false;
     }
+    let cls = classify_jlreq_detailed(ch);
     if matches!(
-        classify_jlreq_detailed(ch),
+        cls,
         JlreqDetailedClass::ClosingBracket
             | JlreqDetailedClass::Comma
             | JlreqDetailedClass::Period
@@ -261,12 +262,17 @@ pub fn is_kinsoku_no_start(ch: char, mode: LineBreak) -> bool {
     if mode == LineBreak::Loose {
         return false;
     }
-    if "・：；･ー々ゝゞヽヾ〻".contains(ch) {
+    if matches!(
+        cls,
+        JlreqDetailedClass::MiddleDot
+            | JlreqDetailedClass::IterationMark
+            | JlreqDetailedClass::ProlongedSound
+    ) || ch == '･'
+    {
         return true;
     }
     mode != LineBreak::Normal
-        && ("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶｧｨｩｪｫｯｬｭｮ".contains(ch)
-            || ('ㇰ'..='ㇿ').contains(&ch))
+        && (cls == JlreqDetailedClass::SmallKana || "ｧｨｩｪｫｯｬｭｮ‐゠〜～".contains(ch))
 }
 
 /// Return whether `ch` is prohibited at the end of a line (行末禁則 / JLREQ cl-01 opening brackets & cl-12 prefixes).
@@ -281,11 +287,15 @@ fn is_numeric_digit(ch: char) -> bool {
     ch.is_ascii_digit() || matches!(ch, '０'..='９')
 }
 
-/// Return whether `(prev, next)` is an inseparable JLREQ pair (分離禁止文字 + 前置/後置記号と数字).
+/// Return whether `(prev, next)` is an inseparable JLREQ pair (分離禁止文字 + 前置/後置記号・単位と数字).
 pub fn is_inseparable_pair(prev: char, next: char) -> bool {
     (matches!(prev, '０'..='９') && matches!(next, '０'..='９'))
         || (classify_jlreq_detailed(prev) == JlreqDetailedClass::Prefix && is_numeric_digit(next))
-        || (is_numeric_digit(prev) && classify_jlreq_detailed(next) == JlreqDetailedClass::Postfix)
+        || (is_numeric_digit(prev)
+            && matches!(
+                classify_jlreq_detailed(next),
+                JlreqDetailedClass::Postfix | JlreqDetailedClass::UnitSymbol
+            ))
         || matches!(
             (prev, next),
             ('…', '…') | ('‥', '‥') | ('―', '―') | ('—', '—') | ('〳', '〵') | ('〴', '〵')
@@ -376,8 +386,8 @@ pub enum JlreqCharClass {
     Other,
 }
 
-/// Detailed W3C JLREQ Appendix A character classes (`cl-01`–`cl-19` core subset) used for
-/// divided-punctuation spacing (§3.1.7), prefix/postfix inseparability, push-in compression
+/// Detailed W3C JLREQ Appendix A character classes (`cl-01`–`cl-26`) used for
+/// divided-punctuation spacing (§3.1.7), prefix/postfix/unit inseparability, push-in compression
 /// budgets (§3.8.2–§3.8.3), and priority justification tiers (§3.8.4).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +406,10 @@ pub enum JlreqDetailedClass {
     Comma,
     /// Inseparable characters (`cl-08`: `…‥―—〳〴〵`).
     Inseparable,
+    /// Iteration marks (`cl-09`: `々〻ゝゞヽヾ`).
+    IterationMark,
+    /// Prolonged sound mark (`cl-10`: `ーｰ`).
+    ProlongedSound,
     /// Small kana (`cl-11`: `ぁぃぅぇぉっゃゅょゎ...`).
     SmallKana,
     /// Prefix abbreviations (`cl-12`: `￥¥＄$£€＃№〒`).
@@ -404,11 +418,17 @@ pub enum JlreqDetailedClass {
     Postfix,
     /// Ideographic fullwidth space (`cl-14`: `U+3000`).
     IdeographicSpace,
-    /// Fullwidth ideographs, normal kana, and iteration marks (`cl-15`/`cl-16`/`cl-19`).
+    /// Fullwidth ideographs and normal kana (`cl-15`/`cl-16`/`cl-19`).
     FullwidthIdeograph,
-    /// ASCII / Latin alphanumeric words.
+    /// Grouped fullwidth numbers (`cl-24`: `０`–`９`).
+    GroupedNumber,
+    /// Unit symbols (`cl-25`: `㎡㎢㎝㎜㎞㎏㎎㎖㎗㎘㏄㎐㎑㎒㎓`).
+    UnitSymbol,
+    /// Western word space (`cl-26`: ASCII space `U+0020`).
+    WesternSpace,
+    /// ASCII / Latin alphanumeric words (`cl-27`).
     Western,
-    /// Whitespace or other characters.
+    /// Other characters.
     Other,
 }
 
@@ -424,6 +444,8 @@ pub fn classify_jlreq_detailed(ch: char) -> JlreqDetailedClass {
         '。' | '．' => JlreqDetailedClass::Period,
         '、' | '，' => JlreqDetailedClass::Comma,
         '…' | '‥' | '―' | '—' | '〳' | '〴' | '〵' => JlreqDetailedClass::Inseparable,
+        '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => JlreqDetailedClass::IterationMark,
+        'ー' | 'ｰ' => JlreqDetailedClass::ProlongedSound,
         'ぁ'
         | 'ぃ'
         | 'ぅ'
@@ -456,9 +478,10 @@ pub fn classify_jlreq_detailed(ch: char) -> JlreqDetailedClass {
             JlreqDetailedClass::Postfix
         }
         '\u{3000}' => JlreqDetailedClass::IdeographicSpace,
-        '々' | '〻' | 'ー' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => {
-            JlreqDetailedClass::FullwidthIdeograph
-        }
+        '０'..='９' => JlreqDetailedClass::GroupedNumber,
+        '㎡' | '㎢' | '㎝' | '㎜' | '㎞' | '㎏' | '㎎' | '㎖' | '㎗' | '㎘' | '㏄' | '㎐'
+        | '㎑' | '㎒' | '㎓' => JlreqDetailedClass::UnitSymbol,
+        ' ' => JlreqDetailedClass::WesternSpace,
         _ => {
             let cp = ch as u32;
             if matches!(
@@ -488,9 +511,12 @@ pub fn classify_jlreq(ch: char) -> JlreqCharClass {
         JlreqDetailedClass::ClosingBracket => JlreqCharClass::ClosingBracket,
         JlreqDetailedClass::Comma | JlreqDetailedClass::Period => JlreqCharClass::CommaPeriod,
         JlreqDetailedClass::MiddleDot => JlreqCharClass::MiddleDot,
-        JlreqDetailedClass::FullwidthIdeograph | JlreqDetailedClass::SmallKana => {
-            JlreqCharClass::FullwidthIdeograph
-        }
+        JlreqDetailedClass::FullwidthIdeograph
+        | JlreqDetailedClass::SmallKana
+        | JlreqDetailedClass::IterationMark
+        | JlreqDetailedClass::ProlongedSound
+        | JlreqDetailedClass::GroupedNumber
+        | JlreqDetailedClass::UnitSymbol => JlreqCharClass::FullwidthIdeograph,
         _ => JlreqCharClass::Other,
     }
 }
@@ -532,9 +558,18 @@ pub fn jlreq_divided_punct_after_em(prev: char, next: char) -> f32 {
         | C::MiddleDot
         | C::DividedPunctuation
         | C::IdeographicSpace
-        | C::Postfix => 0.0,
+        | C::WesternSpace
+        | C::Postfix
+        | C::UnitSymbol => 0.0,
         C::OpeningBracket => 0.50,
-        C::FullwidthIdeograph | C::SmallKana | C::Inseparable | C::Prefix | C::Western => 1.00,
+        C::FullwidthIdeograph
+        | C::SmallKana
+        | C::IterationMark
+        | C::ProlongedSound
+        | C::GroupedNumber
+        | C::Inseparable
+        | C::Prefix
+        | C::Western => 1.00,
         C::Other => 0.0,
     }
 }
@@ -584,7 +619,17 @@ pub fn jlreq_justification_gap_tier(prev: char, next: char) -> u8 {
     use JlreqDetailedClass as C;
     let pc = classify_jlreq_detailed(prev);
     let nc = classify_jlreq_detailed(next);
-    let is_ja = |c: C| matches!(c, C::FullwidthIdeograph | C::SmallKana);
+    let is_ja = |c: C| {
+        matches!(
+            c,
+            C::FullwidthIdeograph
+                | C::SmallKana
+                | C::IterationMark
+                | C::ProlongedSound
+                | C::GroupedNumber
+                | C::UnitSymbol
+        )
+    };
     if matches!(
         pc,
         C::Comma | C::Period | C::ClosingBracket | C::MiddleDot | C::DividedPunctuation
@@ -660,6 +705,25 @@ pub fn parse_emphasis_mark(raw: &str) -> Option<char> {
         return Some(if is_open { '﹆' } else { '﹅' });
     }
     Some(if is_open { '﹆' } else { '﹅' })
+}
+
+/// Return `true` when `ch` must NOT receive a JLREQ §3.3.9 emphasis mark (圏点 / 傍点):
+/// whitespace, control characters, opening/closing brackets, periods, commas, middle dots,
+/// and divided punctuation (`！？`).
+pub fn is_jlreq_emphasis_exempt(ch: char) -> bool {
+    if ch.is_whitespace() || ch.is_control() {
+        return true;
+    }
+    matches!(
+        classify_jlreq_detailed(ch),
+        JlreqDetailedClass::OpeningBracket
+            | JlreqDetailedClass::ClosingBracket
+            | JlreqDetailedClass::Period
+            | JlreqDetailedClass::Comma
+            | JlreqDetailedClass::MiddleDot
+            | JlreqDetailedClass::DividedPunctuation
+            | JlreqDetailedClass::IdeographicSpace
+    )
 }
 
 /// Resolve an emphasis mark character to a glyph covered by `fonts`, falling back through
