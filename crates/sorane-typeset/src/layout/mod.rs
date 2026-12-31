@@ -32,8 +32,8 @@ use crate::{
     style::{
         BorderStyle, BreakInside, BreakValue, ClearValue, ColumnFill, ColumnSpan, FloatValue,
         FootnoteDisplay, MarginBoxDecorations, OverprintMode, PageMasterSet, PositionValue,
-        ProcessingStep, ResolvedPageMaster, TextAlign, TextCombineUpright, TextOrientation,
-        VerticalAlign, WritingMode,
+        ProcessingStep, ResolvedPageMaster, RunningFit, TextAlign, TextCombineUpright,
+        TextOrientation, VerticalAlign, WritingMode,
     },
 };
 
@@ -50,9 +50,10 @@ use types::{
     split_top_level_commas,
 };
 pub use types::{
-    AnchorTarget, ConvergenceInfo, DrawItem, FragmentTree, GradientStop, HeaderScope, ImageFormat,
-    IndexEntry, LayoutDiagnostic, MissingGlyphEntry, OutlineEntry, PageFragment, PathCommand,
-    RectPt, SemanticTag, TableCellTag, TaggedDrawItem, compress_page_ranges,
+    AnchorTarget, BookStructureReport, ChapterPlanEntry, ConvergenceInfo, DrawItem, FragmentTree,
+    GradientStop, HeaderScope, ImageFormat, IndexEntry, LayoutDiagnostic, MissingGlyphEntry,
+    OutlineEntry, PageFragment, PathCommand, RectPt, SemanticTag, ShortPageWarning, TableCellTag,
+    TaggedDrawItem, compress_page_ranges,
 };
 
 /// Body-wide vertical composition. Columns flow right-to-left in each band,
@@ -1994,16 +1995,48 @@ impl<'a> Paginator<'a> {
             self.current.col_limit_y = None;
         }
 
+        let group_attr = b
+            .dom_node
+            .and_then(|nid| self.doc.dom.attr(nid, "data-index-group"))
+            .map(|s| s.trim().to_ascii_lowercase());
+        let is_ja_lang = b
+            .style
+            .lang
+            .as_deref()
+            .is_some_and(|l| l.len() >= 2 && l[..2].eq_ignore_ascii_case("ja"))
+            || self
+                .doc
+                .dom
+                .lang()
+                .is_some_and(|l| l.len() >= 2 && l[..2].eq_ignore_ascii_case("ja"));
+        let has_kana_entries = entries.iter().any(|e| {
+            e.sort_key
+                .chars()
+                .chain(e.term.chars())
+                .any(|c| matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30F6}'))
+        });
+        let use_gojuon = match group_attr.as_deref() {
+            Some("none" | "false" | "off") => false,
+            Some("gojuon" | "kana" | "ja" | "auto") => true,
+            _ => is_ja_lang || has_kana_entries,
+        };
+
         #[derive(Default)]
         struct IndexGroup {
             direct_refs: Vec<(usize, String)>,
             subterms: BTreeMap<String, Vec<(usize, String)>>,
         }
 
-        let mut grouped: BTreeMap<(String, String), IndexGroup> = BTreeMap::new();
+        let mut grouped: BTreeMap<(u8, String, String), IndexGroup> = BTreeMap::new();
         for entry in &entries {
+            let (grp_rank, norm_key) = if use_gojuon {
+                let (rank, _) = crate::ja::ja_gojuon_group_heading(&entry.sort_key);
+                (rank, crate::ja::normalize_ja_gojuon_key(&entry.sort_key))
+            } else {
+                (0u8, entry.sort_key.clone())
+            };
             let group = grouped
-                .entry((entry.sort_key.clone(), entry.term.clone()))
+                .entry((grp_rank, norm_key, entry.term.clone()))
                 .or_default();
             if let Some(ref sub) = entry.subterm {
                 group
@@ -2076,7 +2109,61 @@ impl<'a> Paginator<'a> {
                 spans
             };
 
-        for ((_sort_key, term), group) in grouped {
+        let mut last_group_rank: Option<u8> = None;
+        for ((grp_rank, _sort_key, term), group) in grouped {
+            if use_gojuon && last_group_rank != Some(grp_rank) {
+                let heading = match grp_rank {
+                    0 => "あ",
+                    1 => "か",
+                    2 => "さ",
+                    3 => "た",
+                    4 => "な",
+                    5 => "は",
+                    6 => "ま",
+                    7 => "や",
+                    8 => "ら",
+                    9 => "わ",
+                    _ => "英数・記号",
+                };
+                if last_group_rank.is_some() {
+                    self.current.cursor_y += (fs * 0.45).max(3.5);
+                }
+                let heading_fs = (fs * 1.1).clamp(8.5, 18.0);
+                let heading_spans = vec![InlineSpan {
+                    font_family: b.style.font_family.clone(),
+                    lang: b.style.lang.clone(),
+                    ..InlineSpan::plain_paint(
+                        heading.to_owned(),
+                        heading_fs,
+                        true,
+                        false,
+                        paint.clone(),
+                    )
+                }];
+                let max_w = (self.effective_content_w() - indent_pt).max(48.0);
+                let heading_lines = crate::inline::layout_inline_spans_with_policy_session(
+                    &heading_spans,
+                    max_w,
+                    InlineLayoutOptions {
+                        align: TextAlign::Left,
+                        align_last: crate::style::TextAlignLast::Auto,
+                        line_height_override: Some(1.35),
+                        first_line_indent_pt: 0.0,
+                    },
+                    policy,
+                    &mut self.shaping.borrow_mut(),
+                );
+                self.emit_lines_paginated(
+                    &heading_lines,
+                    indent_pt,
+                    &SemanticTag::Heading(3),
+                    1,
+                    1,
+                    BreakInside::Avoid,
+                );
+                self.current.cursor_y += 1.5;
+                last_group_rank = Some(grp_rank);
+            }
             let max_w = (self.effective_content_w() - indent_pt).max(48.0);
             let spans = build_entry_spans(&term, &group.direct_refs, false);
             let lines = crate::inline::layout_inline_spans_with_policy_session(
@@ -2553,6 +2640,242 @@ impl<'a> Paginator<'a> {
             .record(data);
     }
 
+    fn is_spread_spanning_box(&self, b: &LayoutBox) -> bool {
+        if b.style.spread_span() {
+            return true;
+        }
+        let Some(nid) = b.dom_node else {
+            return false;
+        };
+        if self.doc.dom.has_class(nid, "sorane-spread-figure")
+            || self.doc.dom.has_class(nid, "spread")
+        {
+            return true;
+        }
+        self.doc.dom.attr(nid, "data-spread-span").is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("both") || t.eq_ignore_ascii_case("spread")
+        })
+    }
+
+    fn find_spread_media_and_caption(&self, root: &LayoutBox) -> (Option<BoxId>, Option<String>) {
+        let mut media_box = None;
+        let mut caption_text = None;
+        let mut stack = vec![root.id];
+        let mut visited = 0usize;
+        while let Some(bid) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let cur = self.tree.get(bid);
+            if media_box.is_none()
+                && matches!(
+                    cur.kind,
+                    BoxKind::Replaced(
+                        crate::box_tree::ReplacedKind::Svg { .. }
+                            | crate::box_tree::ReplacedKind::Image { .. }
+                    )
+                )
+            {
+                media_box = Some(bid);
+            }
+            if caption_text.is_none() && cur.tag.as_deref() == Some("figcaption") {
+                let txt = types::collect_plain_text(self.tree, bid).trim().to_owned();
+                if !txt.is_empty() {
+                    caption_text = Some(txt);
+                }
+            }
+            for &cid in cur.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        (media_box, caption_text)
+    }
+
+    /// Lay out a figure/image/SVG spanning across two facing pages (verso `2k` + recto `2k+1`)
+    /// with exact spine clipping (handling both LTR left-bound and RTL `vertical-rl` right-bound spreads).
+    fn layout_spread_spanning_figure(&mut self, b: &LayoutBox) -> bool {
+        let (Some(media_bid), caption) = self.find_spread_media_and_caption(b) else {
+            return false;
+        };
+        let media = self.tree.get(media_bid);
+        enum SpreadPayload {
+            Svg(Vec<u8>, String, f32, f32),
+            Raster(Vec<u8>, ImageFormat, String, f32, f32),
+        }
+        let payload = match &media.kind {
+            BoxKind::Replaced(crate::box_tree::ReplacedKind::Svg { xml }) => {
+                let bytes = xml.as_bytes().to_vec();
+                let (iw, ih) =
+                    types::measure_svg_intrinsic_size(&bytes, &self.usvg_fontdb, (600.0, 300.0));
+                SpreadPayload::Svg(bytes, String::new(), iw.max(1.0), ih.max(1.0))
+            }
+            BoxKind::Replaced(crate::box_tree::ReplacedKind::Image { src, alt }) => {
+                match decode_image_data_uri(src) {
+                    Some(DecodedImageData::Svg(bytes)) => {
+                        let (iw, ih) = types::measure_svg_intrinsic_size(
+                            &bytes,
+                            &self.usvg_fontdb,
+                            (600.0, 300.0),
+                        );
+                        SpreadPayload::Svg(bytes, alt.clone(), iw.max(1.0), ih.max(1.0))
+                    }
+                    Some(DecodedImageData::Raster(data, format)) => {
+                        let (px_w, px_h) =
+                            types::detect_raster_dimensions(&data, format).unwrap_or((1200, 600));
+                        SpreadPayload::Raster(
+                            data,
+                            format,
+                            alt.clone(),
+                            (px_w as f32 * 0.75).max(1.0),
+                            (px_h as f32 * 0.75).max(1.0),
+                        )
+                    }
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+
+        let page_name = b
+            .style
+            .page
+            .clone()
+            .or_else(|| self.current.page_name.clone());
+
+        // Start a fresh verso (even-numbered) facing page so the spread occupies pages (2k, 2k+1).
+        if self.current.has_content {
+            self.start_new_page(page_name.clone(), false);
+        }
+        if self.current.page_number % 2 == 1 {
+            // Current empty page is odd (recto); leave it blank and advance to the next even (verso) page.
+            self.start_new_page(page_name.clone(), false);
+        }
+
+        let w = self.current.master.size.width_pt.max(72.0);
+        let h = self.current.master.size.height_pt.max(72.0);
+        let bleed = self.current.master.bleed_pt.max(0.0);
+        let is_rtl_book = self.doc.reading_progression == WritingMode::VerticalRl;
+
+        // Fit artwork across the full 2-page spread width (including outer bleeds when enabled).
+        let caption_reserve = if caption.is_some() { 26.0 } else { 0.0 };
+        let spread_canvas_w = 2.0 * w + 2.0 * bleed;
+        let spread_canvas_h = (h + 2.0 * bleed - caption_reserve).max(48.0);
+        let (iw, ih) = match &payload {
+            SpreadPayload::Svg(_, _, iw, ih) | SpreadPayload::Raster(_, _, _, iw, ih) => (*iw, *ih),
+        };
+        let scale = (spread_canvas_w / iw).min(spread_canvas_h / ih);
+        let draw_w = (iw * scale).max(1.0);
+        let draw_h = (ih * scale).max(1.0);
+        let spread_x = -bleed + (spread_canvas_w - draw_w) * 0.5;
+        let spread_y = -bleed + (spread_canvas_h - draw_h) * 0.5;
+
+        // Helper emitting one half of the spread clipped cleanly at the spine.
+        let emit_half = |page: &mut ActivePage, is_left_page: bool, payload: &SpreadPayload| {
+            let clip_rect = if is_left_page {
+                RectPt {
+                    x: -bleed,
+                    y: -bleed,
+                    w: w + bleed,
+                    h: h + 2.0 * bleed,
+                }
+            } else {
+                RectPt {
+                    x: 0.0,
+                    y: -bleed,
+                    w: w + bleed,
+                    h: h + 2.0 * bleed,
+                }
+            };
+            let draw_x = if is_left_page { spread_x } else { spread_x - w };
+            let img_rect = RectPt {
+                x: draw_x,
+                y: spread_y,
+                w: draw_w,
+                h: draw_h,
+            };
+            page.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::ClipPush {
+                    rect: clip_rect,
+                    radius_pt: 0.0,
+                },
+            });
+            match payload {
+                SpreadPayload::Svg(bytes, alt, _, _) => {
+                    page.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Figure { alt: alt.clone() },
+                        item: DrawItem::Svg {
+                            rect: img_rect,
+                            svg_bytes: bytes.clone(),
+                        },
+                    });
+                }
+                SpreadPayload::Raster(data, format, alt, _, _) => {
+                    page.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Figure { alt: alt.clone() },
+                        item: DrawItem::RasterImage {
+                            rect: img_rect,
+                            data: data.clone(),
+                            format: *format,
+                        },
+                    });
+                }
+            }
+            page.items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::ClipPop,
+            });
+            page.has_content = true;
+        };
+
+        // Page 2k (first physical page of the spread): Left side for LTR, Right side for RTL vertical-rl.
+        let first_is_left = !is_rtl_book;
+        emit_half(&mut self.current, first_is_left, &payload);
+
+        // Page 2k+1 (facing page of the spread): opposite side of the spine.
+        self.start_new_page(page_name, false);
+        emit_half(&mut self.current, !first_is_left, &payload);
+
+        if let Some(cap_text) = caption {
+            let cap_fs = (b.style.font_size_pt * 0.85).clamp(7.5, 11.0);
+            let cap_paint = b
+                .style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or_else(|| PaintColor::rgb(65, 65, 65));
+            let cap_spans = vec![InlineSpan {
+                font_family: b.style.font_family.clone(),
+                ..InlineSpan::plain_paint(cap_text, cap_fs, false, false, cap_paint)
+            }];
+            let cap_w = self.current.content_w().max(48.0);
+            let cap_lines =
+                layout_inline_spans(&cap_spans, cap_w, TextAlign::Center, Some(1.3), self.fonts);
+            let cap_y =
+                (h - self.current.master.margin_pt.bottom.max(18.0)).max(spread_y + draw_h + 6.0);
+            let cap_x = self.current.content_x();
+            let mut cur_y = cap_y;
+            for line in &cap_lines {
+                for run in &line.runs {
+                    push_decorated_run(
+                        &mut self.current.items,
+                        run,
+                        cap_x,
+                        cur_y,
+                        &SemanticTag::Paragraph,
+                    );
+                }
+                cur_y += line.line_height_pt;
+            }
+        }
+
+        // Subsequent content starts cleanly on the next page without creating a stray trailing blank page.
+        self.pending_break = Some(BreakValue::Page);
+        true
+    }
+
     fn layout_box(&mut self, box_id: BoxId, indent_pt: f32) {
         if self.layout_depth >= MAX_LAYOUT_DEPTH || self.completed.len() >= MAX_PAGES {
             return;
@@ -2858,6 +3181,12 @@ impl<'a> Paginator<'a> {
             )
         {
             self.layout_positioned_absolute(b);
+            return;
+        }
+
+        // Commercial publishing: spread-spanning figures (`-sorane-spread-span: both`,
+        // `.sorane-spread-figure`, `.spread`, `data-spread-span="both"`) spanning facing verso + recto pages.
+        if self.is_spread_spanning_box(b) && self.layout_spread_spanning_figure(b) {
             return;
         }
 
@@ -4353,18 +4682,101 @@ impl<'a> Paginator<'a> {
                     let inner_w = (slot_w - deco.padding_pt.left - deco.padding_pt.right).max(12.0);
                     let inner_y = slot_y + deco.padding_pt.top;
                     let inner_h = (slot_h - deco.padding_pt.top - deco.padding_pt.bottom).max(24.0);
-                    let v_lines = crate::vertical::layout_vertical_items_with_policy(
+                    let v_policy = crate::vertical::VerticalTextPolicy {
+                        line_break: crate::style::LineBreak::Strict,
+                        ..Default::default()
+                    };
+                    let mut v_lines = crate::vertical::layout_vertical_items_with_policy(
                         &v_items,
                         inner_h,
-                        crate::vertical::VerticalTextPolicy {
-                            line_break: crate::style::LineBreak::Strict,
-                            ..Default::default()
-                        },
+                        v_policy,
                         crate::style::HangingPunctuation::None,
                         1.4,
                         crate::vertical::VerticalLayoutOptions::default(),
                         self.fonts,
                     );
+                    if deco.running_fit != RunningFit::None && v_lines.len() > 1 {
+                        let raw_v = crate::vertical::layout_vertical_items_with_policy(
+                            &v_items,
+                            10_000.0,
+                            v_policy,
+                            crate::style::HangingPunctuation::None,
+                            1.4,
+                            crate::vertical::VerticalLayoutOptions::default(),
+                            self.fonts,
+                        );
+                        let raw_h = raw_v.first().map(|l| l.inline_size_pt).unwrap_or(0.0);
+                        if raw_h > inner_h {
+                            match deco.running_fit {
+                                RunningFit::Shrink => {
+                                    let scale = (inner_h / raw_h).clamp(0.70, 1.0);
+                                    let mut scaled_items = v_items.clone();
+                                    scale_vertical_items_font_size(&mut scaled_items, scale);
+                                    v_lines = crate::vertical::layout_vertical_items_with_policy(
+                                        &scaled_items,
+                                        inner_h + 1.0,
+                                        v_policy,
+                                        crate::style::HangingPunctuation::None,
+                                        1.4,
+                                        crate::vertical::VerticalLayoutOptions::default(),
+                                        self.fonts,
+                                    );
+                                }
+                                RunningFit::Ellipsis => {
+                                    let full: String =
+                                        spans.iter().map(|s| s.text.as_str()).collect();
+                                    let chars: Vec<char> = full.chars().collect();
+                                    let mut hi = chars.len();
+                                    while hi > 1 {
+                                        hi -= 1;
+                                        let mut cand: String = chars[..hi].iter().collect();
+                                        cand.push('…');
+                                        let test_item = vec![
+                                            crate::vertical::VerticalInlineItem::PrepressWrapped {
+                                                paint: Some(paint.clone()),
+                                                inline_bg_paint: None,
+                                                overprint: OverprintMode::Auto,
+                                                processing_step: None,
+                                                inner: Box::new(
+                                                    crate::vertical::VerticalInlineItem::Text {
+                                                        text: cand,
+                                                        font_size_pt,
+                                                        bold,
+                                                        mono: false,
+                                                        font_family: deco.font_family.clone(),
+                                                        color: paint.to_rgba_fallback(),
+                                                        orientation,
+                                                        emphasis: None,
+                                                        href: None,
+                                                        footnote_call: None,
+                                                        underline: false,
+                                                        line_through: false,
+                                                        inline_bg: None,
+                                                        letter_spacing_pt,
+                                                    },
+                                                ),
+                                            },
+                                        ];
+                                        let fitted =
+                                            crate::vertical::layout_vertical_items_with_policy(
+                                                &test_item,
+                                                inner_h,
+                                                v_policy,
+                                                crate::style::HangingPunctuation::None,
+                                                1.4,
+                                                crate::vertical::VerticalLayoutOptions::default(),
+                                                self.fonts,
+                                            );
+                                        if fitted.len() <= 1 {
+                                            v_lines = fitted;
+                                            break;
+                                        }
+                                    }
+                                }
+                                RunningFit::None => {}
+                            }
+                        }
+                    }
 
                     if !v_lines.is_empty() {
                         let total_block_w: f32 = v_lines.iter().map(|l| l.line_pitch_pt).sum();
@@ -4464,7 +4876,78 @@ impl<'a> Paginator<'a> {
                     let inner_x = slot_x + deco.padding_pt.left;
                     let inner_w = (slot_w - deco.padding_pt.left - deco.padding_pt.right).max(12.0);
                     let lines = if has_text_content {
-                        layout_inline_spans(&spans, inner_w, align, Some(1.2), self.fonts)
+                        let initial =
+                            layout_inline_spans(&spans, inner_w, align, Some(1.2), self.fonts);
+                        if deco.running_fit != RunningFit::None && initial.len() > 1 {
+                            let raw_lines = layout_inline_spans(
+                                &spans,
+                                10_000.0,
+                                TextAlign::Left,
+                                Some(1.2),
+                                self.fonts,
+                            );
+                            let raw_w = raw_lines.first().map(|l| l.inline_size_pt).unwrap_or(0.0);
+                            if raw_w > inner_w {
+                                match deco.running_fit {
+                                    RunningFit::Shrink => {
+                                        let scale = (inner_w / raw_w).clamp(0.70, 1.0);
+                                        let mut fitted_spans = spans.clone();
+                                        for sp in &mut fitted_spans {
+                                            sp.font_size_pt = (sp.font_size_pt * scale).max(4.0);
+                                            sp.letter_spacing_pt *= scale;
+                                        }
+                                        layout_inline_spans(
+                                            &fitted_spans,
+                                            inner_w + 1.0,
+                                            align,
+                                            Some(1.2),
+                                            self.fonts,
+                                        )
+                                    }
+                                    RunningFit::Ellipsis => {
+                                        let full: String =
+                                            spans.iter().map(|s| s.text.as_str()).collect();
+                                        let chars: Vec<char> = full.chars().collect();
+                                        let template =
+                                            spans.first().cloned().unwrap_or_else(|| {
+                                                InlineSpan::plain_paint(
+                                                    String::new(),
+                                                    font_size_pt,
+                                                    bold,
+                                                    false,
+                                                    paint.clone(),
+                                                )
+                                            });
+                                        let mut best = initial;
+                                        let mut hi = chars.len();
+                                        while hi > 1 {
+                                            hi -= 1;
+                                            let mut cand: String = chars[..hi].iter().collect();
+                                            cand.push('…');
+                                            let mut sp = template.clone();
+                                            sp.text = cand;
+                                            let fitted = layout_inline_spans(
+                                                &[sp],
+                                                inner_w,
+                                                align,
+                                                Some(1.2),
+                                                self.fonts,
+                                            );
+                                            if fitted.len() <= 1 {
+                                                best = fitted;
+                                                break;
+                                            }
+                                        }
+                                        best
+                                    }
+                                    RunningFit::None => initial,
+                                }
+                            } else {
+                                initial
+                            }
+                        } else {
+                            initial
+                        }
                     } else {
                         Vec::new()
                     };
@@ -4747,4 +5230,35 @@ pub fn paginate_document(
     };
     diagnostics::inspect(&mut tree, fonts);
     Ok(tree)
+}
+
+fn scale_vertical_items_font_size(items: &mut [crate::vertical::VerticalInlineItem], scale: f32) {
+    use crate::vertical::VerticalInlineItem;
+    for item in items {
+        match item {
+            VerticalInlineItem::Text {
+                font_size_pt,
+                letter_spacing_pt,
+                ..
+            }
+            | VerticalInlineItem::StyledText {
+                font_size_pt,
+                letter_spacing_pt,
+                ..
+            } => {
+                *font_size_pt = (*font_size_pt * scale).max(4.0);
+                *letter_spacing_pt *= scale;
+            }
+            VerticalInlineItem::TateChuYoko { font_size_pt, .. }
+            | VerticalInlineItem::StyledTateChuYoko { font_size_pt, .. } => {
+                *font_size_pt = (*font_size_pt * scale).max(4.0);
+            }
+            VerticalInlineItem::PrepressWrapped { inner, .. }
+            | VerticalInlineItem::VariationWrapped { inner, .. }
+            | VerticalInlineItem::DecorationWrapped { inner, .. } => {
+                scale_vertical_items_font_size(std::slice::from_mut(inner.as_mut()), scale);
+            }
+            _ => {}
+        }
+    }
 }

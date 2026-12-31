@@ -47,18 +47,22 @@ pub(super) struct PrepressFormTag {
     pub processing_step: Option<ProcessingStep>,
 }
 
-/// Parameters controlling strict PDF/X-4 (ISO 15930-7:2010) finalization.
+/// Parameters controlling strict PDF/X-4 (ISO 15930-7:2010) and PDF/X-6 (ISO 15930-9:2020) finalization.
 pub(super) struct PdfX4Params<'a> {
     pub icc_bytes: &'a [u8],
     pub intent_name: &'a str,
     pub title: &'a str,
     pub metadata: &'a PdfMetadata,
     pub trapped: bool,
+    pub is_pdfx6: bool,
 }
 
 /// Validate that `icc_bytes` is a well-formed 4-channel CMYK printer (`prtr`) ICC profile
-/// conforming to ISO 15930-7 §6.2.2 (ICC v4.2 or earlier).
-pub(super) fn validate_cmyk_output_profile(icc_bytes: &[u8]) -> Result<(), TypesetError> {
+/// conforming to ISO 15930-7 §6.2.2 (ICC <= 4.2) or ISO 15930-9 (PDF/X-6, ICC <= 4.4).
+pub(super) fn validate_cmyk_output_profile_for_pdfx(
+    icc_bytes: &[u8],
+    is_pdfx6: bool,
+) -> Result<(), TypesetError> {
     if icc_bytes.len() < 128 {
         return Err(TypesetError::PdfEncode(format!(
             "invalid CMYK ICC profile: length {} is smaller than 128-byte ICC header",
@@ -86,18 +90,29 @@ pub(super) fn validate_cmyk_output_profile(icc_bytes: &[u8]) -> Result<(), Types
     }
     if &icc_bytes[12..16] != b"prtr" {
         return Err(TypesetError::PdfEncode(format!(
-            "PDF/X-4 OutputIntent requires an output device ('prtr') ICC profile, got device class {:?}",
+            "PDF/X OutputIntent requires an output device ('prtr') ICC profile, got device class {:?}",
             String::from_utf8_lossy(&icc_bytes[12..16])
         )));
     }
     let major = icc_bytes[8];
     let minor = icc_bytes[9] >> 4;
-    if major > 4 || (major == 4 && minor > 2) {
+    let max_minor = if is_pdfx6 { 4 } else { 2 };
+    if major > 4 || (major == 4 && minor > max_minor) {
+        let std_label = if is_pdfx6 {
+            "PDF/X-6 (ISO 15930-9:2020)"
+        } else {
+            "PDF/X-4 (ISO 15930-7:2010)"
+        };
         return Err(TypesetError::PdfEncode(format!(
-            "PDF/X-4 (ISO 15930-7:2010) requires ICC profile version <= 4.2, got {major}.{minor}"
+            "{std_label} requires ICC profile version <= 4.{max_minor}, got {major}.{minor}"
         )));
     }
     Ok(())
+}
+
+/// Validate CMYK ICC output profile for PDF/X-4 (`<= 4.2`).
+pub(super) fn validate_cmyk_output_profile(icc_bytes: &[u8]) -> Result<(), TypesetError> {
+    validate_cmyk_output_profile_for_pdfx(icc_bytes, false)
 }
 
 fn escape_pdf_literal(s: &str) -> String {
@@ -626,6 +641,7 @@ fn build_pdfx4_xmp_metadata(
     doc_uuid: &str,
     instance_uuid: &str,
     trapped: bool,
+    is_pdfx6: bool,
 ) -> String {
     let escaped_title = escape_xml_text(title);
     let creator_tool = metadata
@@ -636,6 +652,7 @@ fn build_pdfx4_xmp_metadata(
         .unwrap_or("sorane-typeset");
     let escaped_creator_tool = escape_xml_text(creator_tool);
     let trapped_str = if trapped { "True" } else { "False" };
+    let pdfx_ver = if is_pdfx6 { "PDF/X-6" } else { "PDF/X-4" };
 
     let mut extra_fields = String::new();
     let authors: Vec<&str> = metadata
@@ -686,7 +703,7 @@ fn build_pdfx4_xmp_metadata(
         xmlns:pdfxid=\"http://www.npes.org/pdfx/ns/id/\"\n\
         xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n\
         xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">\n\
-      <pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion>\n\
+      <pdfxid:GTS_PDFXVersion>{pdfx_ver}</pdfxid:GTS_PDFXVersion>\n\
       <pdf:Producer>sorane-typeset</pdf:Producer>\n\
       <pdf:Trapped>{trapped_str}</pdf:Trapped>\n\
       <xmp:CreatorTool>{escaped_creator_tool}</xmp:CreatorTool>\n\
@@ -897,12 +914,18 @@ pub(super) fn append_prepress_and_pdfx4(
     mut pdf: Vec<u8>,
     prepress_tags: &[PrepressFormTag],
     pdfx4_params: Option<&PdfX4Params<'_>>,
+    raster_cmm: Option<&super::cmm::IccCmykTransform>,
+    separation_plate: Option<super::cmm::SeparationPlate>,
 ) -> Result<Vec<u8>, TypesetError> {
-    if prepress_tags.is_empty() && pdfx4_params.is_none() {
+    if prepress_tags.is_empty()
+        && pdfx4_params.is_none()
+        && raster_cmm.is_none()
+        && separation_plate.is_none()
+    {
         return Ok(pdf);
     }
     if let Some(params) = pdfx4_params {
-        validate_cmyk_output_profile(params.icc_bytes)?;
+        validate_cmyk_output_profile_for_pdfx(params.icc_bytes, params.is_pdfx6)?;
     }
 
     let startxref_pos = find_bytes_rpos(&pdf, b"startxref")
@@ -946,6 +969,7 @@ pub(super) fn append_prepress_and_pdfx4(
     let mut cmyk_icc_objs = std::collections::BTreeSet::new();
     let mut page_updates: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut matched_forms: Vec<MatchedPrepressForm> = Vec::new();
+    let mut prepared_images: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut used_overprints = std::collections::BTreeSet::new();
     let mut used_steps = std::collections::BTreeSet::new();
 
@@ -963,6 +987,14 @@ pub(super) fn append_prepress_and_pdfx4(
         let Some(dict) = extract_balanced_dict(slice, 0) else {
             continue;
         };
+        if (raster_cmm.is_some() || separation_plate.is_some())
+            && dict_has_top_level_key(dict, b"/Subtype").as_deref() == Some(b"/Image")
+            && let Some(rewritten) =
+                rewrite_raster_image_xobject(slice, dict, raster_cmm, separation_plate)
+        {
+            prepared_images.push((obj_num, rewritten.0, rewritten.1));
+            continue;
+        }
         if !prepress_tags.is_empty()
             && dict_has_top_level_key(dict, b"/Subtype").as_deref() == Some(b"/Form")
             && let Some(decoded) = extract_decoded_obj_stream(slice, dict)
@@ -1007,7 +1039,7 @@ pub(super) fn append_prepress_and_pdfx4(
         }
     }
 
-    if matched_forms.is_empty() && pdfx4_params.is_none() {
+    if matched_forms.is_empty() && prepared_images.is_empty() && pdfx4_params.is_none() {
         return Ok(pdf);
     }
 
@@ -1170,6 +1202,7 @@ pub(super) fn append_prepress_and_pdfx4(
             &doc_uuid,
             &instance_uuid,
             params.trapped,
+            params.is_pdfx6,
         )
     });
 
@@ -1211,6 +1244,16 @@ pub(super) fn append_prepress_and_pdfx4(
     for (form_obj, dict_body, compressed) in prepared_forms {
         offsets.push((form_obj, pdf.len()));
         pdf.extend_from_slice(format!("{form_obj} 0 obj\n<< ").as_bytes());
+        pdf.extend_from_slice(&dict_body);
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    // C2. Rewritten Image XObjects converted to `/DeviceCMYK` or single-plate `/DeviceGray`.
+    for (img_obj, dict_body, compressed) in prepared_images {
+        offsets.push((img_obj, pdf.len()));
+        pdf.extend_from_slice(format!("{img_obj} 0 obj\n<< ").as_bytes());
         pdf.extend_from_slice(&dict_body);
         pdf.extend_from_slice(b" >>\nstream\n");
         pdf.extend_from_slice(&compressed);
@@ -1327,9 +1370,14 @@ pub(super) fn append_prepress_and_pdfx4(
             );
         }
         let trapped_pdf = if params.trapped { "/True" } else { "/False" };
+        let pdfx_ver = if params.is_pdfx6 {
+            "PDF/X-6"
+        } else {
+            "PDF/X-4"
+        };
         pdf.extend_from_slice(
             format!(
-                "/Creator {} /Producer (sorane-typeset) /CreationDate (D:20260101000000Z) /ModDate (D:20260101000000Z) /GTS_PDFXVersion (PDF/X-4) /Trapped {trapped_pdf} >>\nendobj\n",
+                "/Creator {} /Producer (sorane-typeset) /CreationDate (D:20260101000000Z) /ModDate (D:20260101000000Z) /GTS_PDFXVersion ({pdfx_ver}) /Trapped {trapped_pdf} >>\nendobj\n",
                 format_pdf_text_string(creator_str)
             )
             .as_bytes(),
@@ -1387,4 +1435,90 @@ pub(super) fn append_prepress_and_pdfx4(
     pdf.extend_from_slice(&id_clause);
     pdf.extend_from_slice(format!(" >>\nstartxref\n{new_xref_offset}\n%%EOF\n").as_bytes());
     Ok(pdf)
+}
+
+/// Rewrite a FlateDecode 8-bit `/Subtype /Image` XObject from sRGB -> `/DeviceCMYK` (via ICC CMM)
+/// and/or into a single-plate `/DeviceGray` separation density proof.
+fn rewrite_raster_image_xobject(
+    obj_slice: &[u8],
+    dict: &[u8],
+    raster_cmm: Option<&super::cmm::IccCmykTransform>,
+    separation_plate: Option<super::cmm::SeparationPlate>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    // Only rewrite uncompressed or FlateDecode 8-bit color images (skip DCTDecode/JPX/1-bit masks).
+    if parse_pdf_usize_after(dict, b"/BitsPerComponent") != Some(8) {
+        return None;
+    }
+    if dict_has_top_level_key(dict, b"/ImageMask").is_some() {
+        return None;
+    }
+    if let Some(filter) = dict_has_top_level_key(dict, b"/Filter")
+        && filter != b"/FlateDecode"
+        && filter != b"[/FlateDecode]"
+    {
+        return None;
+    }
+    let width = parse_pdf_usize_after(dict, b"/Width")?;
+    let height = parse_pdf_usize_after(dict, b"/Height")?;
+    let px_count = width.checked_mul(height)?;
+    if px_count == 0 || px_count > 64_000_000 {
+        return None;
+    }
+    let decoded = extract_decoded_obj_stream(obj_slice, dict)?;
+    let is_rgb = decoded.len() == px_count.checked_mul(3)?;
+    let is_cmyk = decoded.len() == px_count.checked_mul(4)?;
+    if !is_rgb && !is_cmyk {
+        return None;
+    }
+
+    let (target_cs, out_pixels): (&[u8], Vec<u8>) = if let Some(plate) = separation_plate {
+        let mut gray = Vec::with_capacity(px_count);
+        if is_rgb {
+            let fallback;
+            let tf = match raster_cmm {
+                Some(c) => c,
+                None => {
+                    fallback = super::cmm::IccCmykTransform::analytic_fallback(
+                        super::cmm::RenderingIntent::Perceptual,
+                        true,
+                    );
+                    &fallback
+                }
+            };
+            for px in decoded.as_chunks::<3>().0 {
+                let cmyk = tf.srgb_to_cmyk_fast(px[0], px[1], px[2]);
+                gray.push(255_u8.saturating_sub(plate.extract(cmyk)));
+            }
+        } else {
+            for px in decoded.as_chunks::<4>().0 {
+                gray.push(255_u8.saturating_sub(plate.extract(*px)));
+            }
+        }
+        (b"/DeviceGray", gray)
+    } else if let Some(tf) = raster_cmm
+        && is_rgb
+    {
+        let mut cmyk_buf = Vec::with_capacity(px_count * 4);
+        for px in decoded.as_chunks::<3>().0 {
+            cmyk_buf.extend_from_slice(&tf.srgb_to_cmyk_fast(px[0], px[1], px[2]));
+        }
+        (b"/DeviceCMYK", cmyk_buf)
+    } else {
+        return None;
+    };
+
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&out_pixels, 6);
+    let mut new_dict = strip_pdf_dict_entry(dict, b"/ColorSpace");
+    new_dict = strip_pdf_dict_entry(&new_dict, b"/Length");
+    new_dict = strip_pdf_dict_entry(&new_dict, b"/Filter");
+    new_dict = strip_pdf_dict_entry(&new_dict, b"/DecodeParms");
+    if !new_dict.is_empty() && !new_dict.ends_with(b" ") {
+        new_dict.push(b' ');
+    }
+    new_dict.extend_from_slice(b"/ColorSpace ");
+    new_dict.extend_from_slice(target_cs);
+    new_dict.extend_from_slice(
+        format!(" /Filter /FlateDecode /Length {}", compressed.len()).as_bytes(),
+    );
+    Some((new_dict, compressed))
 }

@@ -22,6 +22,7 @@ pub mod box_tree;
 pub mod catalog;
 pub mod counter_style;
 pub mod css;
+pub mod diff;
 pub mod dom;
 pub mod epub;
 pub mod font;

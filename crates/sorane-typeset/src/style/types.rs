@@ -1727,6 +1727,25 @@ impl ComputedStyle {
             .unwrap_or(0)
     }
 
+    /// Return the resolved Japanese punctuation spacing preset (`-sorane-mojigumi-preset`, inherited).
+    pub fn mojigumi_preset(&self) -> MojigumiPreset {
+        self.custom_properties
+            .get("--sorane-mojigumi-preset")
+            .and_then(|s| MojigumiPreset::parse_css(s))
+            .unwrap_or(MojigumiPreset::Standard)
+    }
+
+    /// Return whether this block/figure spans across both facing pages of a spread
+    /// (`-sorane-spread-span: both`, non-inherited).
+    pub fn spread_span(&self) -> bool {
+        self.custom_properties
+            .get("--sorane-local-spread-span")
+            .is_some_and(|s| {
+                let t = s.trim();
+                t.eq_ignore_ascii_case("both") || t.eq_ignore_ascii_case("spread")
+            })
+    }
+
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
         if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
@@ -2299,6 +2318,72 @@ impl RubyMerge {
             Self::Separate => "separate",
             Self::Collapse => "collapse",
             Self::Auto => "auto",
+        }
+    }
+}
+
+/// Japanese punctuation spacing preset (`-sorane-mojigumi-preset`, DTP 文字組みアキ量設定).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MojigumiPreset {
+    /// Default JLREQ spacing behavior (`standard`).
+    #[default]
+    Standard,
+    /// Trim all fullwidth punctuation to half-width (`yakumono-hankaku` / 約物半角).
+    YakumonoHankaku,
+    /// Standard Japanese prose: half-width line-end punctuation & 1-em+half-width opening bracket
+    /// (`gyomatsu-hankaku` / 行末約物半角).
+    GyomatsuHankaku,
+    /// Traditional fullwidth book setting without punctuation squeezing (`gyomatsu-zenkaku` / 行末約物全角).
+    GyomatsuZenkaku,
+}
+
+impl MojigumiPreset {
+    /// Parse a CSS `-sorane-mojigumi-preset` keyword.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" | "normal" => Some(Self::Standard),
+            "yakumono-hankaku" | "hankaku" => Some(Self::YakumonoHankaku),
+            "gyomatsu-hankaku" => Some(Self::GyomatsuHankaku),
+            "gyomatsu-zenkaku" | "zenkaku" => Some(Self::GyomatsuZenkaku),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::YakumonoHankaku => "yakumono-hankaku",
+            Self::GyomatsuHankaku => "gyomatsu-hankaku",
+            Self::GyomatsuZenkaku => "gyomatsu-zenkaku",
+        }
+    }
+}
+
+/// `@page` margin-box running-header overflow fit strategy (`-sorane-running-fit` / `text-overflow`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunningFit {
+    /// Draw at authored size without fitting (`none`).
+    #[default]
+    None,
+    /// Smoothly scale down (down to 70% of authored size) when text exceeds margin box width/height (`shrink`).
+    Shrink,
+    /// Truncate at grapheme/char boundary with trailing `…` when text exceeds margin box width/height (`ellipsis`).
+    Ellipsis,
+}
+
+impl RunningFit {
+    /// Parse a CSS `-sorane-running-fit` keyword.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "clip" => Some(Self::None),
+            "shrink" | "scale" | "auto" => Some(Self::Shrink),
+            "ellipsis" => Some(Self::Ellipsis),
+            _ => None,
         }
     }
 }

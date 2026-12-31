@@ -109,6 +109,7 @@ impl PreflightReport {
             PdfStandard::PdfA3b => "pdf-a3b",
             PdfStandard::PdfA4 => "pdf-a4",
             PdfStandard::PdfX4 => "pdf-x4",
+            PdfStandard::PdfX6 => "pdf-x6",
             PdfStandard::PdfUa1 => "pdf-ua1",
             PdfStandard::PdfA2bUa1 => "pdf-a2b-ua1",
             PdfStandard::PdfA3bUa1 => "pdf-a3b-ua1",
@@ -414,7 +415,7 @@ impl<'a> PreflightCollector<'a> {
                 }
             }
             PaintColor::Rgba(rgba) => {
-                if self.is_pdfx4 && rgba.a > 0 {
+                if self.is_pdfx4 && rgba.a > 0 && !self.prepress.convert_rgb_to_cmyk {
                     let is_neutral = rgba.r == rgba.g && rgba.g == rgba.b;
                     let normalized_to_k = self.prepress.convert_neutral_black_to_k && is_neutral;
                     if !normalized_to_k && !self.warned_rgb_pages.contains(&page_num) {
@@ -704,16 +705,22 @@ pub(super) fn preflight_fragment_tree_raw(
                             }
                             RasterColorSpace::Gray => {}
                             RasterColorSpace::Rgb => {
-                                state.rgb_image_count += 1;
-                                if is_pdfx4 && state.warned_rgb_image_pages.insert(page_num) {
-                                    state.findings.push(PreflightFinding {
-                                        code: "PF-04".to_owned(),
-                                        severity: PreflightSeverity::Warning,
-                                        page: Some(page_num),
-                                        message: format!(
-                                            "page contains RGB raster image ({px_w}x{px_h}px); RIP will convert sRGB to CMYK OutputIntent (consider native CMYK JPEG for press-critical photography)"
-                                        ),
-                                    });
+                                let auto_separated =
+                                    prepress.convert_rgb_to_cmyk && *format != ImageFormat::Jpeg;
+                                if auto_separated {
+                                    state.cmyk_image_count += 1;
+                                } else {
+                                    state.rgb_image_count += 1;
+                                    if is_pdfx4 && state.warned_rgb_image_pages.insert(page_num) {
+                                        state.findings.push(PreflightFinding {
+                                            code: "PF-04".to_owned(),
+                                            severity: PreflightSeverity::Warning,
+                                            page: Some(page_num),
+                                            message: format!(
+                                                "page contains RGB raster image ({px_w}x{px_h}px); RIP will convert sRGB to CMYK OutputIntent (consider native CMYK JPEG for press-critical photography)"
+                                            ),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -803,6 +810,7 @@ pub(super) fn preflight_fragment_tree_raw(
                         state.inspect_color(&paint, page_num, false);
                     }
                     if is_pdfx4
+                        && !prepress.convert_rgb_to_cmyk
                         && !stops.is_empty()
                         && !all_cmyk
                         && !state.warned_rgb_pages.contains(&page_num)
@@ -875,6 +883,16 @@ fn box_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
 /// Structurally audit serialized PDF bytes against ISO 15930-7 (PDF/X-4:2010) requirements
 /// (`X4-01`..`X4-23`).
 pub fn audit_pdfx4_bytes(pdf: &[u8]) -> Vec<PreflightFinding> {
+    audit_pdfx_bytes_inner(pdf, false)
+}
+
+/// Structurally audit serialized PDF bytes against ISO 15930-9 (PDF/X-6:2020 / PDF 2.0)
+/// requirements (`%PDF-2.0`, CMYK `prtr` ICC `OutputIntent`, `PDF/X-6` XMP & `/Info`).
+pub fn audit_pdfx6_bytes(pdf: &[u8]) -> Vec<PreflightFinding> {
+    audit_pdfx_bytes_inner(pdf, true)
+}
+
+fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
     let mut findings = Vec::new();
     let push_err =
         |findings: &mut Vec<PreflightFinding>, code: &str, page: Option<usize>, msg: String| {
@@ -886,12 +904,17 @@ pub fn audit_pdfx4_bytes(pdf: &[u8]) -> Vec<PreflightFinding> {
             });
         };
 
-    if !pdf.starts_with(b"%PDF-1.6") {
+    let expected_hdr: &[u8] = if is_pdfx6 { b"%PDF-2.0" } else { b"%PDF-1.6" };
+    if !pdf.starts_with(expected_hdr) {
         push_err(
             &mut findings,
             "X4-01",
             None,
-            "PDF/X-4:2010 requires %PDF-1.6 header".to_owned(),
+            if is_pdfx6 {
+                "PDF/X-6:2020 requires %PDF-2.0 header".to_owned()
+            } else {
+                "PDF/X-4:2010 requires %PDF-1.6 header".to_owned()
+            },
         );
     }
 
@@ -1096,8 +1119,13 @@ pub fn audit_pdfx4_bytes(pdf: &[u8]) -> Vec<PreflightFinding> {
                             );
                         }
                         let xmp = String::from_utf8_lossy(meta_slice);
+                        let expected_xmp_ver = if is_pdfx6 {
+                            "<pdfxid:GTS_PDFXVersion>PDF/X-6</pdfxid:GTS_PDFXVersion>"
+                        } else {
+                            "<pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion>"
+                        };
                         for required in [
-                            "<pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion>",
+                            expected_xmp_ver,
                             "<pdf:Trapped>",
                             "<xmp:CreateDate>",
                             "<xmp:ModifyDate>",
@@ -1134,14 +1162,18 @@ pub fn audit_pdfx4_bytes(pdf: &[u8]) -> Vec<PreflightFinding> {
     if let Some(info_obj) = pdfx4::parse_pdf_usize_after(trailer_dict, b"/Info")
         && let Some(info_dict) = pdfx4::find_indirect_obj_dict(pdf, &offsets, info_obj)
     {
+        let expected_info_ver: &[u8] = if is_pdfx6 { b"(PDF/X-6)" } else { b"(PDF/X-4)" };
         if pdfx4::dict_has_top_level_key(info_dict, b"/GTS_PDFXVersion").as_deref()
-            != Some(b"(PDF/X-4)")
+            != Some(expected_info_ver)
         {
             push_err(
                 &mut findings,
                 "X4-22",
                 None,
-                "/Info missing /GTS_PDFXVersion (PDF/X-4)".to_owned(),
+                format!(
+                    "/Info missing /GTS_PDFXVersion {}",
+                    String::from_utf8_lossy(expected_info_ver)
+                ),
             );
         }
         let trapped = pdfx4::dict_has_top_level_key(info_dict, b"/Trapped");
@@ -1425,7 +1457,11 @@ pub fn preflight_pdf(
 ) -> PreflightReport {
     let mut report = preflight_fragment_tree(tree, options, prepress);
     if options.standard.is_pdfx4() {
-        let mut x4_findings = audit_pdfx4_bytes(pdf);
+        let mut x4_findings = if options.standard.is_pdfx6() {
+            audit_pdfx6_bytes(pdf)
+        } else {
+            audit_pdfx4_bytes(pdf)
+        };
         report.findings.append(&mut x4_findings);
         report.error_count = report
             .findings
@@ -1440,4 +1476,109 @@ pub fn preflight_pdf(
         report.passed = report.error_count == 0;
     }
     report
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render a [`PreflightReport`] as a deterministic, self-contained HTML press-readiness certificate
+/// suitable for archival or submission alongside offset print PDFs.
+pub fn preflight_report_to_html(report: &PreflightReport) -> String {
+    use std::fmt::Write as _;
+
+    let status_label = if report.passed { "PASS" } else { "FAIL" };
+    let status_bg = if report.passed { "#137333" } else { "#b3261e" };
+    let min_dpi_str = report
+        .min_image_dpi
+        .map(|d| format!("{d:.1} DPI"))
+        .unwrap_or_else(|| "N/A".to_owned());
+    let spots_str = if report.spot_colorants.is_empty() {
+        "None".to_owned()
+    } else {
+        report
+            .spot_colorants
+            .iter()
+            .map(|s| escape_html(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let steps_str = if report.processing_steps.is_empty() {
+        "None".to_owned()
+    } else {
+        report
+            .processing_steps
+            .iter()
+            .map(|s| escape_html(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut html = String::with_capacity(4096);
+    let _ = writeln!(
+        html,
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Sorane Prepress Preflight Certificate ({status_label})</title>\n<style>\nbody {{ font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; color: #1f2328; margin: 24px auto; max-width: 920px; line-height: 1.5; }}\nheader {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #d0d7de; padding-bottom: 12px; margin-bottom: 18px; }}\n.badge {{ display: inline-block; padding: 4px 12px; border-radius: 999px; color: #fff; font-weight: 700; letter-spacing: 0.05em; background: {status_bg}; }}\n.grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px; }}\n.card {{ border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 12px; background: #f6f8fa; }}\n.card .k {{ font-size: 11px; text-transform: uppercase; color: #57606a; }}\n.card .v {{ font-size: 16px; font-weight: 600; margin-top: 2px; }}\ntable {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}\nth, td {{ border: 1px solid #d0d7de; padding: 6px 8px; text-align: left; vertical-align: top; }}\nth {{ background: #f6f8fa; }}\n.sev-error {{ color: #b3261e; font-weight: 700; }}\n.sev-warning {{ color: #9a6700; font-weight: 700; }}\n.sev-info {{ color: #0969da; font-weight: 600; }}\nfooter {{ margin-top: 20px; font-size: 12px; color: #57606a; }}\n</style>\n</head>\n<body>"
+    );
+    let _ = writeln!(
+        html,
+        "<header><div><h1 style=\"margin:0;font-size:20px;\">Prepress Preflight Certificate</h1><div style=\"font-size:12px;color:#57606a;\">sorane-typeset &middot; Standard: {}</div></div><span class=\"badge\">{status_label}</span></header>",
+        escape_html(&report.standard)
+    );
+    let _ = writeln!(
+        html,
+        "<section class=\"grid\">\
+<div class=\"card\"><div class=\"k\">Pages</div><div class=\"v\">{}</div></div>\
+<div class=\"card\"><div class=\"k\">Errors / Warnings</div><div class=\"v\">{} / {}</div></div>\
+<div class=\"card\"><div class=\"k\">Max TAC</div><div class=\"v\">{}%</div></div>\
+<div class=\"card\"><div class=\"k\">Min Image DPI</div><div class=\"v\">{min_dpi_str}</div></div>\
+<div class=\"card\"><div class=\"k\">CMYK Images</div><div class=\"v\">{}</div></div>\
+<div class=\"card\"><div class=\"k\">RGB Images</div><div class=\"v\">{}</div></div>\
+<div class=\"card\"><div class=\"k\">Spot Colorants</div><div class=\"v\" style=\"font-size:13px;\">{spots_str}</div></div>\
+<div class=\"card\"><div class=\"k\">Processing Steps</div><div class=\"v\" style=\"font-size:13px;\">{steps_str}</div></div>\
+</section>",
+        report.page_count,
+        report.error_count,
+        report.warning_count,
+        report.max_tac_pct,
+        report.cmyk_image_count,
+        report.rgb_image_count
+    );
+
+    if report.findings.is_empty() {
+        html.push_str("<p><strong>No preflight issues detected.</strong> Document meets all configured prepress checks.</p>\n");
+    } else {
+        html.push_str("<table><thead><tr><th>Rule</th><th>Severity</th><th>Page</th><th>Message</th></tr></thead><tbody>\n");
+        for f in &report.findings {
+            let (sev_cls, sev_txt) = match f.severity {
+                PreflightSeverity::Error => ("sev-error", "ERROR"),
+                PreflightSeverity::Warning => ("sev-warning", "WARNING"),
+                PreflightSeverity::Info => ("sev-info", "INFO"),
+            };
+            let page_str = f
+                .page
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "Doc".to_owned());
+            let _ = writeln!(
+                html,
+                "<tr><td><code>{}</code></td><td class=\"{sev_cls}\">{sev_txt}</td><td>{page_str}</td><td>{}</td></tr>",
+                escape_html(&f.code),
+                escape_html(&f.message)
+            );
+        }
+        html.push_str("</tbody></table>\n");
+    }
+
+    html.push_str("<footer>Generated deterministically by sorane-typeset commercial prepress preflight.</footer>\n</body>\n</html>\n");
+    html
 }

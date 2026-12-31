@@ -2395,10 +2395,11 @@ fn atomize_items(
                                     *mono,
                                 )
                                 .unwrap_or(FontId(0));
+                            let eff_fs = fonts.effective_font_size(fid, *font_size_pt);
                             let shaped = fonts.shape_run_full_lang(
                                 fid,
                                 " ",
-                                *font_size_pt,
+                                eff_fs,
                                 false,
                                 raw_font_features,
                                 item_vars,
@@ -2408,7 +2409,7 @@ fn atomize_items(
                                 kind: VAtomKind::Rotated {
                                     text: " ".to_owned(),
                                     font_id: fid,
-                                    font_size_pt: *font_size_pt,
+                                    font_size_pt: eff_fs,
                                     color: *color,
                                     glyphs: shaped.glyphs,
                                     href: href.clone(),
@@ -2419,7 +2420,7 @@ fn atomize_items(
                                 },
                                 first_char: ' ',
                                 last_char: ' ',
-                                advance_pt: shaped.advance_pt.max(*font_size_pt * 0.25),
+                                advance_pt: shaped.advance_pt.max(eff_fs * 0.25),
                                 font_size_pt: *font_size_pt,
                                 is_single_char: true,
                                 has_side_annotation: false,
@@ -2479,10 +2480,11 @@ fn atomize_items(
                             i += 1;
                         }
                         let slice = &text[start..end];
+                        let eff_fs = fonts.effective_font_size(fid, *font_size_pt);
                         let shaped = fonts.shape_run_full_lang(
                             fid,
                             slice,
-                            *font_size_pt,
+                            eff_fs,
                             false,
                             raw_font_features,
                             item_vars,
@@ -2492,7 +2494,7 @@ fn atomize_items(
                             kind: VAtomKind::Rotated {
                                 text: slice.to_owned(),
                                 font_id: fid,
-                                font_size_pt: *font_size_pt,
+                                font_size_pt: eff_fs,
                                 color: *color,
                                 glyphs: shaped.glyphs,
                                 href: href.clone(),
@@ -2527,6 +2529,7 @@ fn atomize_items(
                                 *mono,
                             )
                             .unwrap_or(FontId(0));
+                        let eff_fs = fonts.effective_font_size(fid, *font_size_pt);
                         // UAX #50 `Tr` fallback: when a Transformed-Rotated character (e.g. brackets,
                         // dashes, prolonged sound mark) lacks a `vert` GSUB substitution in `fid`,
                         // rotate the horizontal glyph 90° clockwise centered in the vertical column.
@@ -2537,7 +2540,7 @@ fn atomize_items(
                             let shaped = fonts.shape_run_full_lang(
                                 fid,
                                 c.slice,
-                                *font_size_pt,
+                                eff_fs,
                                 false,
                                 raw_font_features,
                                 item_vars,
@@ -2552,7 +2555,7 @@ fn atomize_items(
                                 kind: VAtomKind::Rotated {
                                     text: c.slice.to_owned(),
                                     font_id: fid,
-                                    font_size_pt: *font_size_pt,
+                                    font_size_pt: eff_fs,
                                     color: *color,
                                     glyphs: shaped.glyphs,
                                     href: href.clone(),
@@ -2563,7 +2566,7 @@ fn atomize_items(
                                 },
                                 first_char: c.base,
                                 last_char: c.base,
-                                advance_pt: adv.max(*font_size_pt * 0.5),
+                                advance_pt: adv.max(eff_fs * 0.5),
                                 font_size_pt: *font_size_pt,
                                 is_single_char: true,
                                 has_side_annotation: false,
@@ -2582,7 +2585,7 @@ fn atomize_items(
                         let shaped = fonts.shape_run_vertical_full_lang(
                             fid,
                             c.slice,
-                            *font_size_pt,
+                            eff_fs,
                             &eff_vert_features,
                             item_vars,
                             item_lang.map(String::as_str),
@@ -2597,7 +2600,7 @@ fn atomize_items(
                             kind: VAtomKind::Upright {
                                 text: c.slice.to_owned(),
                                 font_id: fid,
-                                font_size_pt: *font_size_pt,
+                                font_size_pt: eff_fs,
                                 font_features: eff_vert_features.clone(),
                                 color: *color,
                                 emphasis,
@@ -3051,7 +3054,8 @@ fn finish_vertical_line(
                     glyphs: glyphs.clone(),
                     inline_offset_pt: cursor_y,
                     cross_offset_pt: -(*font_size_pt
-                        * fonts.face_central_baseline_offset_em(*font_id)),
+                        * fonts.face_central_baseline_offset_em(*font_id))
+                        + (atom.font_size_pt * fonts.face_baseline_shift_em(*font_id)),
                     advance_pt: atom.advance_pt,
                     rotation_deg: 90.0,
                     href: href.clone(),

@@ -519,6 +519,35 @@ fn compute_central_baseline_offset_em(
     fallback
 }
 
+/// CSS Fonts 5 `@font-face` metric & composite-font descriptors (`size-adjust`,
+/// `ascent-override`, `descent-override`, `line-gap-override`, `-sorane-baseline-shift`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FontFaceMetricsOverride {
+    /// Multiplier applied to nominal CSS `font-size` (`size-adjust: 92%` -> `0.92`, default `1.0`).
+    pub size_adjust: f32,
+    /// Optional explicit ascent override in `em` units (`ascent-override: 88%` -> `Some(0.88)`).
+    pub ascent_override_em: Option<f32>,
+    /// Optional explicit descent override in `em` units (`descent-override: 12%` -> `Some(0.12)`).
+    pub descent_override_em: Option<f32>,
+    /// Optional explicit line-gap override in `em` units (`line-gap-override: 0%` -> `Some(0.0)`).
+    pub line_gap_override_em: Option<f32>,
+    /// Optional vertical baseline shift in nominal `em` units (`-sorane-baseline-shift: 0.04em`
+    /// raises glyphs relative to the alphabetic baseline; negative lowers).
+    pub baseline_shift_em: f32,
+}
+
+impl Default for FontFaceMetricsOverride {
+    fn default() -> Self {
+        Self {
+            size_adjust: 1.0,
+            ascent_override_em: None,
+            descent_override_em: None,
+            line_gap_override_em: None,
+            baseline_shift_em: 0.0,
+        }
+    }
+}
+
 /// Deterministic font registry that never inspects host system fonts.
 #[derive(Default)]
 pub struct FontBundle {
@@ -526,6 +555,8 @@ pub struct FontBundle {
     hr_fonts: Vec<harfrust::Font>,
     ascii_coverage: Vec<u128>,
     central_baseline_offsets_em: Vec<f32>,
+    face_overrides: Vec<FontFaceMetricsOverride>,
+    has_colr: Vec<bool>,
     cache: Mutex<FontCache>,
 }
 
@@ -536,6 +567,8 @@ impl Clone for FontBundle {
             hr_fonts: self.hr_fonts.clone(),
             ascii_coverage: self.ascii_coverage.clone(),
             central_baseline_offsets_em: self.central_baseline_offsets_em.clone(),
+            face_overrides: self.face_overrides.clone(),
+            has_colr: self.has_colr.clone(),
             cache: Mutex::new(FontCache::default()),
         }
     }
@@ -667,6 +700,40 @@ pub(crate) fn parse_css_font_weight(raw: &str) -> u16 {
 fn parse_css_font_style_italic(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     lower.starts_with("italic") || lower.starts_with("oblique")
+}
+
+/// Parse a CSS percentage descriptor (`92%` -> `0.92`; `"normal"` -> `None`).
+fn parse_css_percentage_ratio(raw: &str) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("normal") {
+        return None;
+    }
+    let num_str = t.strip_suffix('%')?.trim();
+    let v = num_str.parse::<f32>().ok()?;
+    if v.is_finite() && v >= 0.0 {
+        Some(v / 100.0)
+    } else {
+        None
+    }
+}
+
+/// Parse a CSS `@font-face` `-sorane-baseline-shift` value (`0.05em`, `-4%`, `0`) into `em` units.
+fn parse_css_baseline_shift_em(raw: &str) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("normal") || t.eq_ignore_ascii_case("baseline") {
+        return Some(0.0);
+    }
+    let lower = t.to_ascii_lowercase();
+    let em = if let Some(s) = lower.strip_suffix("em") {
+        s.trim().parse::<f32>().ok()?
+    } else if let Some(s) = lower.strip_suffix('%') {
+        s.trim().parse::<f32>().ok()? / 100.0
+    } else if lower == "0" || lower == "+0" || lower == "-0" {
+        0.0
+    } else {
+        return None;
+    };
+    em.is_finite().then(|| em.clamp(-1.0, 1.0))
 }
 
 /// Extract the first `url(data:...;base64,...)` payload and any `local(...)` names from a CSS `src` descriptor.
@@ -844,6 +911,8 @@ impl FontBundle {
             hr_fonts: Vec::new(),
             ascii_coverage: Vec::new(),
             central_baseline_offsets_em: Vec::new(),
+            face_overrides: Vec::new(),
+            has_colr: Vec::new(),
             cache: Mutex::new(FontCache::default()),
         }
     }
@@ -1020,6 +1089,7 @@ impl FontBundle {
             let mut italic = false;
             let mut src_raw: Option<&str> = None;
             let mut unicode_ranges: Vec<(u32, u32)> = Vec::new();
+            let mut metrics_override = FontFaceMetricsOverride::default();
 
             for decl in &rule.declarations {
                 match decl.name.to_ascii_lowercase().as_str() {
@@ -1028,6 +1098,30 @@ impl FontBundle {
                     "font-style" => italic = parse_css_font_style_italic(&decl.value),
                     "src" => src_raw = Some(&decl.value),
                     "unicode-range" => unicode_ranges = parse_unicode_range(&decl.value),
+                    "size-adjust" => {
+                        if let Some(ratio) = parse_css_percentage_ratio(&decl.value)
+                            && ratio > 0.0
+                        {
+                            metrics_override.size_adjust = ratio.clamp(0.1, 4.0);
+                        }
+                    }
+                    "ascent-override" => {
+                        metrics_override.ascent_override_em =
+                            parse_css_percentage_ratio(&decl.value).map(|r| r.clamp(0.0, 3.0));
+                    }
+                    "descent-override" => {
+                        metrics_override.descent_override_em =
+                            parse_css_percentage_ratio(&decl.value).map(|r| r.clamp(0.0, 2.0));
+                    }
+                    "line-gap-override" => {
+                        metrics_override.line_gap_override_em =
+                            parse_css_percentage_ratio(&decl.value).map(|r| r.clamp(0.0, 2.0));
+                    }
+                    "-sorane-baseline-shift" | "baseline-shift" => {
+                        if let Some(em) = parse_css_baseline_shift_em(&decl.value) {
+                            metrics_override.baseline_shift_em = em;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1053,6 +1147,7 @@ impl FontBundle {
                 if !unicode_ranges.is_empty() {
                     out.set_unicode_ranges(fid, unicode_ranges);
                 }
+                out.set_face_metrics_override(fid, metrics_override);
                 continue;
             }
 
@@ -1098,6 +1193,9 @@ impl FontBundle {
                     out.hr_fonts.push(hr_font);
                     out.ascii_coverage.push(mask);
                     out.central_baseline_offsets_em.push(central_off);
+                    out.face_overrides.push(metrics_override);
+                    let colr_flag = out.has_colr.get(src_idx).copied().unwrap_or(false);
+                    out.has_colr.push(colr_flag);
                     break;
                 }
             }
@@ -1144,6 +1242,7 @@ impl FontBundle {
         let descent_em = (-metrics.descent / upem).max(0.15);
         let central_baseline_em =
             compute_central_baseline_offset_em(&font_ref, upem, ascent_em, descent_em);
+        let has_colr_table = font_ref.colr().is_ok() && font_ref.cpal().is_ok();
         let open_type_families = extract_opentype_families(&font_ref);
         let ascii_mask = compute_ascii_coverage(&font_ref, &[]);
         let axes: Vec<FontAxisInfo> = font_ref
@@ -1185,6 +1284,8 @@ impl FontBundle {
         self.hr_fonts.push(hr_font);
         self.ascii_coverage.push(ascii_mask);
         self.central_baseline_offsets_em.push(central_baseline_em);
+        self.face_overrides.push(FontFaceMetricsOverride::default());
+        self.has_colr.push(has_colr_table);
         Ok(id)
     }
 
@@ -1674,25 +1775,69 @@ impl FontBundle {
         self.select_font_for_cluster_family(ch, None, font_family, bold, italic, mono)
     }
 
-    /// Compute scaled vertical metrics for `id` at `font_size_pt`.
+    /// Compute scaled vertical metrics for `id` at `font_size_pt`, honoring any `@font-face`
+    /// `size-adjust`, `ascent-override`, `descent-override`, and `line-gap-override` descriptors.
     pub fn metrics(&self, id: FontId, font_size_pt: f32) -> FontMetrics {
+        let ov = self.face_metrics_override(id);
+        let eff_fs = font_size_pt * ov.size_adjust;
         let Some(entry) = self.faces.get(id.0) else {
-            let ascent_pt = 0.8 * font_size_pt;
-            let descent_pt = 0.2 * font_size_pt;
+            let ascent_pt = ov.ascent_override_em.unwrap_or(0.8) * eff_fs;
+            let descent_pt = ov.descent_override_em.unwrap_or(0.2) * eff_fs;
+            let line_gap_pt = ov.line_gap_override_em.map(|g| g * eff_fs);
+            let line_height_pt = match line_gap_pt {
+                Some(gap) => (ascent_pt + descent_pt + gap).max(0.1),
+                None => (ascent_pt + descent_pt).max(font_size_pt * 1.25),
+            };
             return FontMetrics {
                 ascent_pt,
                 descent_pt,
-                line_height_pt: font_size_pt * 1.25,
+                line_height_pt,
             };
         };
-        let ascent_pt = entry.ascent_em * font_size_pt;
-        let descent_pt = entry.descent_em * font_size_pt;
-        let line_height_pt = (ascent_pt + descent_pt).max(font_size_pt * 1.25);
+        let ascent_pt = ov.ascent_override_em.unwrap_or(entry.ascent_em) * eff_fs;
+        let descent_pt = ov.descent_override_em.unwrap_or(entry.descent_em) * eff_fs;
+        let line_height_pt = match ov.line_gap_override_em {
+            Some(gap_em) => (ascent_pt + descent_pt + gap_em * eff_fs).max(0.1),
+            None => (ascent_pt + descent_pt).max(font_size_pt * 1.25),
+        };
         FontMetrics {
             ascent_pt,
             descent_pt,
             line_height_pt,
         }
+    }
+
+    /// Return the `@font-face` composite-font metrics override for `id`.
+    pub fn face_metrics_override(&self, id: FontId) -> FontFaceMetricsOverride {
+        self.face_overrides.get(id.0).copied().unwrap_or_default()
+    }
+
+    /// Set `@font-face` composite-font metric overrides for `id`.
+    pub fn set_face_metrics_override(&mut self, id: FontId, ov: FontFaceMetricsOverride) {
+        if let Some(slot) = self.face_overrides.get_mut(id.0) {
+            *slot = ov;
+        }
+    }
+
+    /// Return the `@font-face` `size-adjust` multiplier for `id` (defaults to `1.0`).
+    pub fn face_size_adjust(&self, id: FontId) -> f32 {
+        self.face_overrides
+            .get(id.0)
+            .map(|ov| ov.size_adjust)
+            .unwrap_or(1.0)
+    }
+
+    /// Compute the effective scaled font size in points for `id` (`requested_pt * size_adjust`).
+    pub fn effective_font_size(&self, id: FontId, requested_pt: f32) -> f32 {
+        (requested_pt * self.face_size_adjust(id)).max(0.1)
+    }
+
+    /// Return the `@font-face` `-sorane-baseline-shift` offset in nominal `em` units (`0.0` default).
+    pub fn face_baseline_shift_em(&self, id: FontId) -> f32 {
+        self.face_overrides
+            .get(id.0)
+            .map(|ov| ov.baseline_shift_em)
+            .unwrap_or(0.0)
     }
 
     /// Return the central-baseline offset in `em` units above the alphabetic baseline for `id`,
@@ -2307,6 +2452,264 @@ impl FontBundle {
         Some(pen.0)
     }
 
+    /// Return `true` when font face `id` contains OpenType `COLR` and `CPAL` color font tables.
+    pub fn has_colr_table(&self, id: FontId) -> bool {
+        self.has_colr.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Extract vector paint commands for an OpenType `COLR` v0 or v1 color glyph at `font_size_pt`
+    /// in Y-up point coordinates relative to the glyph origin.
+    ///
+    /// Returns `None` when `id` has no `COLR`/`CPAL` tables or `glyph_id` has no color glyph
+    /// definition (callers then fall back to normal monochrome outline/font rendering).
+    pub fn extract_colr_glyph_commands(
+        &self,
+        id: FontId,
+        glyph_id: u32,
+        font_size_pt: f32,
+        foreground: [u8; 4],
+        variations: &[FontVariation],
+    ) -> Option<Vec<ColrGlyphCmd>> {
+        if !self.has_colr_table(id) || !font_size_pt.is_finite() || font_size_pt <= 0.0 {
+            return None;
+        }
+        use skrifa::color::{
+            Brush, ColorGlyphCollection, ColorPainter, ColorStop, CompositeMode, Extend,
+            Transform as ColrTransform,
+        };
+        use skrifa::outline::{DrawSettings, OutlinePen};
+
+        let entry = self.faces.get(id.0)?;
+        let font_ref = FontRef::from_index(&entry.data, entry.face_index).ok()?;
+        let colr_coll = ColorGlyphCollection::new(&font_ref);
+        let color_glyph = colr_coll.get(skrifa::GlyphId::new(glyph_id))?;
+
+        let cpal = font_ref.cpal().ok()?;
+        let palette: Vec<[u8; 4]> = cpal
+            .color_records_array()
+            .and_then(|res| res.ok())
+            .map(|recs| {
+                recs.iter()
+                    .map(|r| [r.red, r.green, r.blue, r.alpha])
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let location = if variations.is_empty() {
+            skrifa::instance::Location::default()
+        } else {
+            let settings: Vec<(skrifa::Tag, f32)> = variations
+                .iter()
+                .map(|v| (skrifa::Tag::new(&v.tag), v.value))
+                .collect();
+            font_ref.axes().location(settings)
+        };
+        let scale = font_size_pt / entry.units_per_em.max(1.0);
+        let outlines = font_ref.outline_glyphs();
+
+        struct OutlineCollector(Vec<GlyphOutlineCommand>);
+        impl OutlinePen for OutlineCollector {
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.0.push(GlyphOutlineCommand::MoveTo(x, y));
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.0.push(GlyphOutlineCommand::LineTo(x, y));
+            }
+            fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+                self.0.push(GlyphOutlineCommand::QuadTo(cx0, cy0, x, y));
+            }
+            fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+                self.0
+                    .push(GlyphOutlineCommand::CurveTo(cx0, cy0, cx1, cy1, x, y));
+            }
+            fn close(&mut self) {
+                self.0.push(GlyphOutlineCommand::Close);
+            }
+        }
+
+        struct Recorder<'a> {
+            outlines: skrifa::outline::OutlineGlyphCollection<'a>,
+            location: &'a skrifa::instance::Location,
+            font_size_pt: f32,
+            scale: f32,
+            palette: &'a [[u8; 4]],
+            foreground: [u8; 4],
+            cmds: Vec<ColrGlyphCmd>,
+        }
+
+        impl Recorder<'_> {
+            fn resolve_color(&self, palette_index: u16, alpha: f32) -> [u8; 4] {
+                let base = if palette_index == 0xFFFF {
+                    self.foreground
+                } else {
+                    self.palette
+                        .get(usize::from(palette_index))
+                        .copied()
+                        .unwrap_or(self.foreground)
+                };
+                let eff_a = (f32::from(base[3]) * alpha.clamp(0.0, 1.0))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                [base[0], base[1], base[2], eff_a]
+            }
+
+            fn convert_extend(extend: Extend) -> ColrExtend {
+                match extend {
+                    Extend::Pad => ColrExtend::Pad,
+                    Extend::Repeat => ColrExtend::Repeat,
+                    Extend::Reflect => ColrExtend::Reflect,
+                    _ => ColrExtend::Pad,
+                }
+            }
+
+            fn convert_stops(&self, stops: &[ColorStop]) -> Vec<ColrStop> {
+                stops
+                    .iter()
+                    .map(|s| ColrStop {
+                        offset: s.offset.clamp(0.0, 1.0),
+                        rgba: self.resolve_color(s.palette_index, s.alpha),
+                    })
+                    .collect()
+            }
+
+            fn convert_brush(&self, brush: Brush<'_>) -> ColrBrush {
+                match brush {
+                    Brush::Solid {
+                        palette_index,
+                        alpha,
+                    } => ColrBrush::Solid(self.resolve_color(palette_index, alpha)),
+                    Brush::LinearGradient {
+                        p0,
+                        p1,
+                        color_stops,
+                        extend,
+                    } => {
+                        let stops = self.convert_stops(color_stops);
+                        if stops.len() == 1 {
+                            ColrBrush::Solid(stops[0].rgba)
+                        } else {
+                            ColrBrush::LinearGradient {
+                                p0: [p0.x * self.scale, p0.y * self.scale],
+                                p1: [p1.x * self.scale, p1.y * self.scale],
+                                stops,
+                                extend: Self::convert_extend(extend),
+                            }
+                        }
+                    }
+                    Brush::RadialGradient {
+                        c0,
+                        r0,
+                        c1,
+                        r1,
+                        color_stops,
+                        extend,
+                    } => {
+                        let stops = self.convert_stops(color_stops);
+                        if stops.len() == 1 {
+                            ColrBrush::Solid(stops[0].rgba)
+                        } else {
+                            ColrBrush::RadialGradient {
+                                c0: [c0.x * self.scale, c0.y * self.scale],
+                                r0: (r0 * self.scale).max(0.0),
+                                c1: [c1.x * self.scale, c1.y * self.scale],
+                                r1: (r1 * self.scale).max(0.0),
+                                stops,
+                                extend: Self::convert_extend(extend),
+                            }
+                        }
+                    }
+                    Brush::SweepGradient { color_stops, .. } => {
+                        // Fallback for sweep gradients: solid average/first stop color.
+                        let rgba = color_stops
+                            .first()
+                            .map(|s| self.resolve_color(s.palette_index, s.alpha))
+                            .unwrap_or(self.foreground);
+                        ColrBrush::Solid(rgba)
+                    }
+                }
+            }
+
+            fn extract_outline(&self, gid: skrifa::GlyphId) -> Vec<GlyphOutlineCommand> {
+                let Some(glyph) = self.outlines.get(gid) else {
+                    return Vec::new();
+                };
+                let mut pen = OutlineCollector(Vec::new());
+                let _ = glyph.draw(
+                    DrawSettings::unhinted(Size::new(self.font_size_pt), self.location),
+                    &mut pen,
+                );
+                pen.0
+            }
+        }
+
+        impl ColorPainter for Recorder<'_> {
+            fn push_transform(&mut self, t: ColrTransform) {
+                self.cmds.push(ColrGlyphCmd::PushTransform([
+                    t.xx,
+                    t.yx,
+                    t.xy,
+                    t.yy,
+                    t.dx * self.scale,
+                    t.dy * self.scale,
+                ]));
+            }
+            fn pop_transform(&mut self) {
+                self.cmds.push(ColrGlyphCmd::PopTransform);
+            }
+            fn push_clip_glyph(&mut self, glyph_id: skrifa::GlyphId) {
+                let outline = self.extract_outline(glyph_id);
+                self.cmds.push(ColrGlyphCmd::PushClipOutline(outline));
+            }
+            fn push_clip_box(&mut self, clip_box: skrifa::metrics::BoundingBox) {
+                self.cmds.push(ColrGlyphCmd::PushClipBox(
+                    clip_box.x_min * self.scale,
+                    clip_box.y_min * self.scale,
+                    clip_box.x_max * self.scale,
+                    clip_box.y_max * self.scale,
+                ));
+            }
+            fn pop_clip(&mut self) {
+                self.cmds.push(ColrGlyphCmd::PopClip);
+            }
+            fn fill(&mut self, brush: Brush<'_>) {
+                let b = self.convert_brush(brush);
+                self.cmds.push(ColrGlyphCmd::Fill(b));
+            }
+            fn fill_glyph(
+                &mut self,
+                glyph_id: skrifa::GlyphId,
+                brush_transform: Option<ColrTransform>,
+                brush: Brush<'_>,
+            ) {
+                if let Some(t) = brush_transform {
+                    self.push_clip_glyph(glyph_id);
+                    self.push_transform(t);
+                    self.fill(brush);
+                    self.pop_transform();
+                    self.pop_clip();
+                } else {
+                    let outline = self.extract_outline(glyph_id);
+                    let b = self.convert_brush(brush);
+                    self.cmds.push(ColrGlyphCmd::FillOutline(outline, b));
+                }
+            }
+            fn push_layer(&mut self, _composite_mode: CompositeMode) {}
+            fn pop_layer(&mut self) {}
+        }
+
+        let mut rec = Recorder {
+            outlines,
+            location: &location,
+            font_size_pt,
+            scale,
+            palette: &palette,
+            foreground,
+            cmds: Vec::new(),
+        };
+        color_glyph.paint(&location, &mut rec).ok()?;
+        (!rec.cmds.is_empty()).then_some(rec.cmds)
+    }
+
     /// Look up the nominal OpenType glyph ID mapped from `ch` in the given font face.
     pub fn glyph_id_for_char(&self, id: FontId, ch: char) -> Option<u16> {
         let gid = self.cached_charmap_lookup(id.0, ch)?;
@@ -2649,6 +3052,78 @@ mod svg_security_tests {
             "hardened_usvg_options should still allow inline raster PNG data URIs"
         );
     }
+}
+
+/// Gradient spread / extend mode for OpenType `COLR` v1 color glyphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColrExtend {
+    /// Clamp to boundary stop colors (`EXTEND_PAD`).
+    Pad,
+    /// Repeat gradient cyclically (`EXTEND_REPEAT`).
+    Repeat,
+    /// Mirror gradient symmetrically (`EXTEND_REFLECT`).
+    Reflect,
+}
+
+/// One color stop inside a `COLR` v1 gradient brush.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColrStop {
+    /// Normalized stop offset (`0.0..=1.0`).
+    pub offset: f32,
+    /// Resolved sRGBA `[r, g, b, a]` color (with `CPAL` lookup and stop alpha applied).
+    pub rgba: [u8; 4],
+}
+
+/// Fill paint for a `COLR` v0/v1 color glyph layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColrBrush {
+    /// Solid sRGBA fill.
+    Solid([u8; 4]),
+    /// Linear gradient in glyph Y-up point coordinates.
+    LinearGradient {
+        /// Start point `[x, y]` in `pt`.
+        p0: [f32; 2],
+        /// End point `[x, y]` in `pt`.
+        p1: [f32; 2],
+        /// Ordered gradient stops.
+        stops: Vec<ColrStop>,
+        /// Spread mode.
+        extend: ColrExtend,
+    },
+    /// Two-circle radial gradient in glyph Y-up point coordinates.
+    RadialGradient {
+        /// Start circle center `[x, y]` in `pt`.
+        c0: [f32; 2],
+        /// Start circle radius in `pt`.
+        r0: f32,
+        /// End circle center `[x, y]` in `pt`.
+        c1: [f32; 2],
+        /// End circle radius in `pt`.
+        r1: f32,
+        /// Ordered gradient stops.
+        stops: Vec<ColrStop>,
+        /// Spread mode.
+        extend: ColrExtend,
+    },
+}
+
+/// One vector paint operation extracted from an OpenType `COLR` v0/v1 glyph (Y-up `pt` coordinates).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColrGlyphCmd {
+    /// Concatenate 2D affine matrix `[xx, yx, xy, yy, dx, dy]`.
+    PushTransform([f32; 6]),
+    /// Restore prior transform matrix.
+    PopTransform,
+    /// Intersect clip region with a glyph outline path.
+    PushClipOutline(Vec<GlyphOutlineCommand>),
+    /// Intersect clip region with a rectangle `(x_min, y_min, x_max, y_max)`.
+    PushClipBox(f32, f32, f32, f32),
+    /// Restore prior clip region.
+    PopClip,
+    /// Fill current clip region with `brush`.
+    Fill(ColrBrush),
+    /// Directly fill a glyph outline path with `brush` (fast path for COLR v0 & un-transformed layers).
+    FillOutline(Vec<GlyphOutlineCommand>, ColrBrush),
 }
 
 /// Vector outline drawing command extracted from a 32-bit OpenType glyph ID (including Beyond 64K).
