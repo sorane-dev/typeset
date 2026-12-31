@@ -1,0 +1,12 @@
+# Reviewed, expiring OSV-Scanner exceptions (CODE-CI-02).
+# Unmaintained/informational upstream RustSec advisories with no fixed upstream release yet.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0206"
+ignoreUntil = 2027-06-30
+reason = "Informational unmaintained advisory for rustybuzz 0.20.1 (no patched release; tracking harfrust migration)."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+ignoreUntil = 2027-06-30
+reason = "Informational unmaintained advisory for ttf-parser 0.25.1 (no patched release; tracking read-fonts migration)."
