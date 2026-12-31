@@ -14,7 +14,7 @@ Both variants default to the non-LSTM UAX #14 segmenter (`icu_segmenter/compiled
 ## Usage
 
 ```js
-import { createFontBundle, renderHtmlToPdf, renderWebPubToPdf } from "@sorane/typeset";
+import { createFontBundle, preflightHtmlToJson, renderHtmlToPdf, renderWebPubToPdf } from "@sorane/typeset";
 
 const fonts = await createFontBundle([
   { role: "regular", bytes: regularTtf },
@@ -26,7 +26,13 @@ try {
   const pdf = await renderHtmlToPdf("<!doctype html><h1>Hello 組版</h1>", fonts, {
     title: "Sample",
     lang: "ja",
+    pageLayout: "two-page-right",
+    prepress: { marksStyle: "japanese", colorBars: true, pageInfo: true },
     variant: "full", // or "compact"
+  });
+  const preflight = await preflightHtmlToJson("<!doctype html><h1>Hello 組版</h1>", fonts, {
+    standard: "pdf-x4",
+    cmykProfileBase64: cmykIccBase64,
   });
 } finally {
   fonts.free();
