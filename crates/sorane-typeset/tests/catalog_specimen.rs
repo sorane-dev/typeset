@@ -246,3 +246,115 @@ fn catalog_anchors_links_outlines_wrap_and_continuation() {
         "expected internal PDF /Link annotations (cover + grid + chips), got {link_count}"
     );
 }
+
+#[test]
+fn catalog_compact_columns_packs_2_and_3_lanes_and_preserves_anchors() {
+    let fonts = build_test_fonts();
+
+    let make_group = |idx: usize, count: usize, marker: Option<&str>| {
+        let members: Vec<_> = (0..count)
+            .map(|m| {
+                serde_json::json!({
+                    "id": format!("MJ{:06}", idx * 10 + m + 1),
+                    "glyph": "A",
+                    "codepoint": format!("U+{:04X}", 0x4E00 + idx),
+                    "tag": if m == 0 { "既定" } else { "異体" },
+                    "tone": if m == 0 { "default" } else { "ivs" }
+                })
+            })
+            .collect();
+        let mut g = serde_json::json!({
+            "head_glyph": "A",
+            "head_codepoint": format!("U+{:04X}", 0x4E00 + idx),
+            "head_label": "J1",
+            "note": format!("異体 {}", count.saturating_sub(1)),
+            "members": members
+        });
+        if let Some(m) = marker {
+            g["outline_marker"] = serde_json::json!(m);
+        }
+        g
+    };
+
+    let mut groups = vec![
+        make_group(0, 6, Some("6字以上")),
+        make_group(1, 5, Some("4〜5字（2段組）")),
+        make_group(2, 5, None),
+        make_group(3, 4, None),
+        make_group(4, 4, None),
+    ];
+    for i in 0..6 {
+        groups.push(make_group(5 + i, 3, (i == 0).then_some("2〜3字（3段組）")));
+    }
+    for i in 0..6 {
+        groups.push(make_group(11 + i, 2, None));
+    }
+    assert_eq!(groups.len(), 17);
+
+    let make_doc = |compact: bool| {
+        let json = serde_json::json!({
+            "title": "Compact Columns Test",
+            "page": { "size": "A4", "columns": 9, "rows": 10 },
+            "typography": { "glyph_family": "文選明朝", "ui_family": "UI Sans", "mono_family": "Mono", "glyph_size_pt": 22.0 },
+            "sections": [
+                {
+                    "kind": "variant-groups",
+                    "title": "Part II",
+                    "thumb_label": "異体",
+                    "chips_per_row": 8,
+                    "compact_columns": compact,
+                    "groups": groups
+                }
+            ]
+        });
+        parse_catalog_json(&json.to_string()).expect("parse catalog json")
+    };
+
+    let doc_wide = make_doc(false);
+    let doc_compact = make_doc(true);
+    let tree_wide = paginate_catalog(&doc_wide, &fonts).expect("paginate wide");
+    let tree_compact = paginate_catalog(&doc_compact, &fonts).expect("paginate compact");
+
+    assert!(
+        tree_compact.pages.len() < tree_wide.pages.len(),
+        "compact columns ({}) should use fewer pages than 1-column ({})",
+        tree_compact.pages.len(),
+        tree_wide.pages.len()
+    );
+    for idx in 0..17 {
+        let key = format!("group-U+{:04X}", 0x4E00 + idx);
+        assert!(
+            tree_compact.anchors.contains_key(&key),
+            "missing anchor {key}"
+        );
+    }
+    let level2: Vec<&str> = tree_compact
+        .outlines
+        .iter()
+        .filter(|o| o.level == 2)
+        .map(|o| o.title.as_str())
+        .collect();
+    assert_eq!(
+        level2,
+        vec!["6字以上", "4〜5字（2段組）", "2〜3字（3段組）"]
+    );
+
+    let pdf1 = render_catalog_to_pdf(
+        &doc_compact,
+        &fonts,
+        &PdfOptions::default(),
+        &PdfMetadata::default(),
+    )
+    .expect("render compact pdf 1");
+    let pdf2 = render_catalog_to_pdf(
+        &doc_compact,
+        &fonts,
+        &PdfOptions::default(),
+        &PdfMetadata::default(),
+    )
+    .expect("render compact pdf 2");
+    assert_eq!(
+        pdf1, pdf2,
+        "compact catalog PDF output must be deterministic"
+    );
+}
