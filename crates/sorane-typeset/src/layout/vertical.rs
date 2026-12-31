@@ -48,7 +48,11 @@ fn wrap_vertical_prepress(
     }
     VerticalInlineItem::PrepressWrapped {
         paint: custom_fg.then(|| paint.clone()),
-        inline_bg_paint: custom_bg.then(|| inline_bg_paint.unwrap().clone()),
+        inline_bg_paint: if custom_bg {
+            inline_bg_paint.cloned()
+        } else {
+            None
+        },
         overprint,
         processing_step: processing_step.cloned(),
         inner: Box::new(item),

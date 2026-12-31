@@ -1132,12 +1132,16 @@ impl FontBundle {
         let hr_blob =
             harfrust::font::Blob::Shared(Arc::clone(&data) as Arc<dyn AsRef<[u8]> + Send + Sync>);
         let hr_font = harfrust::Font::new(hr_blob, face_index);
-        if font_ref.head().is_err() || font_ref.maxp().is_err() || hr_font.is_none() {
+        if font_ref.head().is_err() || font_ref.maxp().is_err() {
             return Err(TypesetError::FontLoad(format!(
                 "corrupted or incomplete font tables in face {face_index}"
             )));
         }
-        let hr_font = hr_font.expect("checked is_some above");
+        let Some(hr_font) = hr_font else {
+            return Err(TypesetError::FontLoad(format!(
+                "corrupted or incomplete font tables in face {face_index}"
+            )));
+        };
         let metrics = font_ref.metrics(Size::unscaled(), LocationRef::default());
         let upem = f32::from(metrics.units_per_em).max(1.0);
         let ascent_em = (metrics.ascent / upem).max(0.5);
@@ -1889,7 +1893,10 @@ impl FontBundle {
                     existing
                 } else {
                     buckets.push((lang_trimmed.map(str::to_ascii_lowercase), HashMap::new()));
-                    &mut buckets.last_mut().expect("just pushed").1
+                    let Some((_, map)) = buckets.last_mut() else {
+                        return Some(raw);
+                    };
+                    map
                 };
                 if map.insert(text.to_owned(), Arc::clone(&raw)).is_none() {
                     cache.simple_shape_count += 1;
