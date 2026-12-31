@@ -298,4 +298,6 @@ jobs:
           EPUBCHECK_JAR="$HOME/.local/epubcheck-5.4.0/epubcheck.jar" \
             scripts/verify-epub-standards.sh --require-epubcheck
 
+  security-triad:
+    uses: sorane-dev/sorane/.github/workflows/reusable-security-triad.yml@e22c6a30dc8d033019f79d2e0da8242a26c468f4
 
