@@ -19,6 +19,7 @@
 
 pub mod bidi;
 pub mod box_tree;
+pub mod catalog;
 pub mod counter_style;
 pub mod css;
 pub mod dom;
