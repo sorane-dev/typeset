@@ -27,7 +27,7 @@ use sorane_mark::{
     generate_publication_toc_html, should_include_chapter_in_toc,
 };
 use sorane_typeset::{
-    catalog::{paginate_catalog, parse_catalog_json, render_catalog_to_pdf},
+    catalog::{paginate_catalog, parse_catalog_json},
     epub::{
         EpubAsset, EpubOptions, EpubWritingMode, render_html_to_epub,
         render_webpub_chapters_to_epub, render_webpub_manifest_file_to_epub_with_transform,
@@ -2338,7 +2338,8 @@ fn run() -> Result<(), String> {
             let tree = paginate_catalog(&doc, &fonts).map_err(|e| e.to_string())?;
             let mut effective_pdf = cfg.pdf.clone();
             if effective_pdf.title.is_none() {
-                effective_pdf.title = Some(doc.title.clone());
+                let normalized_title = doc.title.split_whitespace().collect::<Vec<_>>().join(" ");
+                effective_pdf.title = Some(normalized_title);
             }
             if effective_pdf.lang.is_none() {
                 effective_pdf.lang = Some("ja".to_owned());
@@ -2346,7 +2347,7 @@ fn run() -> Result<(), String> {
             let pdf_bytes = if cfg.check {
                 Vec::new()
             } else {
-                render_catalog_to_pdf(&doc, &fonts, &effective_pdf, &cfg.pdf_metadata)
+                render_pdf_with_metadata(&tree, &fonts, &effective_pdf, &cfg.pdf_metadata)
                     .map_err(|e| e.to_string())?
             };
             (tree, pdf_bytes)
