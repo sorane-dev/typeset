@@ -257,22 +257,36 @@ impl Paginator<'_> {
             .max(0.0);
         let max_w = (box_w - pad_left - pad_right).max(24.0);
         let lh_mult = resolve_line_height_mult(b.style.line_height.as_deref(), font_size, 1.3);
-        let lines = crate::inline::layout_inline_spans_with_policy_session(
+        let jidori_target_w = b
+            .style
+            .jidori()
+            .map(|chars| (f32::from(chars) * font_size).min(max_w).max(font_size));
+        let layout_w = jidori_target_w.unwrap_or(max_w);
+        let (eff_align, eff_align_last) = if jidori_target_w.is_some() {
+            (TextAlign::Justify, crate::style::TextAlignLast::Justify)
+        } else {
+            (b.style.text_align, b.style.text_align_last)
+        };
+        let mut lines = crate::inline::layout_inline_spans_with_policy_session(
             &spans,
-            max_w,
+            layout_w,
             InlineLayoutOptions {
-                align: b.style.text_align,
-                align_last: b.style.text_align_last,
+                align: eff_align,
+                align_last: eff_align_last,
                 line_height_override: Some(lh_mult),
                 first_line_indent_pt: 0.0,
             },
             HorizontalTextPolicy::from(&b.style),
             &mut self.shaping.borrow_mut(),
         );
+        if let Some(target_w) = jidori_target_w {
+            shift_jidori_lines(&mut lines, max_w, target_w, b.style.text_align);
+        }
         let text_h: f32 = lines.iter().map(|l| l.line_height_pt).sum();
         let border_bottom_w = b.style.border_width.block_end.max(0.0);
         let block_h = pad_top + text_h + pad_bottom + border_bottom_w;
 
+        let gyodori_lines = b.style.gyodori();
         let default_top = match level {
             1 => 14.0,
             2 => 11.0,
@@ -283,7 +297,11 @@ impl Paginator<'_> {
             .margin
             .block_start
             .to_pt(font_size, 12.0, None)
-            .unwrap_or(default_top)
+            .unwrap_or(if gyodori_lines.is_some() {
+                0.0
+            } else {
+                default_top
+            })
             .clamp(0.0, 72.0);
         let top_gap = if self.current.has_content {
             raw_top_gap
@@ -291,29 +309,60 @@ impl Paginator<'_> {
             0.0
         };
         let default_bottom: f32 = if level == 1 { 6.0 } else { 3.0 };
-        let est_bottom_gap = b
-            .style
-            .margin
-            .block_end
-            .to_pt(font_size, 12.0, None)
-            .map(|m| m.min(default_bottom.max(m * 0.5)))
-            .unwrap_or(default_bottom)
-            .clamp(0.0, 48.0);
-        let follow_h = self.estimate_following_keep_height(b.id, 0);
-        let needed_h =
-            (top_gap + block_h + est_bottom_gap + follow_h).min(self.current.content_h() * 0.85);
-        if self.current.has_content && self.current.remaining_h() < needed_h {
-            self.advance_column_or_page();
+        let est_bottom_gap = if gyodori_lines.is_some() {
+            0.0
         } else {
-            self.current.cursor_y += top_gap;
-        }
+            b.style
+                .margin
+                .block_end
+                .to_pt(font_size, 12.0, None)
+                .map(|m| m.min(default_bottom.max(m * 0.5)))
+                .unwrap_or(default_bottom)
+                .clamp(0.0, 48.0)
+        };
+        let follow_h = self.estimate_following_keep_height(b.id, 0);
+
+        let gyodori_band = if let Some(n_lines) = gyodori_lines {
+            let grid_unit = self.resolve_horizontal_grid_unit();
+            let band_h = (f32::from(n_lines) * grid_unit).max(block_h);
+            let origin_y = self.current.content_y();
+            let mut band_top = if self.baseline_grid_pt.is_some() {
+                let row_idx = ((self.current.cursor_y + top_gap - origin_y - 0.05) / grid_unit)
+                    .ceil()
+                    .max(0.0);
+                origin_y + row_idx * grid_unit
+            } else {
+                self.current.cursor_y + top_gap
+            };
+            let needed_h = ((band_top - self.current.cursor_y) + band_h + follow_h)
+                .min(self.current.content_h() * 0.85);
+            if self.current.has_content && self.current.remaining_h() < needed_h {
+                self.advance_column_or_page();
+                band_top = self.current.content_y();
+            }
+            self.current.cursor_y = band_top;
+            Some((band_top, band_h))
+        } else {
+            let needed_h = (top_gap + block_h + est_bottom_gap + follow_h)
+                .min(self.current.content_h() * 0.85);
+            if self.current.has_content && self.current.remaining_h() < needed_h {
+                self.advance_column_or_page();
+            } else {
+                self.current.cursor_y += top_gap;
+            }
+            None
+        };
         self.update_anchor(b);
         self.record_toc_heading(b, level, &prefix, &plain_title);
 
         // Update running strings (e.g. `h1 { string-set: doc-title content(text); }`).
         self.apply_string_set(b, Some(&plain_title));
 
-        let box_top_y = self.current.cursor_y;
+        let box_top_y = if let Some((band_top, band_h)) = gyodori_band {
+            band_top + (band_h - block_h).max(0.0) * 0.5
+        } else {
+            self.current.cursor_y
+        };
         self.record_bookmark_if_needed(b, Some(level), &plain_title, &prefix, &suffix, box_top_y);
 
         let is_visible = b.style.visibility() == crate::style::Visibility::Visible;
@@ -372,9 +421,47 @@ impl Paginator<'_> {
             });
         }
 
-        self.current.cursor_y += pad_top;
         let x_origin = box_x + pad_left;
         let tag = SemanticTag::Heading(level);
+        if let Some((band_top, band_h)) = gyodori_band {
+            let mut line_y = box_top_y + pad_top;
+            for line in &lines {
+                self.emit_line_at(line, x_origin, line_y, &tag);
+                line_y += line.line_height_pt;
+            }
+            let rule_base_y = line_y + pad_bottom;
+            if is_visible && border_bottom_w > 0.0 {
+                let rule_color = b
+                    .style
+                    .border_color
+                    .as_deref()
+                    .and_then(parse_css_paint_color)
+                    .unwrap_or(PaintColor::rgb(180, 180, 180));
+                let y = rule_base_y + border_bottom_w * 0.5;
+                let mut line_items = Vec::new();
+                push_styled_line(
+                    &mut line_items,
+                    box_x,
+                    y,
+                    box_x + box_w,
+                    y,
+                    &rule_color,
+                    border_bottom_w,
+                    b.style.border_style,
+                );
+                for item in line_items {
+                    self.current.items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item,
+                    });
+                }
+            }
+            self.current.cursor_y = band_top + band_h;
+            self.current.mark_col_progress();
+            return;
+        }
+
+        self.current.cursor_y += pad_top;
         for line in &lines {
             self.emit_shaped_line(line, x_origin, &tag);
         }
@@ -816,18 +903,32 @@ impl Paginator<'_> {
             }
         }
 
+        let para_fs = b.style.font_size_pt.clamp(6.0, 48.0);
+        let jidori_target_w = b
+            .style
+            .jidori()
+            .map(|chars| (f32::from(chars) * para_fs).min(max_w).max(para_fs));
+        let layout_w = jidori_target_w.unwrap_or(max_w);
+        let (eff_align, eff_align_last) = if jidori_target_w.is_some() {
+            (TextAlign::Justify, crate::style::TextAlignLast::Justify)
+        } else {
+            (b.style.text_align, b.style.text_align_last)
+        };
         let mut lines = crate::inline::layout_inline_spans_with_policy_session(
             &spans,
-            max_w,
+            layout_w,
             InlineLayoutOptions {
-                align: b.style.text_align,
-                align_last: b.style.text_align_last,
+                align: eff_align,
+                align_last: eff_align_last,
                 line_height_override: Some(line_height_mult),
                 first_line_indent_pt,
             },
             HorizontalTextPolicy::from(&b.style),
             &mut self.shaping.borrow_mut(),
         );
+        if let Some(target_w) = jidori_target_w {
+            shift_jidori_lines(&mut lines, max_w, target_w, b.style.text_align);
+        }
         if lines.is_empty() {
             return;
         }
@@ -1945,6 +2046,37 @@ impl Paginator<'_> {
             push_decorated_run(&mut self.current.items, run, x_origin, baseline_y, tag);
         }
         self.current.has_content = true;
+    }
+
+    fn resolve_horizontal_grid_unit(&self) -> f32 {
+        if let Some(p) = self.baseline_grid_pt.filter(|p| *p >= 4.0) {
+            return p;
+        }
+        let root = self.doc.box_tree.get(self.doc.box_tree.root);
+        let style = root
+            .children
+            .iter()
+            .map(|&id| self.doc.box_tree.get(id))
+            .find(|b| b.tag.as_deref() == Some("body"))
+            .map_or(&root.style, |b| &b.style);
+        let fs = style.font_size_pt.clamp(6.0, 48.0);
+        let lh = resolve_line_height_mult(style.line_height.as_deref(), fs, 1.5);
+        (fs * lh).max(12.0)
+    }
+}
+
+fn shift_jidori_lines(lines: &mut [ShapedLine], max_w: f32, target_w: f32, align: TextAlign) {
+    let shift = match align {
+        TextAlign::Center => ((max_w - target_w) * 0.5).max(0.0),
+        TextAlign::Right => (max_w - target_w).max(0.0),
+        _ => 0.0,
+    };
+    if shift > 0.01 {
+        for line in lines {
+            for run in &mut line.runs {
+                run.inline_offset_pt += shift;
+            }
+        }
     }
 }
 

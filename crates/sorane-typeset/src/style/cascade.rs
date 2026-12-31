@@ -675,8 +675,10 @@ pub(super) fn parse_border_width_pt(raw: &str, fs: f32, root_fs: f32) -> Option<
 fn parse_break_value(raw: &str) -> BreakValue {
     match raw.trim().to_ascii_lowercase().as_str() {
         "page" | "always" => BreakValue::Page,
-        "right" | "recto" => BreakValue::Right,
-        "left" | "verso" => BreakValue::Left,
+        "right" => BreakValue::Right,
+        "left" => BreakValue::Left,
+        "recto" => BreakValue::Recto,
+        "verso" => BreakValue::Verso,
         "column" => BreakValue::Column,
         "avoid" | "avoid-page" | "avoid-column" => BreakValue::Avoid,
         _ => BreakValue::Auto,
@@ -907,6 +909,10 @@ fn apply_property(
             }
             "trim-start" => {
                 style.text_spacing_trim = TextSpacingTrim::TrimStart;
+                style.space_all = false;
+            }
+            "trim-all" => {
+                style.text_spacing_trim = TextSpacingTrim::TrimAll;
                 style.space_all = false;
             }
             "normal" => {
@@ -2287,6 +2293,36 @@ fn apply_property(
                 style
                     .custom_properties
                     .insert("--sorane-processing-step".to_owned(), step.to_css_value());
+            }
+        }
+        "-sorane-paragraph-start-bracket" => {
+            if let Some(mode) = super::ParagraphStartBracket::parse_css(trimmed) {
+                style.custom_properties.insert(
+                    "--sorane-paragraph-start-bracket".to_owned(),
+                    mode.css_name().to_owned(),
+                );
+            }
+        }
+        "-sorane-gyodori" => {
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("auto") {
+                style.custom_properties.remove("--sorane-gyodori");
+            } else if let Ok(n) = trimmed.parse::<u8>()
+                && n >= 1
+            {
+                style
+                    .custom_properties
+                    .insert("--sorane-gyodori".to_owned(), n.min(16).to_string());
+            }
+        }
+        "-sorane-jidori" => {
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("auto") {
+                style.custom_properties.remove("--sorane-jidori");
+            } else if let Ok(n) = trimmed.parse::<u16>()
+                && n >= 2
+            {
+                style
+                    .custom_properties
+                    .insert("--sorane-jidori".to_owned(), n.min(64).to_string());
             }
         }
         // Screen-only and currently unmodeled properties are safely ignored per spec.

@@ -3497,6 +3497,87 @@ fn push_decorated_run_inner(
         }
         return;
     }
+    if let Some(ref warichu) = run.inline_warichu {
+        let fs = run.font_size_pt;
+        let paint = run.effective_paint();
+        if (run.inline_bg.is_some() || run.inline_border.is_some()) && warichu.width_pt > 0.0 {
+            let radius = if run.inline_border.is_some() {
+                2.0
+            } else {
+                0.0
+            };
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: make_rect_item(
+                    RectPt {
+                        x: x - 1.2,
+                        y: by - warichu.ascent_pt - 0.5,
+                        w: warichu.width_pt + 2.4,
+                        h: warichu.ascent_pt + warichu.descent_pt + 1.0,
+                    },
+                    radius,
+                    run.inline_bg.clone(),
+                    run.inline_border.clone().map(|c| (c, 0.5)),
+                ),
+            });
+        }
+        for wr in warichu.top_runs.iter().chain(warichu.bottom_runs.iter()) {
+            items.push(TaggedDrawItem {
+                tag: tag.clone(),
+                item: DrawItem::TextRun {
+                    x: x + wr.x_pt,
+                    baseline_y: by + wr.y_offset_pt,
+                    font_id: wr.font_id,
+                    font_size_pt: wr.font_size_pt,
+                    color: wr.color.clone(),
+                    text: wr.text.clone(),
+                    glyphs: wr.glyphs.clone(),
+                    advance_pt: wr.advance_pt,
+                    rotation_deg: 0.0,
+                    href: run.href.clone(),
+                    font_variations: run.font_variations.clone(),
+                    lang: run.lang.clone(),
+                },
+            });
+        }
+        if warichu.width_pt > 0.0 {
+            let stroke_w = run
+                .decoration_thickness_pt
+                .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
+            if run.underline {
+                let y = by
+                    + run
+                        .underline_offset_pt
+                        .unwrap_or_else(|| (fs * 0.14).max(1.2));
+                items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Line {
+                        x1: x,
+                        y1: y,
+                        x2: x + warichu.width_pt,
+                        y2: y,
+                        color: paint.clone(),
+                        width_pt: stroke_w,
+                    },
+                });
+            }
+            if run.line_through {
+                let y = by - fs * 0.30;
+                items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::Line {
+                        x1: x,
+                        y1: y,
+                        x2: x + warichu.width_pt,
+                        y2: y,
+                        color: paint,
+                        width_pt: stroke_w,
+                    },
+                });
+            }
+        }
+        return;
+    }
     if let Some(ref math) = run.inline_math {
         if (run.inline_bg.is_some() || run.inline_border.is_some()) && math.width_pt > 0.0 {
             let radius = if run.inline_border.is_some() {
@@ -3628,6 +3709,49 @@ fn push_decorated_run_inner(
             lang: run.lang.clone(),
         },
     });
+
+    // JLREQ §3.5: emit horizontal emphasis marks (圏点・傍点) centered above each non-whitespace cluster.
+    if let Some(ref emph) = run.emphasis_mark {
+        let mut gx = x;
+        let mut idx = 0usize;
+        while idx < run.glyphs.len() {
+            let cluster = run.glyphs[idx].cluster;
+            let mut cluster_adv = 0.0_f32;
+            while idx < run.glyphs.len() && run.glyphs[idx].cluster == cluster {
+                cluster_adv += run.glyphs[idx].x_advance_pt;
+                idx += 1;
+            }
+            let ch = run
+                .text
+                .get(cluster as usize..)
+                .and_then(|s| s.chars().next());
+            if let Some(c) = ch
+                && !c.is_whitespace()
+                && !c.is_control()
+                && cluster_adv > 0.0
+            {
+                let mark_x = gx + (cluster_adv - emph.advance_pt) * 0.5;
+                items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: DrawItem::TextRun {
+                        x: mark_x,
+                        baseline_y: by + emph.y_offset_pt,
+                        font_id: emph.font_id,
+                        font_size_pt: emph.font_size_pt,
+                        color: paint.clone(),
+                        text: emph.text.clone(),
+                        glyphs: emph.glyphs.clone(),
+                        advance_pt: emph.advance_pt,
+                        rotation_deg: 0.0,
+                        href: None,
+                        font_variations: Vec::new(),
+                        lang: None,
+                    },
+                });
+            }
+            gx += cluster_adv;
+        }
+    }
 
     if run.advance_pt > 0.0 {
         let stroke_w = run

@@ -162,7 +162,10 @@ fn justification_preserves_punctuation_and_number_spacing() {
         .flat_map(|r| &r.glyphs)
         .map(|g| g.x_advance_pt)
         .collect();
-    assert_eq!(widths, [14., 12., 14., 12., 14., 12.]);
+    // JLREQ §3.8.4 priority justification: `１→２` and `号→。` stay locked at 12pt;
+    // Priority 1 (`。→次`) absorbs up to 0.25em (+3pt -> 15pt) before Priority 2
+    // (`第→１`, `２→号`) split the remaining 3pt (+1.5pt each -> 13.5pt).
+    assert_eq!(widths, [13.5, 12., 13.5, 12., 15., 12.]);
     let columns = layout_vertical_items_with_options(
         &[vertical("第１２号。次条")],
         78.,

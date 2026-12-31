@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Explicit, deterministic font bundle and `rustybuzz` text shaping (zero system font scanning).
+//! Explicit, deterministic font bundle and `harfrust` text shaping (zero system font scanning).
 
 use std::{
     collections::HashMap,
@@ -413,6 +413,7 @@ type SimpleShapeLangBuckets = Vec<(Option<String>, SimpleShapeMap)>;
 struct FontCache {
     charmap: HashMap<(usize, char), Option<u32>>,
     ivs: HashMap<(usize, char, char), bool>,
+    vert_sub: HashMap<(usize, char), bool>,
     shapes: HashMap<ShapeCacheKey, Arc<[CachedRawGlyph]>>,
     simple_shapes: HashMap<(FontId, u8), SimpleShapeLangBuckets>,
     simple_shape_count: usize,
@@ -424,6 +425,7 @@ impl FontCache {
     fn clear(&mut self) {
         self.charmap.clear();
         self.ivs.clear();
+        self.vert_sub.clear();
         self.shapes.clear();
         self.simple_shapes.clear();
         self.simple_shape_count = 0;
@@ -447,6 +449,7 @@ fn compute_ascii_coverage(font_ref: &FontRef<'_>, unicode_ranges: &[(u32, u32)])
 #[derive(Default)]
 pub struct FontBundle {
     faces: Vec<FontFaceEntry>,
+    hr_fonts: Vec<harfrust::Font>,
     ascii_coverage: Vec<u128>,
     cache: Mutex<FontCache>,
 }
@@ -455,17 +458,19 @@ impl Clone for FontBundle {
     fn clone(&self) -> Self {
         Self {
             faces: self.faces.clone(),
+            hr_fonts: self.hr_fonts.clone(),
             ascii_coverage: self.ascii_coverage.clone(),
             cache: Mutex::new(FontCache::default()),
         }
     }
 }
 
-/// Reusable shaping session borrowing a [`FontBundle`] with lazily pre-parsed `rustybuzz::Face`
-/// and `skrifa::FontRef` handles so repeated cache misses avoid re-parsing SFNT table directories.
+/// Reusable shaping session borrowing a [`FontBundle`] with lazily pre-parsed
+/// `harfrust::ShaperFont` and `skrifa::FontRef` handles so repeated cache misses avoid
+/// re-parsing SFNT table directories.
 pub struct ShapingSession<'a> {
     bundle: &'a FontBundle,
-    rb_faces: Vec<Option<rustybuzz::Face<'a>>>,
+    hr_shapers: Vec<Option<harfrust::ShaperFont<'a, 'a>>>,
     sk_refs: Vec<Option<FontRef<'a>>>,
 }
 
@@ -760,6 +765,7 @@ impl FontBundle {
     pub fn new() -> Self {
         Self {
             faces: Vec::new(),
+            hr_fonts: Vec::new(),
             ascii_coverage: Vec::new(),
             cache: Mutex::new(FontCache::default()),
         }
@@ -770,12 +776,12 @@ impl FontBundle {
         self.faces.len()
     }
 
-    /// Create a reusable [`ShapingSession`] with lazily pre-parsed `rustybuzz` and `skrifa` handles.
+    /// Create a reusable [`ShapingSession`] with lazily pre-parsed `harfrust` and `skrifa` handles.
     pub fn shaping_session(&self) -> ShapingSession<'_> {
         let n = self.faces.len();
         ShapingSession {
             bundle: self,
-            rb_faces: (0..n).map(|_| None).collect(),
+            hr_shapers: (0..n).map(|_| None).collect(),
             sk_refs: (0..n).map(|_| None).collect(),
         }
     }
@@ -975,9 +981,9 @@ impl FontBundle {
 
             // Try matching `local(...)` strictly against faces already registered in this bundle.
             for local_name in locals {
-                let mut exact_matches: Vec<FontFaceEntry> = Vec::new();
-                let mut family_matches: Vec<FontFaceEntry> = Vec::new();
-                for f in &out.faces {
+                let mut exact_matches: Vec<usize> = Vec::new();
+                let mut family_matches: Vec<usize> = Vec::new();
+                for (idx, f) in out.faces.iter().enumerate() {
                     let matches = f.family.as_deref() == Some(local_name.as_str())
                         || f.aliases.iter().any(|a| a == &local_name)
                         || f.open_type_families.iter().any(|n| n == &local_name);
@@ -985,16 +991,18 @@ impl FontBundle {
                         continue;
                     }
                     if (f.weight >= 600) == (weight >= 600) && f.italic == italic {
-                        exact_matches.push(f.clone());
+                        exact_matches.push(idx);
                     }
-                    family_matches.push(f.clone());
+                    family_matches.push(idx);
                 }
                 let chosen = if !exact_matches.is_empty() {
                     exact_matches
                 } else {
                     family_matches
                 };
-                if let Some(mut entry) = chosen.into_iter().next() {
+                if let Some(src_idx) = chosen.into_iter().next() {
+                    let mut entry = out.faces[src_idx].clone();
+                    let hr_font = out.hr_fonts[src_idx].clone();
                     entry.family = Some(norm_family.clone());
                     entry.aliases.clear();
                     entry.weight = weight;
@@ -1005,6 +1013,7 @@ impl FontBundle {
                         .map(|fr| compute_ascii_coverage(&fr, &entry.unicode_ranges))
                         .unwrap_or(0);
                     out.faces.push(entry);
+                    out.hr_fonts.push(hr_font);
                     out.ascii_coverage.push(mask);
                     break;
                 }
@@ -1037,14 +1046,15 @@ impl FontBundle {
     ) -> Result<FontId, TypesetError> {
         let font_ref = FontRef::from_index(&data, face_index)
             .map_err(|e| TypesetError::FontLoad(format!("invalid font face {face_index}: {e}")))?;
-        if font_ref.head().is_err()
-            || font_ref.maxp().is_err()
-            || rustybuzz::Face::from_slice(&data, face_index).is_none()
-        {
+        let hr_blob =
+            harfrust::font::Blob::Shared(Arc::clone(&data) as Arc<dyn AsRef<[u8]> + Send + Sync>);
+        let hr_font = harfrust::Font::new(hr_blob, face_index);
+        if font_ref.head().is_err() || font_ref.maxp().is_err() || hr_font.is_none() {
             return Err(TypesetError::FontLoad(format!(
                 "corrupted or incomplete font tables in face {face_index}"
             )));
         }
+        let hr_font = hr_font.expect("checked is_some above");
         let metrics = font_ref.metrics(Size::unscaled(), LocationRef::default());
         let upem = f32::from(metrics.units_per_em).max(1.0);
         let ascent_em = (metrics.ascent / upem).max(0.5);
@@ -1087,6 +1097,7 @@ impl FontBundle {
             descent_em,
             axes,
         });
+        self.hr_fonts.push(hr_font);
         self.ascii_coverage.push(ascii_mask);
         Ok(id)
     }
@@ -1659,49 +1670,49 @@ impl FontBundle {
         }
     }
 
-    fn shape_raw_with_face(
-        face: &rustybuzz::Face<'_>,
+    fn shape_raw_with_shaper(
+        shaper: &harfrust::ShaperFont<'_, '_>,
         text: &str,
         vertical: bool,
         rtl: bool,
         lang: Option<&str>,
         canonical_features: &[OpenTypeFeature],
     ) -> Arc<[CachedRawGlyph]> {
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
         if let Some(tag) = lang.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(rb_lang) = rustybuzz::Language::from_str(tag)
+            && let Ok(hr_lang) = harfrust::Language::from_str(tag)
         {
-            buffer.set_language(rb_lang);
+            buffer.set_language(Some(hr_lang));
         }
         if vertical {
-            buffer.set_direction(rustybuzz::Direction::TopToBottom);
+            buffer.set_direction(harfrust::Direction::TopToBottom);
         } else if rtl {
-            buffer.set_direction(rustybuzz::Direction::RightToLeft);
+            buffer.set_direction(harfrust::Direction::RightToLeft);
         }
-        let mut rb_features: Vec<rustybuzz::Feature> =
+        let mut hr_features: Vec<harfrust::Feature> =
             Vec::with_capacity(canonical_features.len() + usize::from(vertical));
         let has_vert = canonical_features.iter().any(|f| &f.tag == b"vert");
         if vertical && !has_vert {
-            rb_features.push(rustybuzz::Feature::new(
-                rustybuzz::ttf_parser::Tag::from_bytes(b"vert"),
-                1,
-                ..,
-            ));
+            hr_features.push(harfrust::Feature::new(harfrust::Tag::new(b"vert"), 1, ..));
         }
         for f in canonical_features {
-            rb_features.push(rustybuzz::Feature::new(
-                rustybuzz::ttf_parser::Tag::from_bytes(&f.tag),
+            hr_features.push(harfrust::Feature::new(
+                harfrust::Tag::new(&f.tag),
                 f.value,
                 ..,
             ));
         }
-        let output = rustybuzz::shape(face, &rb_features, buffer);
-        let raw: Vec<CachedRawGlyph> = output
+        let _ = harfrust::shape(
+            shaper,
+            &mut buffer,
+            harfrust::ShapeOptions::new().features(&hr_features),
+        );
+        let raw: Vec<CachedRawGlyph> = buffer
             .glyph_infos()
             .iter()
-            .zip(output.glyph_positions().iter())
+            .zip(buffer.glyph_positions().iter())
             .map(|(info, pos)| CachedRawGlyph {
                 glyph_id: info.glyph_id,
                 cluster: info.cluster,
@@ -1724,9 +1735,9 @@ impl FontBundle {
         lang: Option<&str>,
         features: &[OpenTypeFeature],
         variations: &[FontVariation],
-        preparsed_face: Option<&rustybuzz::Face<'_>>,
+        preparsed_shaper: Option<&harfrust::ShaperFont<'_, '_>>,
     ) -> Option<Arc<[CachedRawGlyph]>> {
-        let entry = self.faces.get(id.0)?;
+        let hr_font = self.hr_fonts.get(id.0)?;
         if text.is_empty() {
             return None;
         }
@@ -1754,15 +1765,20 @@ impl FontBundle {
                 cache.shape_hits += 1;
                 return Some(raw);
             }
-            let owned_face;
-            let face = match preparsed_face {
-                Some(f) => f,
+            let raw = match preparsed_shaper {
+                Some(s) => Self::shape_raw_with_shaper(s, text, vertical, rtl, lang_trimmed, &[]),
                 None => {
-                    owned_face = rustybuzz::Face::from_slice(&entry.data, entry.face_index)?;
-                    &owned_face
+                    let owned_shaper = harfrust::ShaperFont::new(hr_font);
+                    Self::shape_raw_with_shaper(
+                        &owned_shaper,
+                        text,
+                        vertical,
+                        rtl,
+                        lang_trimmed,
+                        &[],
+                    )
                 }
             };
-            let raw = Self::shape_raw_with_face(face, text, vertical, rtl, lang_trimmed, &[]);
             if let Ok(mut cache) = self.cache.lock() {
                 cache.shape_misses += 1;
                 if cache.simple_shape_count >= MAX_SHAPE_CACHE_ENTRIES {
@@ -1811,36 +1827,43 @@ impl FontBundle {
             cache.shape_hits += 1;
             return Some(raw);
         }
-        let owned_face;
-        let face = if !canonical_vars.is_empty() {
-            let mut f = rustybuzz::Face::from_slice(&entry.data, entry.face_index)?;
-            let rb_vars: Vec<rustybuzz::Variation> = canonical_vars
+        let raw = if !canonical_vars.is_empty() {
+            let hr_vars = canonical_vars
                 .iter()
-                .map(|v| rustybuzz::Variation {
-                    tag: rustybuzz::ttf_parser::Tag::from_bytes(&v.tag),
-                    value: v.value,
-                })
-                .collect();
-            f.set_variations(&rb_vars);
-            owned_face = f;
-            &owned_face
+                .map(|v| harfrust::font::Variation::new(harfrust::Tag::new(&v.tag), v.value));
+            let varied_font = hr_font.instance_builder().variations(hr_vars).build();
+            let varied_shaper = harfrust::ShaperFont::new(&varied_font);
+            Self::shape_raw_with_shaper(
+                &varied_shaper,
+                text,
+                vertical,
+                rtl,
+                key.lang.as_deref(),
+                &key.features,
+            )
         } else {
-            match preparsed_face {
-                Some(f) => f,
+            match preparsed_shaper {
+                Some(s) => Self::shape_raw_with_shaper(
+                    s,
+                    text,
+                    vertical,
+                    rtl,
+                    key.lang.as_deref(),
+                    &key.features,
+                ),
                 None => {
-                    owned_face = rustybuzz::Face::from_slice(&entry.data, entry.face_index)?;
-                    &owned_face
+                    let owned_shaper = harfrust::ShaperFont::new(hr_font);
+                    Self::shape_raw_with_shaper(
+                        &owned_shaper,
+                        text,
+                        vertical,
+                        rtl,
+                        key.lang.as_deref(),
+                        &key.features,
+                    )
                 }
             }
         };
-        let raw = Self::shape_raw_with_face(
-            face,
-            text,
-            vertical,
-            rtl,
-            key.lang.as_deref(),
-            &key.features,
-        );
         if let Ok(mut cache) = self.cache.lock() {
             cache.shape_misses += 1;
             if cache.shapes.len() >= MAX_SHAPE_CACHE_ENTRIES {
@@ -1862,7 +1885,7 @@ impl FontBundle {
         lang: Option<&str>,
         features: &[OpenTypeFeature],
         variations: &[FontVariation],
-        preparsed_face: Option<&rustybuzz::Face<'_>>,
+        preparsed_shaper: Option<&harfrust::ShaperFont<'_, '_>>,
     ) -> ShapedGlyphRun {
         let Some(entry) = self.faces.get(id.0) else {
             return ShapedGlyphRun {
@@ -1879,7 +1902,7 @@ impl FontBundle {
             lang,
             features,
             variations,
-            preparsed_face,
+            preparsed_shaper,
         ) else {
             return ShapedGlyphRun {
                 font_id: id,
@@ -1901,7 +1924,7 @@ impl FontBundle {
         features: &[OpenTypeFeature],
         variations: &[FontVariation],
         letter_spacing_pt: f32,
-        preparsed_face: Option<&rustybuzz::Face<'_>>,
+        preparsed_shaper: Option<&harfrust::ShaperFont<'_, '_>>,
     ) -> f32 {
         let Some(entry) = self.faces.get(id.0) else {
             return 0.0;
@@ -1914,7 +1937,7 @@ impl FontBundle {
             lang,
             features,
             variations,
-            preparsed_face,
+            preparsed_shaper,
         ) else {
             return 0.0;
         };
@@ -1932,7 +1955,7 @@ impl FontBundle {
         }
     }
 
-    /// Shape a font-homogeneous UTF-8 string using `rustybuzz` (with deterministic memoization).
+    /// Shape a font-homogeneous UTF-8 string using `harfrust` (with deterministic memoization).
     pub fn shape_run(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
         self.shape_cached_inner(id, text, font_size_pt, false, false, None, &[], &[], None)
     }
@@ -2011,7 +2034,7 @@ impl FontBundle {
 
     /// Shape a font-homogeneous UTF-8 string vertically (`Direction::TopToBottom` + OpenType `vert` GSUB).
     ///
-    /// Returned glyph offsets/advances follow `rustybuzz` / `krilla` convention (negative `y_advance_pt`
+    /// Returned glyph offsets/advances follow `harfrust` / `krilla` convention (negative `y_advance_pt`
     /// moves downward along the column), while [`ShapedGlyphRun::advance_pt`] reports the positive
     /// downward vertical span in points (`pt`).
     pub fn shape_run_vertical(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
@@ -2094,6 +2117,98 @@ impl FontBundle {
         let font_ref = FontRef::from_index(&entry.data, entry.face_index).ok()?;
         let data = font_ref.data_for_tag(skrifa::Tag::new(&tag))?;
         Some((data.as_bytes().to_vec(), entry.units_per_em))
+    }
+
+    /// Inspect OpenType format capabilities for a registered font face, including modern tables
+    /// (`CFF2`, `COLR` v0/v1, `SVG`, `sbix`, `CBDT`, `fvar`, `avar` v2, `VVAR`, `VORG`),
+    /// CJK vertical/punctuation layout features (`vert`/`vrt2`/`vhal`/`vpal`/`vkrn`/`vchw`/`vkna`/`halt`/`palt`/`chws`/`ruby`),
+    /// and Beyond 64K glyph count detection (`num_glyphs > 65_535`).
+    pub fn font_capabilities(&self, id: FontId) -> Option<FontFormatCapabilities> {
+        let entry = self.faces.get(id.0)?;
+        inspect_font_capabilities(&entry.data, entry.face_index)
+    }
+
+    /// Return `true` if shaping `ch` vertically with OpenType `vert` GSUB produces a distinct
+    /// non-`.notdef` glyph compared to horizontal shaping (used for UAX #50 `Tr` fallback rotation).
+    pub fn has_vert_substitution(&self, id: FontId, ch: char) -> bool {
+        if let Ok(cache) = self.cache.lock()
+            && let Some(&cached) = cache.vert_sub.get(&(id.0, ch))
+        {
+            return cached;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let h_gid = self
+            .shape_raw_cached(id, s, false, false, None, &[], &[], None)
+            .and_then(|g| g.first().map(|x| x.glyph_id))
+            .unwrap_or(0);
+        let v_gid = self
+            .shape_raw_cached(id, s, true, false, None, &[], &[], None)
+            .and_then(|g| g.first().map(|x| x.glyph_id))
+            .unwrap_or(0);
+        let result = v_gid != 0 && v_gid != h_gid;
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.vert_sub.len() >= MAX_CHARMAP_CACHE_ENTRIES {
+                cache.vert_sub.clear();
+            }
+            cache.vert_sub.insert((id.0, ch), result);
+        }
+        result
+    }
+
+    /// Extract vector outline path commands for a 32-bit OpenType `glyph_id` (including Beyond 64K
+    /// `glyph_id > 65_535` in `CFF2` / extended `glyf` fonts) at `font_size_pt` and optional
+    /// Variable Font coordinates.
+    pub fn glyph_outline_commands(
+        &self,
+        id: FontId,
+        glyph_id: u32,
+        font_size_pt: f32,
+        variations: &[FontVariation],
+    ) -> Option<Vec<GlyphOutlineCommand>> {
+        use skrifa::outline::{DrawSettings, OutlinePen};
+
+        struct Collector(Vec<GlyphOutlineCommand>);
+        impl OutlinePen for Collector {
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.0.push(GlyphOutlineCommand::MoveTo(x, y));
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.0.push(GlyphOutlineCommand::LineTo(x, y));
+            }
+            fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+                self.0.push(GlyphOutlineCommand::QuadTo(cx0, cy0, x, y));
+            }
+            fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+                self.0
+                    .push(GlyphOutlineCommand::CurveTo(cx0, cy0, cx1, cy1, x, y));
+            }
+            fn close(&mut self) {
+                self.0.push(GlyphOutlineCommand::Close);
+            }
+        }
+
+        let entry = self.faces.get(id.0)?;
+        let font_ref = FontRef::from_index(&entry.data, entry.face_index).ok()?;
+        let outlines = font_ref.outline_glyphs();
+        let glyph = outlines.get(skrifa::GlyphId::new(glyph_id))?;
+        let location = if variations.is_empty() {
+            skrifa::instance::Location::default()
+        } else {
+            let settings: Vec<(skrifa::Tag, f32)> = variations
+                .iter()
+                .map(|v| (skrifa::Tag::new(&v.tag), v.value))
+                .collect();
+            font_ref.axes().location(settings)
+        };
+        let mut pen = Collector(Vec::new());
+        glyph
+            .draw(
+                DrawSettings::unhinted(Size::new(font_size_pt), &location),
+                &mut pen,
+            )
+            .ok()?;
+        Some(pen.0)
     }
 
     /// Look up the nominal OpenType glyph ID mapped from `ch` in the given font face.
@@ -2213,11 +2328,11 @@ impl<'a> ShapingSession<'a> {
         self.bundle
     }
 
-    fn rb_face(&mut self, id: FontId) -> Option<&rustybuzz::Face<'a>> {
-        let entry = self.bundle.faces.get(id.0)?;
-        let slot = self.rb_faces.get_mut(id.0)?;
+    fn hr_shaper(&mut self, id: FontId) -> Option<&harfrust::ShaperFont<'a, 'a>> {
+        let hr_font = self.bundle.hr_fonts.get(id.0)?;
+        let slot = self.hr_shapers.get_mut(id.0)?;
         if slot.is_none() {
-            *slot = rustybuzz::Face::from_slice(&entry.data, entry.face_index);
+            *slot = Some(harfrust::ShaperFont::new(hr_font));
         }
         slot.as_ref()
     }
@@ -2232,8 +2347,8 @@ impl<'a> ShapingSession<'a> {
         slot.as_ref()
     }
 
-    /// Shape a font-homogeneous UTF-8 string horizontally, reusing pre-parsed `rustybuzz::Face`
-    /// handles and the bundle's deterministic shaping cache.
+    /// Shape a font-homogeneous UTF-8 string horizontally, reusing pre-parsed
+    /// `harfrust::ShaperFont` handles and the bundle's deterministic shaping cache.
     pub fn shape_run_with_features(
         &mut self,
         id: FontId,
@@ -2242,7 +2357,7 @@ impl<'a> ShapingSession<'a> {
         features: &[OpenTypeFeature],
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
-        let face = self.rb_face(id);
+        let shaper = self.hr_shaper(id);
         bundle.shape_cached_inner(
             id,
             text,
@@ -2252,7 +2367,7 @@ impl<'a> ShapingSession<'a> {
             None,
             features,
             &[],
-            face,
+            shaper,
         )
     }
 
@@ -2270,7 +2385,7 @@ impl<'a> ShapingSession<'a> {
         features: &[OpenTypeFeature],
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
-        let face = self.rb_face(id);
+        let shaper = self.hr_shaper(id);
         bundle.shape_cached_inner(
             id,
             text,
@@ -2280,7 +2395,7 @@ impl<'a> ShapingSession<'a> {
             None,
             features,
             &[],
-            face,
+            shaper,
         )
     }
 
@@ -2295,7 +2410,7 @@ impl<'a> ShapingSession<'a> {
     }
 
     /// Shape a horizontal run with optional RTL direction, OpenType features, variable font
-    /// axes, and BCP 47 language tag while reusing lazily pre-parsed `rustybuzz::Face` handles.
+    /// axes, and BCP 47 language tag while reusing lazily pre-parsed `harfrust::ShaperFont` handles.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn shape_run_full(
         &mut self,
@@ -2308,7 +2423,7 @@ impl<'a> ShapingSession<'a> {
         lang: Option<&str>,
     ) -> ShapedGlyphRun {
         let bundle = self.bundle;
-        let face = self.rb_face(id);
+        let shaper = self.hr_shaper(id);
         bundle.shape_cached_inner(
             id,
             text,
@@ -2318,7 +2433,7 @@ impl<'a> ShapingSession<'a> {
             lang,
             features,
             variations,
-            face,
+            shaper,
         )
     }
 
@@ -2336,7 +2451,7 @@ impl<'a> ShapingSession<'a> {
         letter_spacing_pt: f32,
     ) -> f32 {
         let bundle = self.bundle;
-        let face = self.rb_face(id);
+        let shaper = self.hr_shaper(id);
         bundle.measure_advance_inner(
             id,
             text,
@@ -2346,7 +2461,7 @@ impl<'a> ShapingSession<'a> {
             features,
             variations,
             letter_spacing_pt,
-            face,
+            shaper,
         )
     }
 }
@@ -2438,6 +2553,278 @@ mod svg_security_tests {
             "hardened_usvg_options should still allow inline raster PNG data URIs"
         );
     }
+}
+
+/// Vector outline drawing command extracted from a 32-bit OpenType glyph ID (including Beyond 64K).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlyphOutlineCommand {
+    /// Move current point to `(x, y)` in font-scaled points (`y` upward).
+    MoveTo(f32, f32),
+    /// Straight line segment to `(x, y)`.
+    LineTo(f32, f32),
+    /// Quadratic Bézier curve with control `(cx0, cy0)` and end `(x, y)`.
+    QuadTo(f32, f32, f32, f32),
+    /// Cubic Bézier curve with controls `(cx0, cy0)`, `(cx1, cy1)` and end `(x, y)`.
+    CurveTo(f32, f32, f32, f32, f32, f32),
+    /// Close the current contour.
+    Close,
+}
+
+/// Summary of OpenType tables, modern font formats, CJK vertical/punctuation layout features,
+/// and Beyond 64K glyph-count support detected in a font face.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct FontFormatCapabilities {
+    /// TrueType quadratic outlines (`glyf` + `loca`).
+    pub has_glyf: bool,
+    /// Compact Font Format v1 cubic outlines (`CFF `).
+    pub has_cff: bool,
+    /// Compact Font Format v2 variable/Beyond-64K cubic outlines (`CFF2`).
+    pub has_cff2: bool,
+    /// OpenType `COLR` v0 (or v1 superset) color glyphs.
+    pub has_colr_v0: bool,
+    /// OpenType `COLR` v1 vector gradients/compositing color glyphs.
+    pub has_colr_v1: bool,
+    /// OpenType `SVG ` color glyphs.
+    pub has_svg: bool,
+    /// Apple `sbix` bitmap color glyphs.
+    pub has_sbix: bool,
+    /// Google `CBDT`/`CBLC` bitmap color glyphs.
+    pub has_cbdt: bool,
+    /// OpenType Variable Font (`fvar`).
+    pub is_variable: bool,
+    /// OpenType `avar` version 2.0 multi-axis mapping table.
+    pub has_avar2: bool,
+    /// Vertical metrics variations (`VVAR`).
+    pub has_vvar: bool,
+    /// Vertical header (`vhea`), vertical metrics (`vmtx`), and CFF vertical origins (`VORG`).
+    pub has_vhea: bool,
+    /// Vertical metrics table (`vmtx`).
+    pub has_vmtx: bool,
+    /// Vertical origin table (`VORG`).
+    pub has_vorg: bool,
+    /// OpenType `vert` vertical alternate substitution.
+    pub has_vert: bool,
+    /// OpenType `vrt2` vertical alternate & rotation substitution.
+    pub has_vrt2: bool,
+    /// OpenType `vhal` vertical alternate half-width metrics.
+    pub has_vhal: bool,
+    /// OpenType `vpal` vertical proportional alternate metrics.
+    pub has_vpal: bool,
+    /// OpenType `vkrn` vertical pair kerning.
+    pub has_vkrn: bool,
+    /// OpenType `vchw` vertical contextual half-width spacing.
+    pub has_vchw: bool,
+    /// OpenType `vkna` vertical kana alternates.
+    pub has_vkna: bool,
+    /// OpenType `halt` horizontal alternate half-width metrics.
+    pub has_halt: bool,
+    /// OpenType `palt` horizontal proportional alternate metrics.
+    pub has_palt: bool,
+    /// OpenType `chws` horizontal contextual half-width spacing.
+    pub has_chws: bool,
+    /// OpenType `kern` horizontal pair kerning.
+    pub has_kern: bool,
+    /// OpenType `ruby` ruby notation forms.
+    pub has_ruby: bool,
+    /// Total glyph count resolved across `maxp`, `CFF2` 32-bit CharStrings INDEX, and Beyond-64K `loca`.
+    pub num_glyphs: u32,
+    /// `true` when the face declares more than 65,535 glyphs (ISO/IEC 14496-22:2026 Beyond 64K).
+    pub is_beyond_64k: bool,
+}
+
+/// Inspect OpenType format capabilities directly from raw TTF/OTF/TTC/OTC/WOFF/WOFF2 bytes.
+pub fn inspect_font_capabilities(data: &[u8], face_index: u32) -> Option<FontFormatCapabilities> {
+    let decoded_owned;
+    let raw = if data.starts_with(b"wOFF") || data.starts_with(b"wOF2") {
+        decoded_owned = decode_font_container(data.to_vec()).ok()?;
+        decoded_owned.as_slice()
+    } else {
+        data
+    };
+    let font_ref = FontRef::from_index(raw, face_index).ok()?;
+    let has_tag = |tag: &[u8; 4]| font_ref.data_for_tag(skrifa::Tag::new(tag)).is_some();
+
+    let mut caps = FontFormatCapabilities {
+        has_glyf: has_tag(b"glyf"),
+        has_cff: has_tag(b"CFF "),
+        has_cff2: has_tag(b"CFF2"),
+        has_svg: has_tag(b"SVG "),
+        has_sbix: has_tag(b"sbix"),
+        has_cbdt: has_tag(b"CBDT") && has_tag(b"CBLC"),
+        is_variable: has_tag(b"fvar"),
+        has_vvar: has_tag(b"VVAR"),
+        has_vhea: has_tag(b"vhea"),
+        has_vmtx: has_tag(b"vmtx"),
+        has_vorg: has_tag(b"VORG"),
+        ..Default::default()
+    };
+
+    if let Some(colr) = font_ref.data_for_tag(skrifa::Tag::new(b"COLR")) {
+        let bytes = colr.as_bytes();
+        if bytes.len() >= 2 {
+            let ver = u16::from_be_bytes([bytes[0], bytes[1]]);
+            caps.has_colr_v0 = true;
+            caps.has_colr_v1 = ver >= 1;
+        }
+    }
+    if let Some(avar) = font_ref.data_for_tag(skrifa::Tag::new(b"avar")) {
+        let bytes = avar.as_bytes();
+        if bytes.len() >= 2 {
+            let major = u16::from_be_bytes([bytes[0], bytes[1]]);
+            caps.has_avar2 = major >= 2;
+        }
+    }
+
+    let mut num_glyphs = font_ref
+        .maxp()
+        .ok()
+        .map(|m| u32::from(m.num_glyphs()))
+        .unwrap_or(0);
+    if let Ok(head) = font_ref.head()
+        && head.index_to_loc_format() == 1
+        && let Some(loca) = font_ref.data_for_tag(skrifa::Tag::new(b"loca"))
+    {
+        let entries = loca.as_bytes().len() / 4;
+        if entries > 1 {
+            num_glyphs = num_glyphs.max((entries - 1) as u32);
+        }
+    }
+    if let Some(cff2) = font_ref.data_for_tag(skrifa::Tag::new(b"CFF2"))
+        && let Some(cff2_count) = parse_cff2_charstrings_count(cff2.as_bytes())
+    {
+        num_glyphs = num_glyphs.max(cff2_count);
+    }
+    caps.num_glyphs = num_glyphs;
+    caps.is_beyond_64k = num_glyphs > u32::from(u16::MAX);
+
+    let mut record_tag = |t: [u8; 4]| match &t {
+        b"vert" => caps.has_vert = true,
+        b"vrt2" => caps.has_vrt2 = true,
+        b"vhal" => caps.has_vhal = true,
+        b"vpal" => caps.has_vpal = true,
+        b"vkrn" => caps.has_vkrn = true,
+        b"vchw" => caps.has_vchw = true,
+        b"vkna" => caps.has_vkna = true,
+        b"halt" => caps.has_halt = true,
+        b"palt" => caps.has_palt = true,
+        b"chws" => caps.has_chws = true,
+        b"kern" => caps.has_kern = true,
+        b"ruby" => caps.has_ruby = true,
+        _ => {}
+    };
+    if let Ok(gsub) = font_ref.gsub()
+        && let Ok(fl) = gsub.feature_list()
+    {
+        for rec in fl.feature_records() {
+            record_tag(rec.feature_tag().into_bytes());
+        }
+    }
+    if let Ok(gpos) = font_ref.gpos()
+        && let Ok(fl) = gpos.feature_list()
+    {
+        for rec in fl.feature_records() {
+            record_tag(rec.feature_tag().into_bytes());
+        }
+    }
+    if has_tag(b"kern") {
+        caps.has_kern = true;
+    }
+
+    Some(caps)
+}
+
+/// Parse the 32-bit glyph count from a `CFF2` table's `CharStrings` INDEX (supporting Beyond 64K).
+fn parse_cff2_charstrings_count(cff2: &[u8]) -> Option<u32> {
+    if cff2.len() < 5 || cff2[0] != 2 {
+        return None;
+    }
+    let header_size = usize::from(cff2[2]);
+    let top_dict_len = usize::from(u16::from_be_bytes([cff2[3], cff2[4]]));
+    let dict_end = header_size.checked_add(top_dict_len)?;
+    let top_dict = cff2.get(header_size..dict_end)?;
+
+    // Decode CFF2 Top DICT integer operands looking for operator 17 (CharStrings offset).
+    let mut i = 0usize;
+    let mut last_int: Option<i32> = None;
+    let mut charstrings_off: Option<usize> = None;
+    while i < top_dict.len() {
+        let b0 = top_dict[i];
+        match b0 {
+            0..=21 => {
+                if b0 == 12 {
+                    i += 2;
+                    last_int = None;
+                } else {
+                    if b0 == 17 {
+                        charstrings_off = last_int.and_then(|v| usize::try_from(v).ok());
+                        break;
+                    }
+                    i += 1;
+                    last_int = None;
+                }
+            }
+            28 => {
+                if i + 2 >= top_dict.len() {
+                    break;
+                }
+                last_int = Some(i32::from(i16::from_be_bytes([
+                    top_dict[i + 1],
+                    top_dict[i + 2],
+                ])));
+                i += 3;
+            }
+            29 => {
+                if i + 4 >= top_dict.len() {
+                    break;
+                }
+                last_int = Some(i32::from_be_bytes([
+                    top_dict[i + 1],
+                    top_dict[i + 2],
+                    top_dict[i + 3],
+                    top_dict[i + 4],
+                ]));
+                i += 5;
+            }
+            30 => {
+                i += 1;
+                while i < top_dict.len() {
+                    let nib = top_dict[i];
+                    i += 1;
+                    if (nib & 0x0F) == 0x0F || (nib >> 4) == 0x0F {
+                        break;
+                    }
+                }
+                last_int = None;
+            }
+            32..=246 => {
+                last_int = Some(i32::from(b0) - 139);
+                i += 1;
+            }
+            247..=250 => {
+                if i + 1 >= top_dict.len() {
+                    break;
+                }
+                last_int = Some((i32::from(b0) - 247) * 256 + i32::from(top_dict[i + 1]) + 108);
+                i += 2;
+            }
+            251..=254 => {
+                if i + 1 >= top_dict.len() {
+                    break;
+                }
+                last_int = Some(-(i32::from(b0) - 251) * 256 - i32::from(top_dict[i + 1]) - 108);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let off = charstrings_off?;
+    let count_bytes = cff2.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([
+        count_bytes[0],
+        count_bytes[1],
+        count_bytes[2],
+        count_bytes[3],
+    ]))
 }
 
 #[cfg(test)]

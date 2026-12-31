@@ -334,6 +334,8 @@ pub enum TextSpacingTrim {
     SpaceFirst,
     /// Always trim line-start opening brackets and consecutive punctuation (`trim-start`).
     TrimStart,
+    /// Trim all fullwidth CJK punctuation using half-width OpenType metrics `halt`/`vhal` (`trim-all`).
+    TrimAll,
 }
 
 /// CSS Text 4 `text-autospace` policy for automatic CJK-Latin / CJK-numeric spacing.
@@ -601,14 +603,28 @@ pub enum BreakValue {
     Auto,
     /// Force break to next page (`page` / `always`).
     Page,
-    /// Force break to right/recto page (`right`).
+    /// Force break to physical right page (`right`).
     Right,
-    /// Force break to left/verso page (`left`).
+    /// Force break to physical left page (`left`).
     Left,
+    /// Force break to recto (opening/odd) page (`recto` — right in LTR, left in RTL vertical-rl).
+    Recto,
+    /// Force break to verso (back/even) page (`verso` — left in LTR, right in RTL vertical-rl).
+    Verso,
     /// Force break to next column (`column`).
     Column,
     /// Avoid breaking at this boundary (`avoid`).
     Avoid,
+}
+
+impl BreakValue {
+    /// Return `true` if this break value forces a page boundary (including side/parity breaks).
+    pub const fn forces_page_break(self) -> bool {
+        matches!(
+            self,
+            Self::Page | Self::Right | Self::Left | Self::Recto | Self::Verso
+        )
+    }
 }
 
 /// Fragmentation break control for `break-inside`.
@@ -1591,6 +1607,35 @@ impl ComputedStyle {
             .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
     }
 
+    /// Return the resolved JLREQ §3.1.5 paragraph-start opening bracket alignment mode
+    /// (`-sorane-paragraph-start-bracket: auto | flush | half-width | full-width`, inherited).
+    pub fn paragraph_start_bracket(&self) -> ParagraphStartBracket {
+        self.custom_properties
+            .get("--sorane-paragraph-start-bracket")
+            .and_then(|s| ParagraphStartBracket::parse_css(s))
+            .unwrap_or(ParagraphStartBracket::Auto)
+    }
+
+    /// Return the JLREQ §4.1.6 heading N-line gyodori allocation (`-sorane-gyodori: <integer>`,
+    /// clamped to `1..=16`, non-inherited).
+    pub fn gyodori(&self) -> Option<u8> {
+        self.custom_properties
+            .get("--sorane-gyodori")
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|&n| n >= 1)
+            .map(|n| n.min(16))
+    }
+
+    /// Return the JLREQ §4.1.7 jidori fixed-character-width justification target
+    /// (`-sorane-jidori: <integer>`, clamped to `2..=64`, non-inherited).
+    pub fn jidori(&self) -> Option<u16> {
+        self.custom_properties
+            .get("--sorane-jidori")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&n| n >= 2)
+            .map(|n| n.min(64))
+    }
+
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
         if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
@@ -1647,6 +1692,8 @@ impl ComputedStyle {
                             | "--sorane-vertical-align"
                             | "--sorane-aspect-ratio"
                             | "--sorane-content-raw"
+                            | "--sorane-gyodori"
+                            | "--sorane-jidori"
                     )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -1859,6 +1906,44 @@ impl BlendMode {
     /// Return `true` when this is the default `Normal` blend mode.
     pub fn is_normal(self) -> bool {
         self == Self::Normal
+    }
+}
+
+/// JLREQ §3.1.5 paragraph-start opening bracket treatment (`-sorane-paragraph-start-bracket`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ParagraphStartBracket {
+    /// Follow standard `text-indent` + `text-spacing-trim` rules (`auto`).
+    #[default]
+    Auto,
+    /// Suppress first-line indent and half-width-trim the leading opening bracket so its ink
+    /// aligns flush with the start edge (天付き / `flush`, common for Japanese dialogue lines).
+    Flush,
+    /// Keep `text-indent` and half-width-trim the leading opening bracket (1字下げ半角起こし / `half-width`).
+    HalfWidth,
+    /// Keep `text-indent` and preserve full-width leading blank on the opening bracket (1字下げ全角取り / `full-width`).
+    FullWidth,
+}
+
+impl ParagraphStartBracket {
+    /// Parse a CSS `-sorane-paragraph-start-bracket` keyword.
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "flush" | "ten-tsuki" => Some(Self::Flush),
+            "half-width" | "half" => Some(Self::HalfWidth),
+            "full-width" | "full" => Some(Self::FullWidth),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Flush => "flush",
+            Self::HalfWidth => "half-width",
+            Self::FullWidth => "full-width",
+        }
     }
 }
 

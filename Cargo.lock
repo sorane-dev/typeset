@@ -682,6 +682,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "harfrust"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1973,6 +1986,7 @@ version = "1.4.0"
 dependencies = [
  "base64 0.23.1",
  "cssparser",
+ "harfrust",
  "hayro",
  "html5ever",
  "icu_segmenter",
@@ -1980,7 +1994,6 @@ dependencies = [
  "krilla-svg",
  "markup5ever",
  "miniz_oxide 0.9.1",
- "rustybuzz",
  "serde",
  "serde_json",
  "skrifa 0.42.1",

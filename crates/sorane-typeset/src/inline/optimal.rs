@@ -58,13 +58,17 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
     max_w: f32,
     first_max_w: f32,
     indent: f32,
+    first_start_bracket_trim: Option<bool>,
     opts: InlineLayoutOptions,
     policy: HorizontalTextPolicy,
     segmenter: &LineSegmenterBorrowed<'_>,
     session: &mut crate::font::ShapingSession<'_>,
 ) -> Option<Vec<ShapedLine>> {
     let fonts = session.bundle();
-    if spans.iter().any(|s| s.preserve_whitespace) {
+    if spans
+        .iter()
+        .any(|s| s.preserve_whitespace || s.inline_warichu.is_some())
+    {
         return None;
     }
 
@@ -421,10 +425,16 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
     let mut lines: Vec<ShapedLine> = Vec::with_capacity(solved.len());
     for (line_idx, sl) in solved.iter().enumerate() {
         let limit = if line_idx == 0 { first_max_w } else { max_w };
+        let start_bracket_trim = if line_idx == 0 {
+            first_start_bracket_trim
+        } else {
+            None
+        };
         let mut pending = PendingLine::new(
             policy.line_break == LineBreak::Strict,
             policy.spacing_trim,
             policy.autospace,
+            start_bracket_trim,
             limit,
         );
         for u_opt in item_units[sl.start..sl.end].iter_mut() {
@@ -521,10 +531,23 @@ fn compute_cjk_boundary_glue(
     {
         return BreakItem::glue(0.25 * em, 0.125 * em, 0.125 * em, GlueTier::Autospace);
     }
-    if policy.spacing_trim != TextSpacingTrim::SpaceAll
-        && vertical_yakumono_kerning_em(prev_ch, next_ch) < 0.0
-    {
-        return BreakItem::glue(0.0, 0.25 * em, 0.0, GlueTier::Punctuation);
+    if policy.spacing_trim != TextSpacingTrim::SpaceAll {
+        let div_em = crate::ja::jlreq_divided_punct_after_em(prev_ch, next_ch);
+        if div_em > 0.0 {
+            return BreakItem::glue(div_em * em, 0.25 * em, 0.5 * em, GlueTier::Punctuation);
+        }
+        if vertical_yakumono_kerning_em(prev_ch, next_ch) < 0.0 {
+            return BreakItem::glue(0.0, 0.25 * em, 0.0, GlueTier::Punctuation);
+        }
+        let (sa, sb) = crate::ja::jlreq_interior_shrink_em(prev_ch, next_ch);
+        if sa + sb > 0.0 {
+            return BreakItem::glue(
+                0.0,
+                0.25 * em,
+                (sa + sb).min(0.5) * em,
+                GlueTier::Punctuation,
+            );
+        }
     }
     // JLREQ §3.8 Tier 4: solid CJK inter-character gap (never shrinks, gentle stretch only).
     BreakItem::glue(0.0, 0.15 * em, 0.0, GlueTier::Ideograph)

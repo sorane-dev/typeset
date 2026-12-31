@@ -22,7 +22,10 @@ fn parse_page_length_pt(val: &str, fs: f32, root_fs: f32) -> Option<f32> {
 
 use super::{
     cascade::{extract_border_style_token, extract_color_token, parse_border_width_pt},
-    types::{BorderStyle, PhysicalEdges, TextAlign, VerticalAlign},
+    types::{
+        BorderStyle, PhysicalEdges, TextAlign, TextCombineUpright, TextOrientation, VerticalAlign,
+        WritingMode,
+    },
 };
 
 /// Resolved border stroke on a single edge of a `@page` margin box.
@@ -51,6 +54,12 @@ pub struct MarginBoxDecorations {
     pub text_align: Option<TextAlign>,
     /// Optional explicit vertical alignment within the margin box slot.
     pub vertical_align: Option<VerticalAlign>,
+    /// Optional explicit writing mode (`writing-mode: horizontal-tb | vertical-rl | vertical-lr`).
+    pub writing_mode: Option<WritingMode>,
+    /// Optional explicit text orientation (`text-orientation: mixed | upright | sideways`).
+    pub text_orientation: Option<TextOrientation>,
+    /// Optional explicit tate-chu-yoko policy (`text-combine-upright: none | all | digits [N]`).
+    pub text_combine_upright: Option<TextCombineUpright>,
     /// Physical padding in points (`pt`).
     pub padding_pt: PhysicalEdges<f32>,
     /// Optional top border stroke.
@@ -71,6 +80,9 @@ impl Default for MarginBoxDecorations {
             letter_spacing_pt: None,
             text_align: None,
             vertical_align: None,
+            writing_mode: None,
+            text_orientation: None,
+            text_combine_upright: None,
             padding_pt: PhysicalEdges {
                 top: 0.0,
                 right: 0.0,
@@ -776,6 +788,36 @@ impl PageMasterSet {
                             "baseline" => entry.vertical_align = Some(VerticalAlign::Baseline),
                             _ => {}
                         },
+                        "writing-mode" => match trimmed.to_ascii_lowercase().as_str() {
+                            "horizontal-tb" => entry.writing_mode = Some(WritingMode::HorizontalTb),
+                            "vertical-rl" => entry.writing_mode = Some(WritingMode::VerticalRl),
+                            "vertical-lr" => entry.writing_mode = Some(WritingMode::VerticalLr),
+                            _ => {}
+                        },
+                        "text-orientation" => match trimmed.to_ascii_lowercase().as_str() {
+                            "mixed" => entry.text_orientation = Some(TextOrientation::Mixed),
+                            "upright" => entry.text_orientation = Some(TextOrientation::Upright),
+                            "sideways" | "sideways-right" => {
+                                entry.text_orientation = Some(TextOrientation::Sideways);
+                            }
+                            _ => {}
+                        },
+                        "text-combine-upright" => {
+                            let lower = trimmed.to_ascii_lowercase();
+                            if lower == "all" {
+                                entry.text_combine_upright = Some(TextCombineUpright::All);
+                            } else if lower == "none" {
+                                entry.text_combine_upright = Some(TextCombineUpright::None);
+                            } else if let Some(rest) = lower.strip_prefix("digits") {
+                                let n = rest
+                                    .trim()
+                                    .parse::<u8>()
+                                    .ok()
+                                    .map(|v| v.clamp(2, 4))
+                                    .unwrap_or(2);
+                                entry.text_combine_upright = Some(TextCombineUpright::Digits(n));
+                            }
+                        }
                         "padding" => {
                             if let Some([t, r, b, l]) = parse_box_shorthand_4(trimmed) {
                                 entry.padding_pt = PhysicalEdges {
