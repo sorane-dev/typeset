@@ -2,6 +2,14 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-31
+
+### Added
+- **Mermaid v13 Direct Markdown Typesetting (`sorane-mark` 1.3)**:
+  - Upgraded the `cli` Markdown pipeline dependency from `sorane-mark` `1.2` to `1.3`, bringing full Mermaid v13 support (all 34 diagram types including `json` / `yaml` data diagrams, `c4-beta`, embedded diagrams, `swimlane`, `layout: grid`, and `$$...$$` math labels) with statically resolved SVG colors directly into PDF and EPUB CLI rendering.
+- **Compact `VariantGroups` Packing in Glyph Catalog Engine (PR #32)**:
+  - Added compact 1-, 2-, and 3-column packing for `VariantGroups` in the streaming glyph catalog and variant-group specimen engine.
+
 ## [1.4.0] - 2026-12-31
 
 ### Added
