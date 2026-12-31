@@ -8,8 +8,9 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::{NonZeroU16, NonZeroU32},
+    sync::Arc,
 };
 
 mod pdfx4;
@@ -315,32 +316,54 @@ impl PdfMetadata {
     /// Extract fallback PDF metadata from standard HTML `<meta>` tags
     /// (`author`, `description`/`subject`, `keywords`, `generator`, `document-id`/`doc-id`).
     pub fn from_dom(dom: &crate::dom::Dom) -> Self {
+        const MAX_META_ITEMS: usize = 64;
+        const MAX_META_STRING_BYTES: usize = 4096;
+        let clamp_str = |s: &str| -> String {
+            if s.len() <= MAX_META_STRING_BYTES {
+                s.to_owned()
+            } else {
+                let mut end = MAX_META_STRING_BYTES;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_owned()
+            }
+        };
+
         let mut authors = Vec::new();
         for raw in dom.meta_contents("author") {
             for part in raw.split([';', '\n']) {
+                if authors.len() >= MAX_META_ITEMS {
+                    break;
+                }
                 let t = part.trim();
                 if !t.is_empty() && !authors.iter().any(|a| a == t) {
-                    authors.push(t.to_owned());
+                    authors.push(clamp_str(t));
                 }
             }
         }
         let subject = dom
             .meta_content("description")
-            .or_else(|| dom.meta_content("subject"));
+            .or_else(|| dom.meta_content("subject"))
+            .map(|s| clamp_str(&s));
         let mut keywords = Vec::new();
         for raw in dom.meta_contents("keywords") {
             for part in raw.split([',', ';', '\n']) {
+                if keywords.len() >= MAX_META_ITEMS {
+                    break;
+                }
                 let t = part.trim();
                 if !t.is_empty() && !keywords.iter().any(|k| k == t) {
-                    keywords.push(t.to_owned());
+                    keywords.push(clamp_str(t));
                 }
             }
         }
-        let creator = dom.meta_content("generator");
+        let creator = dom.meta_content("generator").map(|s| clamp_str(&s));
         let document_id = dom
             .meta_content("document-id")
             .or_else(|| dom.meta_content("doc-id"))
-            .or_else(|| dom.meta_content("dcterms.identifier"));
+            .or_else(|| dom.meta_content("dcterms.identifier"))
+            .map(|s| clamp_str(&s));
         Self {
             authors,
             subject,
@@ -892,9 +915,14 @@ fn to_krilla_fill(c: &PaintColor, ctx: ColorRenderContext) -> Fill {
 }
 
 fn to_krilla_stroke(c: &PaintColor, width_pt: f32, ctx: ColorRenderContext) -> Stroke {
+    let width = if width_pt.is_finite() {
+        width_pt.clamp(0.1, 1000.0)
+    } else {
+        0.1
+    };
     Stroke {
         paint: to_krilla_color(c, ctx).into(),
-        width: width_pt.max(0.1),
+        width,
         opacity: NormalizedF32::new(f32::from(c.alpha()) / 255.0).unwrap_or(NormalizedF32::ONE),
         ..Default::default()
     }
@@ -932,7 +960,7 @@ fn wrap_ident_with_lang(ident: Identifier, lang: Option<&str>, target: &mut TagG
 fn make_tag_group(tag: &SemanticTag, item: &DrawItem, is_ua1: bool) -> TagGroup {
     match tag {
         SemanticTag::Heading(level) => {
-            let lvl = NonZeroU16::new(u16::from((*level).clamp(1, 6))).unwrap();
+            let lvl = NonZeroU16::new(u16::from((*level).clamp(1, 6))).unwrap_or(NonZeroU16::MIN);
             let title = match item {
                 DrawItem::TextRun { text, .. } if !text.trim().is_empty() => {
                     Some(text.trim().to_owned())
@@ -1181,7 +1209,14 @@ fn build_krilla_glyphs(
 
     glyphs
         .iter()
-        .filter(|g| !skip_notdef || g.glyph_id != 0)
+        .filter(|g| {
+            (!skip_notdef || g.glyph_id != 0)
+                && g.glyph_id <= u32::from(u16::MAX)
+                && g.x_advance_pt.is_finite()
+                && g.y_advance_pt.is_finite()
+                && g.x_offset_pt.is_finite()
+                && g.y_offset_pt.is_finite()
+        })
         .map(|g| {
             let start = (g.cluster as usize).min(text_len);
             let end = match clusters.binary_search(&start) {
@@ -1665,6 +1700,68 @@ fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetEr
 type VarFontCacheKey = (usize, Vec<([u8; 4], i32)>);
 type VarFontCache = BTreeMap<VarFontCacheKey, Font>;
 
+/// Maximum distinct variable font instances cached/embedded per PDF document.
+const MAX_VAR_FONT_INSTANCES: usize = 64;
+/// Maximum PDF page dimension in points (ISO 32000-1 default user-space ceiling = 200 in).
+const MAX_PDF_PAGE_DIM_PT: f32 = 14_400.0;
+/// Maximum PDF graphics-state clipping nesting depth.
+const MAX_PDF_CLIP_DEPTH: usize = 64;
+/// Maximum CMYK ICC profile size accepted for PDF/X-4 or CMYK PDF/A (16 MiB).
+const MAX_ICC_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of embedded PDF attachments per document.
+const MAX_PDF_ATTACHMENTS: usize = 64;
+/// Maximum size per embedded PDF attachment (16 MiB).
+const MAX_PDF_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative bytes across all embedded PDF attachments (64 MiB).
+const MAX_TOTAL_PDF_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
+fn validate_cmyk_icc_profile(bytes: &[u8]) -> Result<(), TypesetError> {
+    if bytes.len() < 128 || bytes.len() > MAX_ICC_PROFILE_BYTES {
+        return Err(TypesetError::PdfEncode(
+            "invalid CMYK ICC profile length".to_owned(),
+        ));
+    }
+    if &bytes[16..20] != b"CMYK" || &bytes[36..40] != b"acsp" {
+        return Err(TypesetError::PdfEncode(
+            "invalid CMYK ICC profile header signature".to_owned(),
+        ));
+    }
+    let declared_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if declared_len != bytes.len() {
+        return Err(TypesetError::PdfEncode(
+            "CMYK ICC profile declared header size does not match byte length".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_attachment_filename(name: &str) -> Result<(), TypesetError> {
+    if name.is_empty() || name.len() > 255 {
+        return Err(TypesetError::PdfEncode(
+            "embedded PDF attachment name must be 1..=255 bytes".to_owned(),
+        ));
+    }
+    if name.starts_with('.') || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err(TypesetError::PdfEncode(format!(
+            "disallowed path characters in PDF attachment name {name:?}"
+        )));
+    }
+    for ch in name.chars() {
+        let cp = ch as u32;
+        if cp < 0x20
+            || cp == 0x7F
+            || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || (0x202A..=0x202E).contains(&cp)
+            || (0x2066..=0x2069).contains(&cp)
+        {
+            return Err(TypesetError::PdfEncode(format!(
+                "disallowed control or BiDi character in PDF attachment name {name:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_krilla_font(
     font_id: usize,
     variations: &[FontVariation],
@@ -1678,11 +1775,14 @@ fn resolve_krilla_font(
     }
     let key_coords: Vec<([u8; 4], i32)> = variations
         .iter()
-        .map(|v| (v.tag, (v.value * 65536.0).round() as i32))
+        .map(|v| (v.tag, (v.value * 16.0).round() as i32))
         .collect();
     let cache_key = (font_id, key_coords);
     if let Some(cached) = var_font_cache.get(&cache_key) {
         return Some(cached.clone());
+    }
+    if var_font_cache.len() >= MAX_VAR_FONT_INSTANCES {
+        return Some(base.clone());
     }
     let face = fonts.faces().get(font_id)?;
     let krilla_coords: Vec<(FontTag, f32)> = variations
@@ -1690,7 +1790,7 @@ fn resolve_krilla_font(
         .map(|v| (FontTag::new(&v.tag), v.value))
         .collect();
     let inst = Font::new_variable(
-        face.data.as_ref().clone().into(),
+        Arc::clone(&face.data).into(),
         face.face_index,
         &krilla_coords,
     )
@@ -1812,13 +1912,16 @@ pub fn render_pdf_with_prepress(
     let effective_links = options.enable_links && !is_pdfx4;
     let effective_tagged = options.tagged || is_ua1;
     let configuration = build_configuration(options.standard)?;
-    let cmyk_profile = match options.cmyk_profile {
-        Some(ref bytes) => Some(
-            ICCProfile::<4>::new(bytes)
-                .ok_or_else(|| TypesetError::PdfEncode("invalid CMYK ICC profile".to_owned()))?,
-        ),
-        None => None,
-    };
+    let cmyk_profile =
+        match options.cmyk_profile {
+            Some(ref bytes) => {
+                validate_cmyk_icc_profile(bytes)?;
+                Some(ICCProfile::<4>::new(bytes).ok_or_else(|| {
+                    TypesetError::PdfEncode("invalid CMYK ICC profile".to_owned())
+                })?)
+            }
+            None => None,
+        };
 
     let settings = SerializeSettings {
         enable_tagging: effective_tagged,
@@ -1912,12 +2015,25 @@ pub fn render_pdf_with_prepress(
     doc.set_metadata(meta);
 
     let deterministic_mod_date = DateTime::new(2026).month(1).day(1);
+    if metadata.attachments.len() > MAX_PDF_ATTACHMENTS {
+        return Err(TypesetError::PdfEncode(format!(
+            "embedded PDF attachments exceed limit of {MAX_PDF_ATTACHMENTS}"
+        )));
+    }
+    let mut total_attachment_bytes = 0usize;
     for att in &metadata.attachments {
         let name = att.name.trim();
-        if name.is_empty() {
-            return Err(TypesetError::PdfEncode(
-                "embedded PDF attachment name must not be empty".to_owned(),
-            ));
+        validate_attachment_filename(name)?;
+        if att.bytes.len() > MAX_PDF_ATTACHMENT_BYTES {
+            return Err(TypesetError::PdfEncode(format!(
+                "embedded PDF attachment {name:?} exceeds {MAX_PDF_ATTACHMENT_BYTES} byte limit"
+            )));
+        }
+        total_attachment_bytes = total_attachment_bytes.saturating_add(att.bytes.len());
+        if total_attachment_bytes > MAX_TOTAL_PDF_ATTACHMENT_BYTES {
+            return Err(TypesetError::PdfEncode(format!(
+                "cumulative PDF attachment size exceeds {MAX_TOTAL_PDF_ATTACHMENT_BYTES} byte limit"
+            )));
         }
         let mime = MimeType::new(att.mime_type.trim()).ok_or_else(|| {
             TypesetError::PdfEncode(format!(
@@ -1950,22 +2066,19 @@ pub fn render_pdf_with_prepress(
     }
 
     let mut krilla_fonts: Vec<Font> = Vec::with_capacity(fonts.faces().len());
-    let mut seen_fonts: Vec<(&[u8], u32, Font)> = Vec::new();
+    let mut seen_fonts: HashMap<(usize, u32), Font> = HashMap::new();
     for f in fonts.faces() {
-        let data_slice = f.data.as_slice();
-        if let Some((_, _, existing)) = seen_fonts
-            .iter()
-            .find(|(bytes, idx, _)| *idx == f.face_index && *bytes == data_slice)
-        {
+        let key = (Arc::as_ptr(&f.data) as usize, f.face_index);
+        if let Some(existing) = seen_fonts.get(&key) {
             krilla_fonts.push(existing.clone());
             continue;
         }
-        let Some(font) = Font::new(f.data.as_ref().clone().into(), f.face_index) else {
+        let Some(font) = Font::new(Arc::clone(&f.data).into(), f.face_index) else {
             return Err(TypesetError::FontLoad(
                 "failed to register one or more font faces with krilla".to_owned(),
             ));
         };
-        seen_fonts.push((data_slice, f.face_index, font.clone()));
+        seen_fonts.insert(key, font.clone());
         krilla_fonts.push(font);
     }
     let mut var_font_cache: VarFontCache = BTreeMap::new();
@@ -2023,12 +2136,34 @@ pub fn render_pdf_with_prepress(
     for (page_idx, page_frag) in tree.pages.iter().enumerate() {
         let trim_w = page_frag.size.width_pt;
         let trim_h = page_frag.size.height_pt;
-        let bleed = page_frag.bleed_pt.max(0.0);
+        let bleed = if page_frag.bleed_pt.is_finite() {
+            page_frag.bleed_pt.clamp(0.0, 288.0)
+        } else {
+            0.0
+        };
         let (eff_marks, eff_mark_style) = effective_page_marks(page_frag, prepress);
         let has_marks = eff_marks.any() || prepress.color_bars || prepress.page_info;
-        let offset = page_offsets[page_idx];
+        let offset = if page_offsets[page_idx].is_finite() {
+            page_offsets[page_idx].clamp(0.0, 320.0)
+        } else {
+            0.0
+        };
         let media_w = trim_w + 2.0 * offset;
         let media_h = trim_h + 2.0 * offset;
+        if !trim_w.is_finite()
+            || !trim_h.is_finite()
+            || !media_w.is_finite()
+            || !media_h.is_finite()
+            || media_w <= 0.0
+            || media_h <= 0.0
+            || media_w > MAX_PDF_PAGE_DIM_PT
+            || media_h > MAX_PDF_PAGE_DIM_PT
+        {
+            return Err(TypesetError::PdfEncode(format!(
+                "invalid PDF page dimensions ({media_w}x{media_h} pt) on page {}",
+                page_idx + 1
+            )));
+        }
 
         let Some(mut page_settings) = PageSettings::from_wh(media_w, media_h) else {
             return Err(TypesetError::PdfEncode(format!(
@@ -2070,7 +2205,15 @@ pub fn render_pdf_with_prepress(
             match &tagged.item {
                 DrawItem::ClipPush { rect, radius_pt } => {
                     let mut pushed = false;
-                    if rect.w > 0.0 && rect.h > 0.0 {
+                    if gfx_stack.len() < MAX_PDF_CLIP_DEPTH
+                        && rect.x.is_finite()
+                        && rect.y.is_finite()
+                        && rect.w.is_finite()
+                        && rect.h.is_finite()
+                        && radius_pt.is_finite()
+                        && rect.w > 0.0
+                        && rect.h > 0.0
+                    {
                         let mut pb = PathBuilder::new();
                         push_rounded_rect_path(&mut pb, *rect, *radius_pt);
                         if let Some(path) = pb.finish() {
@@ -2513,7 +2656,7 @@ pub fn render_pdf_with_prepress(
     }
 
     if !tree.outlines.is_empty() {
-        let outline = build_hierarchical_outline(&tree.outlines, &page_offsets);
+        let outline = build_hierarchical_outline(&tree.outlines, &page_offsets, tree.pages.len());
         doc.set_outline(outline);
     } else if is_ua1 && !tree.pages.is_empty() {
         let mut outline = Outline::new();
@@ -3215,13 +3358,24 @@ fn draw_layout_debug_overlay(
     }
 }
 
-fn build_hierarchical_outline(entries: &[OutlineEntry], page_offsets: &[f32]) -> Outline {
+fn build_hierarchical_outline(
+    entries: &[OutlineEntry],
+    page_offsets: &[f32],
+    page_count: usize,
+) -> Outline {
     let mut outline = Outline::new();
     let mut stack: Vec<(u8, OutlineNode)> = Vec::new();
 
     for entry in entries {
+        if entry.page_index >= page_count || !entry.y_pt.is_finite() {
+            continue;
+        }
         let off = page_offsets.get(entry.page_index).copied().unwrap_or(0.0);
-        let dest = XyzDestination::new(entry.page_index, Point::from_xy(off, entry.y_pt + off));
+        let y = entry.y_pt + off;
+        if !off.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let dest = XyzDestination::new(entry.page_index, Point::from_xy(off, y));
         let is_open = entry.open.unwrap_or(entry.level <= 1);
         let node = OutlineNode::new(entry.title.clone(), dest).with_open(is_open);
         while let Some(&(top_level, _)) = stack.last() {

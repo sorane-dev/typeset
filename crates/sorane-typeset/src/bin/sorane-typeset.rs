@@ -7,6 +7,7 @@
 //! without a browser engine.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::{
     collections::BTreeSet,
@@ -311,35 +312,80 @@ fn infer_attachment_mime(name: &str) -> &'static str {
     }
 }
 
-fn parse_attach_arg(spec: &str) -> Result<PdfAttachment, String> {
-    const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
-    let mut parts = spec.splitn(3, ':');
-    let path_str = parts.next().unwrap_or("").trim();
-    if path_str.is_empty() {
-        return Err("--attach requires PATH[:MIME[:DESC]]".to_owned());
-    }
-    let path = Path::new(path_str);
-    let file =
-        fs::File::open(path).map_err(|e| format!("failed to open --attach {path_str:?}: {e}"))?;
+const MAX_CLI_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CLI_TOTAL_CHAPTER_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CLI_FONT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CLI_PROJECT_ENTRIES: usize = 2048;
+const MAX_CLI_ATTACHMENTS: usize = 64;
+const MAX_CLI_TOTAL_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_bytes_cli(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("failed to open {label} {}: {e}", path.display()))?;
     let meta = file
         .metadata()
-        .map_err(|e| format!("failed to stat --attach {path_str:?}: {e}"))?;
+        .map_err(|e| format!("failed to stat {label} {}: {e}", path.display()))?;
     if !meta.is_file() {
-        return Err(format!("--attach {path_str:?} is not a regular file"));
+        return Err(format!("{label} {} is not a regular file", path.display()));
     }
-    if meta.len() > MAX_ATTACHMENT_BYTES {
+    if meta.len() > max_bytes {
         return Err(format!(
-            "--attach {path_str:?} exceeds 16 MiB limit ({} bytes)",
+            "{label} {} exceeds {max_bytes} byte limit ({} bytes)",
+            path.display(),
             meta.len()
         ));
     }
     let mut buf = Vec::new();
-    file.take(MAX_ATTACHMENT_BYTES + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read --attach {path_str:?}: {e}"))?;
-    if buf.len() as u64 > MAX_ATTACHMENT_BYTES {
-        return Err(format!("--attach {path_str:?} exceeds 16 MiB limit"));
+        .map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
     }
+    Ok(buf)
+}
+
+fn read_bounded_string_cli(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let bytes = read_bounded_bytes_cli(path, max_bytes, label)?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("{label} {} is not valid UTF-8: {e}", path.display()))
+}
+
+fn split_attach_spec(spec: &str) -> (&str, Option<&str>, Option<&str>) {
+    // Handle Windows drive letter prefix like `C:\path\file.json:application/json:desc`.
+    let bytes = spec.as_bytes();
+    let search_from = if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2).is_some_and(|&b| b == b'\\' || b == b'/')
+    {
+        2
+    } else {
+        0
+    };
+    let Some(first_colon_rel) = spec[search_from..].find(':') else {
+        return (spec.trim(), None, None);
+    };
+    let first_colon = search_from + first_colon_rel;
+    let path = spec[..first_colon].trim();
+    let rest = &spec[first_colon + 1..];
+    match rest.split_once(':') {
+        Some((mime, desc)) => (path, Some(mime.trim()), Some(desc.trim())),
+        None => (path, Some(rest.trim()), None),
+    }
+}
+
+fn parse_attach_arg(spec: &str) -> Result<PdfAttachment, String> {
+    const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
+    let (path_str, mime_opt, desc_opt) = split_attach_spec(spec);
+    if path_str.is_empty() {
+        return Err("--attach requires PATH[:MIME[:DESC]]".to_owned());
+    }
+    let path = Path::new(path_str);
+    let buf = read_bounded_bytes_cli(path, MAX_ATTACHMENT_BYTES, "--attach")?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -347,17 +393,22 @@ fn parse_attach_arg(spec: &str) -> Result<PdfAttachment, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("--attach path {path_str:?} has no valid UTF-8 filename"))?
         .to_owned();
-    let mime = parts
-        .next()
-        .map(str::trim)
+    if name.len() > 255
+        || name.starts_with('.')
+        || name.contains("..")
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(format!("--attach filename {name:?} is disallowed"));
+    }
+    let mime = mime_opt
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| infer_attachment_mime(&name))
         .to_owned();
-    let desc = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let desc = desc_opt.filter(|s| !s.is_empty()).map(str::to_owned);
     let mut att = PdfAttachment::new(name, mime, buf)
         .with_relationship(PdfAttachmentRelationship::Supplement);
     if let Some(d) = desc {
@@ -758,8 +809,23 @@ where
                 cfg.pdf_metadata = cfg.pdf_metadata.with_document_id(val);
             }
             "--attach" => {
+                if cfg.pdf_metadata.attachments.len() >= MAX_CLI_ATTACHMENTS {
+                    return Err(format!("--attach exceeds {MAX_CLI_ATTACHMENTS} file limit"));
+                }
                 let spec = next_value(&mut args, "--attach")?;
                 let attachment = parse_attach_arg(&spec)?;
+                let cur_total: usize = cfg
+                    .pdf_metadata
+                    .attachments
+                    .iter()
+                    .map(|a| a.bytes.len())
+                    .sum();
+                if cur_total.saturating_add(attachment.bytes.len()) > MAX_CLI_TOTAL_ATTACHMENT_BYTES
+                {
+                    return Err(format!(
+                        "--attach total payload exceeds {MAX_CLI_TOTAL_ATTACHMENT_BYTES} byte limit"
+                    ));
+                }
                 cfg.pdf_metadata = cfg.pdf_metadata.with_attachment(attachment);
             }
             "--cover" => {
@@ -782,6 +848,16 @@ where
 
     if cfg.check && cfg.out != "-" {
         return Err("check does not write PDF; use --layout-report FILE".into());
+    }
+    if cfg.input != "-" && cfg.out != "-" && Path::new(&cfg.input) == Path::new(&cfg.out) {
+        return Err("--out must not overwrite input file".into());
+    }
+    if let Some(ir) = &cfg.dump_ir
+        && (ir == Path::new("-")
+            || (cfg.input != "-" && ir == Path::new(&cfg.input))
+            || (cfg.out != "-" && ir == Path::new(&cfg.out)))
+    {
+        return Err("--dump-ir requires its own output file".into());
     }
     if let Some(report) = &cfg.layout_report
         && (report == Path::new(&cfg.out)
@@ -939,7 +1015,7 @@ fn load_auto_fonts(bundle: &mut FontBundle) {
         for (path, face_index) in *paths {
             let p = Path::new(path);
             if p.is_file()
-                && let Ok(bytes) = fs::read(p)
+                && let Ok(bytes) = read_bounded_bytes_cli(p, MAX_CLI_FONT_BYTES, "auto-font")
                 && bundle.add_font(*role, bytes, *face_index).is_ok()
             {
                 break;
@@ -1000,8 +1076,7 @@ fn load_fonts(cfg: &CliConfig) -> Result<FontBundle, String> {
     let mut bundle = FontBundle::new();
     for entry in &cfg.fonts {
         let (path, face_index) = parse_font_spec(&entry.spec)?;
-        let bytes =
-            fs::read(&path).map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
+        let bytes = read_bounded_bytes_cli(&path, MAX_CLI_FONT_BYTES, "font")?;
         match face_index {
             Some(idx) => {
                 bundle
@@ -1017,8 +1092,7 @@ fn load_fonts(cfg: &CliConfig) -> Result<FontBundle, String> {
     }
     for entry in &cfg.named_fonts {
         let (path, face_index) = parse_font_spec(&entry.spec)?;
-        let bytes =
-            fs::read(&path).map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
+        let bytes = read_bounded_bytes_cli(&path, MAX_CLI_FONT_BYTES, "font")?;
         match face_index {
             Some(idx) => {
                 bundle
@@ -1294,35 +1368,80 @@ fn extract_img_alt_attr(img_tag: &str) -> Option<&str> {
     None
 }
 
+fn find_html_tag_end_cli(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+fn escape_figcaption_alt(raw_alt: &str) -> String {
+    let mut out = String::with_capacity(raw_alt.len());
+    for ch in raw_alt.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Apply Pandoc/VFM `{width=...}` / `{height=...}` image attribute blocks and promote standalone
 /// captioned `<p><img ... alt="..."></p>` paragraphs into `<figure><img><figcaption>...</figcaption></figure>`.
 fn enhance_markdown_figures(html: &str) -> String {
     // Pass 1: apply trailing `{width=...}` / `{height=...}` blocks immediately after `<img ...>`.
     let mut pass1 = String::with_capacity(html.len());
     let mut cursor = 0;
-    while let Some(rel) = html[cursor..].find("<img ") {
-        let img_start = cursor + rel;
-        pass1.push_str(&html[cursor..img_start]);
-        let Some(gt_rel) = html[img_start..].find('>') else {
-            pass1.push_str(&html[img_start..]);
-            cursor = html.len();
-            break;
-        };
-        let img_end = img_start + gt_rel + 1;
-        let img_tag = &html[img_start..img_end];
-        let after = &html[img_end..];
-        if let Some(rest_brace) = after.strip_prefix('{')
-            && let Some(close_rel) = rest_brace.find('}')
-            && let Some(style_str) = parse_image_attr_block(&rest_brace[..close_rel])
-        {
-            pass1.push_str(&inject_style_into_img_tag(img_tag, &style_str));
-            cursor = img_end + 1 + close_rel + 1;
-        } else {
-            pass1.push_str(img_tag);
-            cursor = img_end;
+    while cursor < html.len() {
+        let rest = &html[cursor..];
+        let next_comment = rest.find("<!--");
+        let next_img = rest.find("<img ");
+        match (next_comment, next_img) {
+            (Some(c_rel), Some(i_rel)) if c_rel < i_rel => {
+                let c_start = cursor + c_rel;
+                let end = html[c_start + 4..]
+                    .find("-->")
+                    .map(|p| c_start + 4 + p + 3)
+                    .unwrap_or(html.len());
+                pass1.push_str(&html[cursor..end]);
+                cursor = end;
+            }
+            (_, Some(rel)) => {
+                let img_start = cursor + rel;
+                pass1.push_str(&html[cursor..img_start]);
+                let Some(gt_rel) = find_html_tag_end_cli(&html[img_start + 5..]) else {
+                    pass1.push_str(&html[img_start..]);
+                    break;
+                };
+                let img_end = img_start + 5 + gt_rel + 1;
+                let img_tag = &html[img_start..img_end];
+                let after = &html[img_end..];
+                if let Some(rest_brace) = after.strip_prefix('{')
+                    && let Some(close_rel) = rest_brace.find('}')
+                    && let Some(style_str) = parse_image_attr_block(&rest_brace[..close_rel])
+                {
+                    pass1.push_str(&inject_style_into_img_tag(img_tag, &style_str));
+                    cursor = img_end + 1 + close_rel + 1;
+                } else {
+                    pass1.push_str(img_tag);
+                    cursor = img_end;
+                }
+            }
+            _ => {
+                pass1.push_str(rest);
+                break;
+            }
         }
     }
-    pass1.push_str(&html[cursor..]);
 
     // Pass 2: promote standalone `<p><img ... alt="NONEMPTY"></p>` into `<figure>...</figure>`.
     let mut out = String::with_capacity(pass1.len());
@@ -1340,7 +1459,7 @@ fn enhance_markdown_figures(html: &str) -> String {
         let inner = pass1[inner_start..inner_end].trim();
         let is_single_img = inner.starts_with("<img ")
             && inner.ends_with('>')
-            && inner.find('>').is_some_and(|gt| gt + 1 == inner.len());
+            && find_html_tag_end_cli(&inner[5..]).is_some_and(|gt| 5 + gt + 1 == inner.len());
         if is_single_img
             && let Some(alt) = extract_img_alt_attr(inner)
             && !alt.trim().is_empty()
@@ -1348,7 +1467,7 @@ fn enhance_markdown_figures(html: &str) -> String {
             out.push_str("<figure>");
             out.push_str(inner);
             out.push_str("<figcaption>");
-            out.push_str(alt);
+            out.push_str(&escape_figcaption_alt(alt));
             out.push_str("</figcaption></figure>");
         } else {
             out.push_str(&pass1[p_start..inner_end + 4]);
@@ -1443,8 +1562,7 @@ fn run_webpub_mode(
         .ok_or_else(|| format!("invalid manifest filename: {}", manifest_path.display()))?;
     let canon_manifest = resolve_contained_file_under(&canon_dir, dir, manifest_rel, "manifest")
         .map_err(|e| e.to_string())?;
-    let manifest_text = fs::read_to_string(&canon_manifest)
-        .map_err(|e| format!("failed to read {}: {e}", canon_manifest.display()))?;
+    let manifest_text = read_bounded_string_cli(&canon_manifest, MAX_CLI_TEXT_BYTES, "manifest")?;
     let manifest = parse_webpub_manifest(&manifest_text).map_err(|e| e.to_string())?;
 
     let has_md = manifest
@@ -1547,14 +1665,18 @@ fn run_project_config_mode(
         .ok_or_else(|| format!("invalid config filename: {}", toml_path.display()))?;
     let canon_toml = resolve_contained_file_under(&canon_dir, project_dir, toml_rel, "config")
         .map_err(|e| e.to_string())?;
-    let toml_text = fs::read_to_string(&canon_toml)
-        .map_err(|e| format!("failed to read {}: {e}", canon_toml.display()))?;
+    let toml_text = read_bounded_string_cli(&canon_toml, MAX_CLI_TEXT_BYTES, "config")?;
     let project = ProjectConfig::from_toml(&toml_text).map_err(|e| e.to_string())?;
     let pub_cfg = project
         .publication
         .ok_or_else(|| "sorane-mark.toml is missing [publication] section".to_owned())?;
     if pub_cfg.entries.is_empty() {
         return Err("[publication].entries in sorane-mark.toml is empty".to_owned());
+    }
+    if pub_cfg.entries.len() > MAX_CLI_PROJECT_ENTRIES {
+        return Err(format!(
+            "[publication].entries exceeds {MAX_CLI_PROJECT_ENTRIES} entry limit"
+        ));
     }
 
     let had_options = project.options.is_some();
@@ -1583,8 +1705,7 @@ fn run_project_config_mode(
         let resolved =
             resolve_contained_file_under(&canon_dir, project_dir, theme_path, "theme YAML")
                 .map_err(|e| e.to_string())?;
-        let yaml = fs::read_to_string(&resolved)
-            .map_err(|e| format!("failed to read theme {}: {e}", resolved.display()))?;
+        let yaml = read_bounded_string_cli(&resolved, MAX_CLI_TEXT_BYTES, "theme")?;
         Some(Theme::from_yaml(&yaml).map_err(|e| format!("invalid theme YAML: {e}"))?)
     } else {
         None
@@ -1684,6 +1805,7 @@ fn run_project_config_mode(
     let mut theme_css: Option<String> = None;
     let mut has_toc_entry = false;
 
+    let mut total_chapter_bytes = 0usize;
     for entry in &pub_cfg.entries {
         if entry.trim() == TOC_ENTRY_PLACEHOLDER {
             if explicit_toc_slot.is_none() {
@@ -1699,8 +1821,13 @@ fn run_project_config_mode(
         let chapter_path =
             resolve_contained_file_under(&canon_dir, project_dir, entry, "publication entry")
                 .map_err(|e| e.to_string())?;
-        let raw_text = fs::read_to_string(&chapter_path)
-            .map_err(|e| format!("failed to read entry {}: {e}", chapter_path.display()))?;
+        let raw_text = read_bounded_string_cli(&chapter_path, MAX_CLI_TEXT_BYTES, "entry")?;
+        total_chapter_bytes = total_chapter_bytes.saturating_add(raw_text.len());
+        if total_chapter_bytes > MAX_CLI_TOTAL_CHAPTER_BYTES {
+            return Err(format!(
+                "publication entries exceed {MAX_CLI_TOTAL_CHAPTER_BYTES} byte cumulative limit"
+            ));
+        }
         let (raw_html, extracted_title, ch_matter, include_in_toc, toc_headings) =
             if is_markdown_path(entry) {
                 let ch = render_markdown_chapter_html(
@@ -1845,13 +1972,17 @@ fn run_project_config_mode(
 
 fn read_input_text(input: &str) -> Result<String, String> {
     if input == "-" {
-        let mut buf = String::new();
+        let mut bytes = Vec::new();
         io::stdin()
-            .read_to_string(&mut buf)
+            .take(MAX_CLI_TEXT_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
-        Ok(buf)
+        if bytes.len() as u64 > MAX_CLI_TEXT_BYTES {
+            return Err(format!("stdin exceeds {MAX_CLI_TEXT_BYTES} byte limit"));
+        }
+        String::from_utf8(bytes).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
     } else {
-        fs::read_to_string(input).map_err(|e| format!("failed to read input {input}: {e}"))
+        read_bounded_string_cli(Path::new(input), MAX_CLI_TEXT_BYTES, "input")
     }
 }
 
@@ -2024,8 +2155,7 @@ fn run_epub_webpub_mode(
         .ok_or_else(|| format!("invalid manifest filename: {}", manifest_path.display()))?;
     let canon_manifest = resolve_contained_file_under(&canon_dir, dir, manifest_rel, "manifest")
         .map_err(|e| e.to_string())?;
-    let manifest_text = fs::read_to_string(&canon_manifest)
-        .map_err(|e| format!("failed to read {}: {e}", canon_manifest.display()))?;
+    let manifest_text = read_bounded_string_cli(&canon_manifest, MAX_CLI_TEXT_BYTES, "manifest")?;
     let manifest = parse_webpub_manifest(&manifest_text).map_err(|e| e.to_string())?;
     let manifest_lang = manifest.in_language.clone();
 
@@ -2084,14 +2214,18 @@ fn run_epub_project_config_mode(
         .ok_or_else(|| format!("invalid config filename: {}", toml_path.display()))?;
     let canon_toml = resolve_contained_file_under(&canon_dir, project_dir, toml_rel, "config")
         .map_err(|e| e.to_string())?;
-    let toml_text = fs::read_to_string(&canon_toml)
-        .map_err(|e| format!("failed to read {}: {e}", canon_toml.display()))?;
+    let toml_text = read_bounded_string_cli(&canon_toml, MAX_CLI_TEXT_BYTES, "config")?;
     let project = ProjectConfig::from_toml(&toml_text).map_err(|e| e.to_string())?;
     let pub_cfg = project
         .publication
         .ok_or_else(|| "sorane-mark.toml is missing [publication] section".to_owned())?;
     if pub_cfg.entries.is_empty() {
         return Err("[publication].entries in sorane-mark.toml is empty".to_owned());
+    }
+    if pub_cfg.entries.len() > MAX_CLI_PROJECT_ENTRIES {
+        return Err(format!(
+            "[publication].entries exceeds {MAX_CLI_PROJECT_ENTRIES} entry limit"
+        ));
     }
 
     let had_options = project.options.is_some();
@@ -2118,8 +2252,7 @@ fn run_epub_project_config_mode(
         let resolved =
             resolve_contained_file_under(&canon_dir, project_dir, theme_path, "theme YAML")
                 .map_err(|e| e.to_string())?;
-        let yaml = fs::read_to_string(&resolved)
-            .map_err(|e| format!("failed to read theme {}: {e}", resolved.display()))?;
+        let yaml = read_bounded_string_cli(&resolved, MAX_CLI_TEXT_BYTES, "theme")?;
         Some(Theme::from_yaml(&yaml).map_err(|e| format!("invalid theme YAML: {e}"))?)
     } else {
         None
@@ -2156,6 +2289,7 @@ fn run_epub_project_config_mode(
     let mut chapters: Vec<(String, String)> = Vec::with_capacity(pub_cfg.entries.len());
     let mut theme_css: Option<String> = None;
 
+    let mut total_chapter_bytes = 0usize;
     for entry in &pub_cfg.entries {
         if entry.trim() == TOC_ENTRY_PLACEHOLDER {
             continue;
@@ -2163,8 +2297,13 @@ fn run_epub_project_config_mode(
         let chapter_path =
             resolve_contained_file_under(&canon_dir, project_dir, entry, "publication entry")
                 .map_err(|e| e.to_string())?;
-        let raw_text = fs::read_to_string(&chapter_path)
-            .map_err(|e| format!("failed to read entry {}: {e}", chapter_path.display()))?;
+        let raw_text = read_bounded_string_cli(&chapter_path, MAX_CLI_TEXT_BYTES, "entry")?;
+        total_chapter_bytes = total_chapter_bytes.saturating_add(raw_text.len());
+        if total_chapter_bytes > MAX_CLI_TOTAL_CHAPTER_BYTES {
+            return Err(format!(
+                "publication entries exceed {MAX_CLI_TOTAL_CHAPTER_BYTES} byte cumulative limit"
+            ));
+        }
         let (raw_html, extracted_title) = if is_markdown_path(entry) {
             let ch =
                 render_markdown_chapter_html(&raw_text, &render_opts, theme.as_ref(), Some(lang))?;

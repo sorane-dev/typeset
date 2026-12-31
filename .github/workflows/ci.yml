@@ -21,6 +21,7 @@ jobs:
   typeset:
     name: Pure Rust CSS typesetting crate (sorane-typeset)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Use Ubuntu archives for fonts and browser dependencies
         run: |
@@ -46,6 +47,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "typeset"
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-deny
+      - name: Supply-chain and license policy check
+        run: cargo deny check
       - name: Check formatting, lint, docs, wasm32 build, and tests
         run: |
           cargo fmt --all --check
@@ -80,6 +86,7 @@ jobs:
   typeset-wasm:
     name: Typeset Wasm E2E (full and compact)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Use Ubuntu archives for fonts and browser dependencies
         run: |
@@ -122,9 +129,11 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Install browser test dependencies
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.cache-playwright.outputs.cache-hit }}
         run: |
           npm ci --ignore-scripts
-          if [ "${{ steps.cache-playwright.outputs.cache-hit }}" = "true" ]; then
+          if [ "$PLAYWRIGHT_CACHE_HIT" = "true" ]; then
             npx playwright install-deps chromium
           else
             npx playwright install chromium --with-deps
@@ -139,6 +148,7 @@ jobs:
   windows-check:
     name: Windows binary compilation check
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,6 +168,7 @@ jobs:
   release-binary-paths:
     name: Release binary path-leak check
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -183,6 +194,7 @@ jobs:
   pdf-standards-audit:
     name: PDF standards audit (veraPDF + PDF/X-4)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Use Ubuntu archives for fonts and Java
         run: |
@@ -213,14 +225,15 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/verapdf
-          key: verapdf-cli-${{ runner.os }}-v1
+          key: verapdf-cli-1.30.4-${{ runner.os }}-v1
       - name: Install veraPDF CLI
         if: steps.cache-verapdf.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL -o "$tmp/verapdf-installer.zip" https://software.verapdf.org/releases/verapdf-installer.zip
+          curl -fsSL -o "$tmp/verapdf-installer.zip" https://software.verapdf.org/releases/1.30/verapdf-greenfield-1.30.4-installer.zip
+          echo "04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23  $tmp/verapdf-installer.zip" | sha256sum -c -
           unzip -q "$tmp/verapdf-installer.zip" -d "$tmp/extract"
           cat > "$tmp/auto-install.xml" <<EOF
           <?xml version="1.0" encoding="UTF-8" standalone="no"?>
@@ -251,6 +264,7 @@ jobs:
   epub-standards-audit:
     name: EPUB 3.3 standards audit (W3C EPUBCheck)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Use Ubuntu archives for Java
         run: |
@@ -290,6 +304,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL -o "$tmp/epubcheck.zip" \
             https://github.com/w3c/epubcheck/releases/download/v5.4.0/epubcheck-5.4.0.zip
+          echo "33350c61038e71dfb3d45a76aed04bf5481e6d5500cb780f6e98db8bbd15a28c  $tmp/epubcheck.zip" | sha256sum -c -
           mkdir -p "$HOME/.local"
           unzip -q "$tmp/epubcheck.zip" -d "$HOME/.local"
       - name: Build CLI and verify EPUB 3.3 technical and Japanese vertical outputs
