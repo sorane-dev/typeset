@@ -355,6 +355,34 @@ impl Paginator<'_> {
         }
     }
 
+    /// When a horizontal line grid (`baseline_grid_pt` + `line-snap != none`) is active, snap
+    /// the current cursor to a grid row boundary and return `Some((band_top_y, snapped_band_h))`
+    /// where `snapped_band_h` is an exact integer multiple of `pitch` (JLREQ §4.3.3).
+    fn resolve_snapped_figure_band(&mut self, h: f32, mt: f32, mb: f32) -> Option<(f32, f32)> {
+        let pitch = self.baseline_grid_pt.filter(|p| *p >= 4.0)?;
+        if self.active_line_snap == crate::style::LineSnap::None {
+            return None;
+        }
+        let origin_y = self.current.content_y();
+        let raw_top = if mt > 0.0 && self.current.has_content {
+            self.current.cursor_y + mt
+        } else {
+            self.current.cursor_y
+        };
+        let row_idx = ((raw_top - origin_y - 0.05) / pitch).ceil().max(0.0);
+        let mut band_top = origin_y + row_idx * pitch;
+        let needed_span = h + mb.max(0.0);
+        let rows = ((needed_span - 0.05) / pitch).ceil().max(1.0);
+        let band_h = rows * pitch;
+        if band_top - self.current.cursor_y + band_h > self.current.remaining_h() + 0.5
+            && self.current.has_content
+        {
+            self.advance_column_or_page();
+            band_top = self.current.content_y();
+        }
+        Some((band_top, band_h))
+    }
+
     pub(super) fn place_svg_bytes(
         &mut self,
         bytes: &[u8],
@@ -367,14 +395,19 @@ impl Paginator<'_> {
         let (iw, ih) = measure_svg_intrinsic_size(bytes, &self.usvg_fontdb, (240.0, 120.0));
         let (x_off, w, h, mt, mb) = Self::compute_replaced_layout(style, iw, ih, max_w, max_h);
 
-        if mt > 0.0 && self.current.has_content {
-            self.current.cursor_y += mt;
-        }
-        if h > self.current.remaining_h() && self.current.has_content {
-            self.advance_column_or_page();
-        }
+        let snapped = self.resolve_snapped_figure_band(h, mt, mb);
+        let y = if let Some((band_top, band_h)) = snapped {
+            band_top + (band_h - h).max(0.0) * 0.5
+        } else {
+            if mt > 0.0 && self.current.has_content {
+                self.current.cursor_y += mt;
+            }
+            if h > self.current.remaining_h() && self.current.has_content {
+                self.advance_column_or_page();
+            }
+            self.current.cursor_y
+        };
         let x = self.current.content_x() + indent_pt + x_off;
-        let y = self.current.cursor_y;
         if style.visibility() == crate::style::Visibility::Visible {
             let fs = style.font_size_pt.clamp(6.0, 48.0);
             let frame = RectPt { x, y, w, h };
@@ -435,7 +468,11 @@ impl Paginator<'_> {
                 });
             }
         }
-        self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
+        if let Some((band_top, band_h)) = snapped {
+            self.current.cursor_y = band_top + band_h;
+        } else {
+            self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
+        }
         self.current.has_content = true;
         self.current.mark_col_progress();
     }
@@ -458,14 +495,19 @@ impl Paginator<'_> {
             (iw, (iw * 0.6).min(max_h))
         };
         let (x_off, w, h, mt, mb) = Self::compute_replaced_layout(style, iw, ih, max_w, max_h);
-        if mt > 0.0 && self.current.has_content {
-            self.current.cursor_y += mt;
-        }
-        if h > self.current.remaining_h() && self.current.has_content {
-            self.advance_column_or_page();
-        }
+        let snapped = self.resolve_snapped_figure_band(h, mt, mb);
+        let y = if let Some((band_top, band_h)) = snapped {
+            band_top + (band_h - h).max(0.0) * 0.5
+        } else {
+            if mt > 0.0 && self.current.has_content {
+                self.current.cursor_y += mt;
+            }
+            if h > self.current.remaining_h() && self.current.has_content {
+                self.advance_column_or_page();
+            }
+            self.current.cursor_y
+        };
         let x = self.current.content_x() + indent_pt + x_off;
-        let y = self.current.cursor_y;
         if style.visibility() == crate::style::Visibility::Visible {
             let fs = style.font_size_pt.clamp(6.0, 48.0);
             let frame = RectPt { x, y, w, h };
@@ -527,7 +569,11 @@ impl Paginator<'_> {
                 });
             }
         }
-        self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
+        if let Some((band_top, band_h)) = snapped {
+            self.current.cursor_y = band_top + band_h;
+        } else {
+            self.current.cursor_y += h + if mb > 0.0 { mb } else { 6.0 };
+        }
         self.current.has_content = true;
         self.current.mark_col_progress();
     }

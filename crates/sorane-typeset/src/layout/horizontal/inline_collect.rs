@@ -10,7 +10,8 @@ use crate::{
     },
     font::{FontVariation, OpenTypeFeature},
     inline::{
-        ColorRgba, InlineRuby, InlineSpan, PaintColor, layout_inline_spans, parse_css_paint_color,
+        ColorRgba, InlineRuby, InlineSpan, InlineWarichu, PaintColor, layout_inline_spans,
+        parse_css_paint_color,
     },
     math::{parse_mathml_dom, parse_mathml_xml},
     style::{
@@ -22,6 +23,19 @@ use crate::layout::{
     Paginator,
     types::{PreparedFootnote, collect_plain_text},
 };
+
+fn is_horizontal_warichu_subtree(tree: &crate::box_tree::LogicalBoxTree, box_id: BoxId) -> bool {
+    let b = tree.get(box_id);
+    if !matches!(b.kind, BoxKind::Inline | BoxKind::Text(_)) {
+        return false;
+    }
+    if matches!(b.tag.as_deref(), Some("br" | "img" | "svg" | "math")) {
+        return false;
+    }
+    b.children
+        .iter()
+        .all(|&cid| is_horizontal_warichu_subtree(tree, cid))
+}
 
 #[derive(Clone)]
 pub(super) struct InlineStyleCtx {
@@ -51,6 +65,7 @@ pub(super) struct InlineStyleCtx {
     pub(super) no_wrap: bool,
     pub(super) footnote_seq: Option<usize>,
     pub(super) text_shadow: Option<String>,
+    pub(super) emphasis_mark: Option<char>,
 }
 
 impl Default for InlineStyleCtx {
@@ -82,6 +97,7 @@ impl Default for InlineStyleCtx {
             no_wrap: false,
             footnote_seq: None,
             text_shadow: None,
+            emphasis_mark: None,
         }
     }
 }
@@ -110,6 +126,10 @@ impl InlineStyleCtx {
             underline_offset_pt: style.text_underline_offset_pt,
             decoration_thickness_pt: style.text_decoration_thickness_pt,
             text_shadow: style.text_shadow().map(str::to_owned),
+            emphasis_mark: style
+                .text_emphasis
+                .as_deref()
+                .and_then(crate::ja::parse_emphasis_mark),
             ..Default::default()
         }
     }
@@ -405,6 +425,15 @@ impl Paginator<'_> {
                         .or_else(|| ctx.text_shadow.clone())
                 })
                 .flatten();
+            let emphasis_mark = (!is_hidden)
+                .then(|| {
+                    b.style
+                        .text_emphasis
+                        .as_deref()
+                        .and_then(crate::ja::parse_emphasis_mark)
+                        .or(ctx.emphasis_mark)
+                })
+                .flatten();
 
             if is_pre_line && text.contains('\n') {
                 let mut segs = text.split('\n').peekable();
@@ -433,6 +462,7 @@ impl Paginator<'_> {
                             word_spacing_pt: ctx.word_spacing_pt,
                             underline_offset_pt: ctx.underline_offset_pt,
                             decoration_thickness_pt: ctx.decoration_thickness_pt,
+                            emphasis_mark,
                             overprint,
                             processing_step: processing_step.clone(),
                             text_shadow: text_shadow.clone(),
@@ -484,6 +514,7 @@ impl Paginator<'_> {
                 word_spacing_pt: ctx.word_spacing_pt,
                 underline_offset_pt: ctx.underline_offset_pt,
                 decoration_thickness_pt: ctx.decoration_thickness_pt,
+                emphasis_mark,
                 overprint,
                 processing_step,
                 text_shadow,
@@ -620,7 +651,73 @@ impl Paginator<'_> {
             no_wrap: ctx.no_wrap || b.style.white_space == "nowrap",
             footnote_seq: ctx.footnote_seq,
             text_shadow: b.style.text_shadow().map(str::to_owned),
+            emphasis_mark: b
+                .style
+                .text_emphasis
+                .as_deref()
+                .and_then(crate::ja::parse_emphasis_mark)
+                .or(ctx.emphasis_mark),
         };
+
+        if tag == "span"
+            && b.dom_node.is_some_and(|id| {
+                self.doc.dom.has_class(id, "sorane-warichu")
+                    || self.doc.dom.has_class(id, "warichu")
+            })
+            && is_horizontal_warichu_subtree(self.tree, box_id)
+        {
+            let text = collect_plain_text(self.tree, box_id);
+            if !text.is_empty() {
+                let paint = b
+                    .style
+                    .color
+                    .as_deref()
+                    .and_then(parse_css_paint_color)
+                    .unwrap_or(PaintColor::BLACK);
+                let is_hidden = b.style.visibility() == Visibility::Hidden;
+                let paint = if is_hidden {
+                    PaintColor::Rgba(ColorRgba {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 0,
+                    })
+                } else {
+                    paint
+                };
+                out.push(InlineSpan {
+                    font_weight: next_ctx.font_weight,
+                    italic: next_ctx.italic,
+                    font_family: next_ctx.font_family.clone(),
+                    font_features: next_ctx.font_features.clone(),
+                    font_variations: next_ctx.font_variations.clone(),
+                    optical_sizing: next_ctx.optical_sizing,
+                    direction: next_ctx.direction,
+                    unicode_bidi: next_ctx.unicode_bidi,
+                    lang: next_ctx.lang.clone(),
+                    href: next_ctx.href.clone(),
+                    underline: !is_hidden && next_ctx.underline,
+                    line_through: !is_hidden && next_ctx.line_through,
+                    inline_bg: (!is_hidden).then(|| next_ctx.inline_bg.clone()).flatten(),
+                    inline_border: (!is_hidden)
+                        .then(|| next_ctx.inline_border.clone())
+                        .flatten(),
+                    underline_offset_pt: next_ctx.underline_offset_pt,
+                    decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                    overprint: b.style.overprint(),
+                    processing_step: b.style.processing_step(),
+                    inline_warichu: Some(InlineWarichu { text: text.clone() }),
+                    ..InlineSpan::plain_paint(
+                        text,
+                        b.style.font_size_pt.clamp(6.0, 36.0),
+                        next_ctx.bold,
+                        next_ctx.mono,
+                        paint,
+                    )
+                });
+            }
+            return;
+        }
 
         if matches!(b.kind, BoxKind::Ruby) {
             let base_paint = b

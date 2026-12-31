@@ -61,6 +61,7 @@ struct VerticalStyleCtx {
     mono: bool,
     font_family: Option<String>,
     font_features: Vec<OpenTypeFeature>,
+    font_variations: Vec<crate::font::FontVariation>,
     emphasis: Option<char>,
     href: Option<String>,
     underline: bool,
@@ -132,6 +133,11 @@ impl VerticalStyleCtx {
         } else {
             &own_features
         };
+        let eff_variations = if b.style.font_variation_settings.is_empty() {
+            &self.font_variations
+        } else {
+            &b.style.font_variation_settings
+        };
         let mut emit = |slice: &str, combined: bool| {
             if slice.is_empty() {
                 return;
@@ -186,13 +192,22 @@ impl VerticalStyleCtx {
                     letter_spacing_pt: self.letter_spacing_pt,
                 }
             };
-            out.push(wrap_vertical_prepress(
+            let prepress_wrapped = wrap_vertical_prepress(
                 raw_item,
                 &eff_paint,
                 inline_bg_paint,
                 self.overprint,
                 self.processing_step.as_ref(),
-            ));
+            );
+            let final_item = if eff_variations.is_empty() {
+                prepress_wrapped
+            } else {
+                VerticalInlineItem::VariationWrapped {
+                    font_variations: eff_variations.clone(),
+                    inner: Box::new(prepress_wrapped),
+                }
+            };
+            out.push(final_item);
             item_langs.push(self.lang.clone());
         };
         let mode = b.style.text_combine_upright;
@@ -328,6 +343,44 @@ impl Paginator<'_> {
                                 false,
                                 top_indent_pt,
                             );
+                        } else if let Some(cols) = b
+                            .style
+                            .column_count
+                            .filter(|&c| c > 1 && c != self.current.grid.count)
+                        {
+                            let prev_active_grid = self.active_vertical_grid.clone();
+                            let prev_page_grid = self.current.grid.clone();
+                            let scoped = super::VerticalGrid {
+                                count: cols.clamp(1, 16),
+                                index: 0,
+                                gap: b.style.column_gap_pt.unwrap_or(prev_page_grid.gap).max(0.0),
+                                rule: b
+                                    .style
+                                    .column_rule
+                                    .as_deref()
+                                    .and_then(super::types::parse_column_rule)
+                                    .or_else(|| prev_page_grid.rule.clone()),
+                                line_length: prev_page_grid.line_length,
+                                lines: prev_page_grid.lines,
+                            };
+                            if self.current.has_content {
+                                let page_name = self.current.page_name.clone();
+                                self.start_new_page(page_name, false);
+                            }
+                            self.active_vertical_grid = Some(scoped.clone());
+                            self.current.grid = scoped;
+                            self.current.cursor_x = self.current.vertical_start_x();
+                            self.current.cursor_y = self.current.vertical_top();
+                            self.current.island_x = None;
+                            for &cid in &b.children {
+                                self.layout_box(cid, top_indent_pt);
+                            }
+                            self.active_vertical_grid = prev_active_grid;
+                            if self.current.has_content {
+                                self.pending_break = Some(crate::style::BreakValue::Page);
+                            } else {
+                                self.current.grid = prev_page_grid;
+                            }
                         } else {
                             for &cid in &b.children {
                                 self.layout_box(cid, top_indent_pt);
@@ -475,16 +528,78 @@ impl Paginator<'_> {
         }
         let max_h = (self.current.vertical_inline_h() - top_indent_pt).max(24.0);
         let lh_mult = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.65);
+        let jidori_target_h = b
+            .style
+            .jidori()
+            .map(|chars| (f32::from(chars) * fs).min(max_h).max(fs));
+        let mut spacing: crate::vertical::VerticalSpacing = (&b.style).into();
+        spacing.jidori_target_pt = jidori_target_h;
+        let layout_h = jidori_target_h.unwrap_or(max_h);
+        let jidori_top_offset = if let Some(target_h) = jidori_target_h {
+            match b.style.text_align {
+                TextAlign::Center => ((max_h - target_h) * 0.5).max(0.0),
+                TextAlign::Right => (max_h - target_h).max(0.0),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let eff_top_indent = top_indent_pt + jidori_top_offset;
         let (lines, run_langs) = layout_vertical_with_spacing_and_langs(
             &items,
             &item_langs,
-            max_h,
-            (&b.style).into(),
+            layout_h,
+            spacing,
             b.style.hanging_punctuation,
             lh_mult,
             VerticalLayoutOptions::default(),
             self.fonts,
         );
+        if let Some(gyodori_lines) = b.style.gyodori() {
+            let grid_unit = self
+                .current
+                .vertical_grid_unit()
+                .unwrap_or_else(|| lines.first().map_or(fs * 1.75, |l| l.line_pitch_pt));
+            let natural_w: f32 = lines.iter().map(|l| l.line_pitch_pt).sum();
+            let band_w = (f32::from(gyodori_lines) * grid_unit).max(natural_w);
+            let keep_w = (band_w + grid_unit).min(self.current.page_content_w());
+            if self.current.has_content
+                && self.vertical_band_started()
+                && keep_w > self.current.remaining_block_w() + 0.01
+            {
+                self.advance_vertical_column();
+            }
+            self.update_anchor(b);
+            self.record_toc_heading(b, level, &prefix, &plain_title);
+            self.apply_string_set(b, Some(&plain_title));
+            self.record_bookmark_if_needed(
+                b,
+                Some(level),
+                &plain_title,
+                &prefix,
+                &suffix,
+                self.current.vertical_top() + eff_top_indent,
+            );
+            let band_start_x = self.current.cursor_x;
+            let lead = (band_w - natural_w).max(0.0) * 0.5;
+            self.current.advance_vertical_cursor(lead);
+            let tag = SemanticTag::Heading(level);
+            self.emit_vertical_lines_paginated_inner(
+                &lines,
+                Some(&run_langs),
+                b.style.lang.as_deref(),
+                &tag,
+                eff_top_indent,
+                false,
+            );
+            self.current.cursor_x = if self.current.vertical_lr {
+                band_start_x + band_w
+            } else {
+                band_start_x - band_w
+            };
+            self.current.has_content = true;
+            return;
+        }
         let needed_w: f32 = lines
             .iter()
             .map(|l| self.current.grid_pitch(l.line_pitch_pt))
@@ -502,7 +617,7 @@ impl Paginator<'_> {
             &plain_title,
             &prefix,
             &suffix,
-            self.current.vertical_top() + top_indent_pt,
+            self.current.vertical_top() + eff_top_indent,
         );
 
         let tag = SemanticTag::Heading(level);
@@ -511,7 +626,7 @@ impl Paginator<'_> {
             Some(&run_langs),
             b.style.lang.as_deref(),
             &tag,
-            top_indent_pt,
+            eff_top_indent,
         );
         let default_gap = match level {
             1 => 12.0,
@@ -581,24 +696,40 @@ impl Paginator<'_> {
                 .max(0.0)
         };
         let start = margin(&b.style.margin.inline_start) + margin(&b.style.padding.inline_start);
-        let eff_top_indent = top_indent_pt + start;
         let max_h = (available
             - start
             - margin(&b.style.margin.inline_end)
             - margin(&b.style.padding.inline_end))
         .max(24.0);
+        let jidori_target_h = b
+            .style
+            .jidori()
+            .map(|chars| (f32::from(chars) * fs).min(max_h).max(fs));
+        let jidori_top_offset = if let Some(target_h) = jidori_target_h {
+            match b.style.text_align {
+                TextAlign::Center => ((max_h - target_h) * 0.5).max(0.0),
+                TextAlign::Right => (max_h - target_h).max(0.0),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let eff_top_indent = top_indent_pt + start + jidori_top_offset;
+        let layout_h = jidori_target_h.unwrap_or(max_h);
+        let mut spacing: crate::vertical::VerticalSpacing = (&b.style).into();
+        spacing.jidori_target_pt = jidori_target_h;
         let lh_mult = resolve_line_height_mult(b.style.line_height.as_deref(), fs, 1.75);
         let first_indent = b
             .style
             .text_indent
-            .and_then(|l| l.to_pt(fs, 12.0, Some(max_h)))
+            .and_then(|l| l.to_pt(fs, 12.0, Some(layout_h)))
             .unwrap_or(0.0)
             .max(-start);
         let (lines, run_langs) = layout_vertical_with_spacing_and_langs(
             &items,
             &item_langs,
-            max_h,
-            (&b.style).into(),
+            layout_h,
+            spacing,
             b.style.hanging_punctuation,
             lh_mult,
             VerticalLayoutOptions {
@@ -753,6 +884,11 @@ impl Paginator<'_> {
             } else {
                 next_features
             },
+            font_variations: if b.style.font_variation_settings.is_empty() {
+                ctx.font_variations.clone()
+            } else {
+                b.style.font_variation_settings.clone()
+            },
             emphasis: cur_emph,
             href: next_href.clone(),
             underline: ctx.underline
@@ -873,8 +1009,10 @@ impl Paginator<'_> {
             return;
         }
         if tag == "span"
-            && b.dom_node
-                .is_some_and(|id| self.doc.dom.has_class(id, "sorane-warichu"))
+            && b.dom_node.is_some_and(|id| {
+                self.doc.dom.has_class(id, "sorane-warichu")
+                    || self.doc.dom.has_class(id, "warichu")
+            })
             && is_warichu_inline_subtree(self.tree, box_id)
         {
             let (has_bold, inline_href) =
@@ -1130,14 +1268,34 @@ impl Paginator<'_> {
         tag: &SemanticTag,
         top_indent_pt: f32,
     ) {
+        self.emit_vertical_lines_paginated_inner(
+            lines,
+            run_langs,
+            block_lang,
+            tag,
+            top_indent_pt,
+            true,
+        );
+    }
+
+    fn emit_vertical_lines_paginated_inner(
+        &mut self,
+        lines: &[VerticalShapedLine],
+        run_langs: Option<&[Vec<Option<String>>]>,
+        block_lang: Option<&str>,
+        tag: &SemanticTag,
+        top_indent_pt: f32,
+        snap_pitch_to_grid: bool,
+    ) {
         for (line_idx, line) in lines.iter().enumerate() {
             let line_langs = run_langs.and_then(|all| all.get(line_idx));
-            let pitch = if matches!(
-                tag,
-                SemanticTag::TableHeaderCell
-                    | SemanticTag::TableDataCell
-                    | SemanticTag::StructuredTableCell(_)
-            ) {
+            let pitch = if !snap_pitch_to_grid
+                || matches!(
+                    tag,
+                    SemanticTag::TableHeaderCell
+                        | SemanticTag::TableDataCell
+                        | SemanticTag::StructuredTableCell(_)
+                ) {
                 line.line_pitch_pt
             } else {
                 self.current.grid_pitch(line.line_pitch_pt)
@@ -1238,7 +1396,7 @@ impl Paginator<'_> {
                         advance_pt: run.advance_pt,
                         rotation_deg: run.rotation_deg,
                         href: run.href.clone(),
-                        font_variations: Vec::new(),
+                        font_variations: run.font_variations.clone(),
                         lang: run_lang,
                     },
                 });
@@ -1291,25 +1449,41 @@ impl Paginator<'_> {
         }
         let cw = self.current.content_w().max(1.0);
         let band_w = (cw * 0.62).clamp(160.0_f32.min(cw), cw);
-        if band_w > self.current.remaining_block_w() && self.current.has_content {
+        let slot_w = if let Some(unit) = self.current.vertical_grid_unit() {
+            let raw = band_w + 8.0;
+            let snapped = ((raw / unit - 0.0001).ceil().max(1.0)) * unit;
+            if snapped <= cw + 0.01 {
+                snapped
+            } else {
+                ((cw / unit).floor().max(1.0)) * unit
+            }
+        } else {
+            band_w + 8.0
+        };
+        let eff_band_w = band_w.min(slot_w);
+        if slot_w > self.current.remaining_block_w() + 0.01
+            && self.current.has_content
+            && self.vertical_band_started()
+        {
             self.advance_vertical_column();
         }
+        let pad = (slot_w - eff_band_w).max(0.0) * 0.5;
         let band_x = if self.current.vertical_lr {
-            let max_x =
-                (self.current.master.size.width_pt - self.current.master.margin_pt.right - band_w)
+            let max_slot_start =
+                (self.current.master.size.width_pt - self.current.master.margin_pt.right - slot_w)
                     .max(self.current.content_x());
-            let bx = self.current.cursor_x.min(max_x);
-            self.current.cursor_x = bx + band_w + 8.0;
-            bx
+            let slot_start = self.current.cursor_x.min(max_slot_start);
+            self.current.cursor_x = slot_start + slot_w;
+            slot_start + pad
         } else {
-            let bx = (self.current.cursor_x - band_w).max(self.current.content_x());
-            self.current.cursor_x = bx - 8.0;
-            bx
+            let slot_left = (self.current.cursor_x - slot_w).max(self.current.content_x());
+            self.current.cursor_x = slot_left;
+            slot_left + pad
         };
         self.current.island_x = Some(band_x);
-        self.current.island_w = band_w;
+        self.current.island_w = eff_band_w;
         self.current.island_y = self.current.vertical_top();
-        (band_x, band_w)
+        (band_x, eff_band_w)
     }
 
     pub(super) fn layout_horizontal_island(&mut self, b: &LayoutBox) {

@@ -133,6 +133,8 @@ CSS, PDF & EPUB options:
       --binding left|right          Binding edge for imposition (left=LTR horizontal, right=Japanese vertical RTL)
       --creep-mm MM                 Total outer-to-inner booklet creep compensation in mm (default 0)
       --spine-width-mm MM           Optional spine/gutter width in mm between left & right halves (default 0)
+      --signature-pages N           Pages per folded signature in booklet mode (multiple of 4, e.g. 8, 16, 32)
+      --collation-marks             Draw K100% spine collation step marks (背丁) on signature fronts
       --no-first-page-alone         Pair pages sequentially (1,2),(3,4) in spread mode (e.g. wrap-around covers)
       --preflight                   Print commercial offset preflight summary to stderr
       --preflight-json PATH         Write JSON prepress preflight report (ISO 15930-7 + GWG 2022)
@@ -698,6 +700,31 @@ where
                     .imposition
                     .get_or_insert_with(ImpositionOptions::default);
                 imp.first_page_alone = false;
+            }
+            "--signature-pages" => {
+                let raw = next_value(&mut args, "--signature-pages")?;
+                let n: usize = raw.parse().map_err(|_| {
+                    format!(
+                        "invalid --signature-pages value {raw:?}: expected positive multiple of 4"
+                    )
+                })?;
+                if n == 0 || !n.is_multiple_of(4) {
+                    return Err(format!(
+                        "invalid --signature-pages value {raw:?}: expected positive multiple of 4"
+                    ));
+                }
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.signature_pages = Some(n);
+            }
+            "--collation-marks" => {
+                let imp = cfg
+                    .prepress
+                    .imposition
+                    .get_or_insert_with(ImpositionOptions::default);
+                imp.collation_marks = true;
             }
             "--preflight" => cfg.preflight = true,
             "--preflight-json" => {

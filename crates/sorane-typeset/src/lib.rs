@@ -8,7 +8,7 @@
 //! 2. [`css`]: CSS Paged Media / GCPM stylesheet, value, and selector parser built on `cssparser`.
 //! 3. [`style`]: Print cascade, logical-axis normalization, pseudo-elements, and `@page` resolution.
 //! 4. [`box_tree`]: Fragmentation-ready [`box_tree::LogicalBoxTree`] lowering.
-//! 5. [`font`], [`ja`], [`inline`], & [`vertical`]: Deterministic explicit font bundle, `rustybuzz` shaping, IVS/UAX #50/JLREQ, and horizontal/vertical line breaking.
+//! 5. [`font`], [`ja`], [`inline`], & [`vertical`]: Deterministic explicit font bundle, `harfrust` shaping, IVS/UAX #50/JLREQ, and horizontal/vertical line breaking.
 //! 6. [`layout`]: Horizontal & `vertical-rl` Fragmentation-First paginator with multi-column, page floats, and footnotes producing a [`layout::FragmentTree`].
 //! 7. [`pdf`]: `krilla` + `krilla-svg` Tagged PDF backend with commercial print boxes/marks (`bleed`/`marks`), CMYK/spot colors, clickable links, and PDF/A-2b / PDF/UA-1 validators.
 //! 8. [`epub`]: Pure Rust EPUB 3.3 publishing backend supporting both reflowable technical books and Japanese vertical writing (`vertical-rl` / `vertical-lr`).
@@ -121,10 +121,18 @@ pub fn prepare_document(html: &str, extra_css: &[&str]) -> TypesetDocument {
     }
 
     let styled = compute_styles(&dom, &stylesheet);
-    let reading_progression = dom
+    let doc_wm = dom
         .document_element()
         .map(|id| styled.style(id).writing_mode)
         .unwrap_or(WritingMode::HorizontalTb);
+    let reading_progression = if doc_wm.is_vertical() {
+        doc_wm
+    } else {
+        dom.body_element()
+            .map(|id| styled.style(id).writing_mode)
+            .filter(|wm| wm.is_vertical())
+            .unwrap_or(doc_wm)
+    };
     let root_vars = dom
         .document_element()
         .map(|id| styled.style(id).custom_properties.clone())

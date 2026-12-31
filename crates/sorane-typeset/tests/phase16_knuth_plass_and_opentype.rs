@@ -272,6 +272,7 @@ fn ws2_text_autospace_and_text_spacing_trim_horizontal_and_vertical() {
                 spacing_trim: trim,
                 autospace: TextAutospace::Normal,
                 text_wrap: TextWrap::Wrap,
+                ..Default::default()
             },
             HangingPunctuation::None,
             1.7,

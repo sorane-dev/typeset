@@ -9,8 +9,8 @@ use crate::{
     inline::{ColorRgba, InlineSpan, PaintColor, layout_inline_spans, parse_css_paint_color},
     math::{MathEnv, layout_math, parse_mathml_xml},
     style::{
-        AlignItemsStyle, BreakInside, BreakValue, FlexDirectionStyle, FlexWrapStyle,
-        JustifyContentStyle, ObjectFit, TextAlign,
+        AlignItemsStyle, BreakInside, FlexDirectionStyle, FlexWrapStyle, JustifyContentStyle,
+        ObjectFit, TextAlign,
     },
 };
 
@@ -979,14 +979,8 @@ pub(super) fn can_delegate_to_taffy(tree: &LogicalBoxTree, box_id: BoxId) -> boo
 pub(super) fn has_fragmentation_barrier(tree: &LogicalBoxTree, box_id: BoxId) -> bool {
     let b = tree.get(box_id);
     if matches!(b.kind, BoxKind::Footnote | BoxKind::Table)
-        || matches!(
-            b.style.break_before,
-            BreakValue::Page | BreakValue::Right | BreakValue::Left
-        )
-        || matches!(
-            b.style.break_after,
-            BreakValue::Page | BreakValue::Right | BreakValue::Left
-        )
+        || b.style.break_before.forces_page_break()
+        || b.style.break_after.forces_page_break()
         || b.style.page.is_some()
     {
         return true;

@@ -9,7 +9,7 @@
 //!   deduplication, page range compression, clickable internal links, multi-pass convergence)
 //! - WS4: Multiple independent footnote streams (`float: footnote(<name>)`, `data-footnote-stream`)
 //! - WS5: Pure Rust UAX #9 BiDi (`dir="rtl"`, `direction: rtl`, `unicode-bidi`, bracket mirroring,
-//!   RTL `rustybuzz` shaping, L2 visual run reordering)
+//!   RTL `harfrust` shaping, L2 visual run reordering)
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 

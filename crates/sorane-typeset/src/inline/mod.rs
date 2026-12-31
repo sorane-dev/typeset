@@ -11,8 +11,9 @@ use serde::Serialize;
 
 pub use color::{ColorRgba, PaintColor, parse_css_color, parse_css_paint_color};
 pub use ruby::{
-    HorizontalRubyBox, HorizontalRubyRun, InlineRuby, layout_horizontal_double_ruby,
-    layout_horizontal_ruby, split_group_ruby_graphemes,
+    HorizontalEmphasisMark, HorizontalRubyBox, HorizontalRubyRun, HorizontalWarichuBox, InlineRuby,
+    InlineWarichu, layout_horizontal_double_ruby, layout_horizontal_ruby,
+    layout_horizontal_warichu, split_group_ruby_graphemes,
 };
 
 use crate::{
@@ -20,8 +21,8 @@ use crate::{
     font::{FontBundle, FontId, FontVariation, OpenTypeFeature, ShapedGlyph},
     style::{
         Direction, FontOpticalSizing, HangingPunctuation, Hyphens, LineBreak, OverprintMode,
-        ProcessingStep, TextAlign, TextAlignLast, TextAutospace, TextSpacingTrim, TextWrap,
-        UnicodeBidi,
+        ParagraphStartBracket, ProcessingStep, TextAlign, TextAlignLast, TextAutospace,
+        TextSpacingTrim, TextWrap, UnicodeBidi,
     },
 };
 
@@ -102,6 +103,12 @@ pub struct InlineSpan {
     pub inline_ruby: Option<InlineRuby>,
     /// Optional secondary (opposite-side) ruby annotation (`<rtc>`).
     pub secondary_ruby: Option<InlineRuby>,
+    /// Optional horizontal two-line inline note (`<span class="sorane-warichu">`, JLREQ §3.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_warichu: Option<InlineWarichu>,
+    /// Optional emphasis mark character (`text-emphasis` / 圏点・傍点, JLREQ §3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_mark: Option<char>,
     /// Commercial prepress overprint mode (`-sorane-overprint`).
     #[serde(default, skip_serializing_if = "OverprintMode::is_auto")]
     pub overprint: OverprintMode,
@@ -157,6 +164,8 @@ impl InlineSpan {
             inline_math: None,
             inline_ruby: None,
             secondary_ruby: None,
+            inline_warichu: None,
+            emphasis_mark: None,
             overprint: OverprintMode::Auto,
             processing_step: None,
             text_shadow: None,
@@ -207,6 +216,8 @@ impl InlineSpan {
             inline_math: None,
             inline_ruby: None,
             secondary_ruby: None,
+            inline_warichu: None,
+            emphasis_mark: None,
             overprint: OverprintMode::Auto,
             processing_step: None,
             text_shadow: None,
@@ -275,6 +286,12 @@ pub struct PositionedRun {
     pub inline_math: Option<crate::math::MathBox>,
     /// Optional laid-out horizontal 2-tier ruby annotation.
     pub inline_ruby: Option<HorizontalRubyBox>,
+    /// Optional laid-out horizontal two-line warichu note (JLREQ §3.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_warichu: Option<HorizontalWarichuBox>,
+    /// Optional pre-shaped horizontal emphasis mark (`text-emphasis`, JLREQ §3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis_mark: Option<HorizontalEmphasisMark>,
     /// Commercial prepress overprint mode (`-sorane-overprint`).
     #[serde(default, skip_serializing_if = "OverprintMode::is_auto")]
     pub overprint: OverprintMode,
@@ -442,27 +459,29 @@ fn resolve_last_line_align(align: TextAlign, align_last: TextAlignLast) -> TextA
 fn justify_line_runs(runs: &mut [PositionedRun], max_inline_pt: f32, force_justify: bool) -> f32 {
     let width: f32 = runs.iter().map(|r| r.advance_pt).sum();
     let slack = max_inline_pt - width;
-    let max_slack_ratio = if force_justify { 0.85 } else { 0.70 };
+    let max_slack_ratio = if force_justify { 0.95 } else { 0.70 };
     if slack <= 0.5 || slack >= max_inline_pt * max_slack_ratio || width <= 0.0 {
         return width;
     }
 
     let total_glyphs: usize = runs
         .iter()
-        .filter(|r| r.inline_math.is_none() && r.inline_ruby.is_none())
+        .filter(|r| {
+            r.inline_math.is_none() && r.inline_ruby.is_none() && r.inline_warichu.is_none()
+        })
         .map(|r| r.glyphs.len())
         .sum();
     if total_glyphs < 2 {
         return width;
     }
 
-    // Collect non-final ASCII space glyphs and per-glyph characters (skipping atomic inline math/ruby).
+    // Collect non-final ASCII space glyphs and per-glyph characters (skipping atomic inline math/ruby/warichu).
     let mut glyph_meta: Vec<(usize, usize, Option<char>)> = Vec::with_capacity(total_glyphs);
     let mut space_positions = Vec::new();
     let mut fs_sum = 0.0_f32;
     let mut fs_count = 0usize;
     for (ri, run) in runs.iter().enumerate() {
-        if run.inline_math.is_some() || run.inline_ruby.is_some() {
+        if run.inline_math.is_some() || run.inline_ruby.is_some() || run.inline_warichu.is_some() {
             continue;
         }
         fs_sum += run.font_size_pt;
@@ -480,45 +499,84 @@ fn justify_line_runs(runs: &mut [PositionedRun], max_inline_pt: f32, force_justi
         }
     }
 
-    let offsets = crate::ja::justification_offsets(
+    let tiers = crate::ja::justification_gap_tiers(
         runs.iter()
-            .filter(|r| r.inline_math.is_none() && r.inline_ruby.is_none())
+            .filter(|r| {
+                r.inline_math.is_none() && r.inline_ruby.is_none() && r.inline_warichu.is_none()
+            })
             .map(|r| (r.text.as_str(), r.glyphs.as_slice())),
     );
+    let avg_fs = if fs_count > 0 {
+        fs_sum / fs_count as f32
+    } else {
+        10.0
+    };
+    let tier1_cap = (avg_fs * 0.25).max(1.5);
 
     if !space_positions.is_empty() {
-        let mut cjk_gaps = Vec::new();
+        let mut cjk_t1 = Vec::new();
+        let mut cjk_t2 = Vec::new();
         for idx in 0..total_glyphs.saturating_sub(1) {
-            if offsets[idx + 1] > offsets[idx] {
+            let tier = tiers.get(idx).copied().unwrap_or(0);
+            if tier > 0 {
                 let (ri, gi, cur_ch) = glyph_meta[idx];
                 let next_ch = glyph_meta[idx + 1].2;
                 let touches_space = cur_ch == Some(' ') || next_ch == Some(' ');
                 let touches_non_ascii =
                     cur_ch.is_some_and(|c| !c.is_ascii()) || next_ch.is_some_and(|c| !c.is_ascii());
                 if !touches_space && touches_non_ascii {
-                    cjk_gaps.push((ri, gi));
+                    if tier == 1 {
+                        cjk_t1.push((ri, gi));
+                    } else {
+                        cjk_t2.push((ri, gi));
+                    }
                 }
             }
         }
 
-        if !cjk_gaps.is_empty() {
-            let avg_fs = if fs_count > 0 {
-                fs_sum / fs_count as f32
-            } else {
-                10.0
-            };
+        if !cjk_t1.is_empty() || !cjk_t2.is_empty() {
             let max_space_add = (avg_fs * 0.25).max(2.2);
-            let total_weight = (space_positions.len() as f32) * 2.0 + (cjk_gaps.len() as f32);
-            let space_add = ((slack * 2.0) / total_weight).min(max_space_add);
-            let rem_slack = (slack - space_add * space_positions.len() as f32).max(0.0);
-            let cjk_add = rem_slack / cjk_gaps.len() as f32;
-            for (ri, gi) in space_positions {
-                runs[ri].glyphs[gi].x_advance_pt += space_add;
-                runs[ri].advance_pt += space_add;
+            let mut rem_slack = slack;
+            // JLREQ §3.8.4 Priority 1: ASCII word spaces + CJK punctuation/autospace boundaries.
+            let p1_weight = (space_positions.len() as f32) * 2.0 + (cjk_t1.len() as f32);
+            if p1_weight > 0.0 {
+                let unit = rem_slack / p1_weight;
+                let space_add = if cjk_t2.is_empty() {
+                    (unit * 2.0).min(max_space_add * 2.0)
+                } else {
+                    (unit * 2.0).min(max_space_add)
+                };
+                let t1_add = if cjk_t2.is_empty() {
+                    unit.min(tier1_cap * 2.0)
+                } else {
+                    unit.min(tier1_cap)
+                };
+                for &(ri, gi) in &space_positions {
+                    runs[ri].glyphs[gi].x_advance_pt += space_add;
+                    runs[ri].advance_pt += space_add;
+                }
+                for &(ri, gi) in &cjk_t1 {
+                    runs[ri].glyphs[gi].x_advance_pt += t1_add;
+                    runs[ri].advance_pt += t1_add;
+                }
+                rem_slack = (rem_slack
+                    - space_add * space_positions.len() as f32
+                    - t1_add * cjk_t1.len() as f32)
+                    .max(0.0);
             }
-            for (ri, gi) in cjk_gaps {
-                runs[ri].glyphs[gi].x_advance_pt += cjk_add;
-                runs[ri].advance_pt += cjk_add;
+            // JLREQ §3.8.4 Priority 2: distribute remaining slack across ideograph/kana gaps.
+            if rem_slack > 0.01 && !cjk_t2.is_empty() {
+                let cjk_add = rem_slack / cjk_t2.len() as f32;
+                for (ri, gi) in cjk_t2 {
+                    runs[ri].glyphs[gi].x_advance_pt += cjk_add;
+                    runs[ri].advance_pt += cjk_add;
+                }
+            } else if rem_slack > 0.01 && !space_positions.is_empty() {
+                let extra = rem_slack / space_positions.len() as f32;
+                for (ri, gi) in space_positions {
+                    runs[ri].glyphs[gi].x_advance_pt += extra;
+                    runs[ri].advance_pt += extra;
+                }
             }
         } else {
             let extra = slack / space_positions.len() as f32;
@@ -527,22 +585,23 @@ fn justify_line_runs(runs: &mut [PositionedRun], max_inline_pt: f32, force_justi
                 runs[ri].advance_pt += extra;
             }
         }
-    } else {
-        let gaps = offsets[total_glyphs];
-        if gaps > 0 && total_glyphs >= 3 {
-            let extra = slack / gaps as f32;
-            let mut idx = 0usize;
-            for run in runs.iter_mut() {
-                if run.inline_math.is_some() || run.inline_ruby.is_some() {
-                    continue;
+    } else if total_glyphs >= 3 || (force_justify && total_glyphs >= 2) {
+        let (deltas, _) = crate::ja::distribute_jlreq_justification(&tiers, slack, tier1_cap);
+        let mut idx = 0usize;
+        for run in runs.iter_mut() {
+            if run.inline_math.is_some()
+                || run.inline_ruby.is_some()
+                || run.inline_warichu.is_some()
+            {
+                continue;
+            }
+            for glyph in &mut run.glyphs {
+                let add = deltas.get(idx).copied().unwrap_or(0.0);
+                if add > 0.0 {
+                    glyph.x_advance_pt += add;
+                    run.advance_pt += add;
                 }
-                for glyph in &mut run.glyphs {
-                    if offsets[idx + 1] > offsets[idx] {
-                        glyph.x_advance_pt += extra;
-                        run.advance_pt += extra;
-                    }
-                    idx += 1;
-                }
+                idx += 1;
             }
         }
     }
@@ -587,36 +646,56 @@ fn apply_line_alignment(
 }
 
 /// Track the same Japanese pair adjustments during fitting and final shaping.
-/// Positive gaps can be reduced before pushing a whole unit to the next line.
+/// Built-in punctuation blanks and positive gaps can be reduced in JLREQ §3.8.2–§3.8.3
+/// priority order before pushing a kinsoku unit to the next line.
 #[derive(Clone, Copy, Default)]
 struct JapaneseSpacing {
     previous: Option<(char, f32)>,
     delta: f32,
     elastic: f32,
+    yakumono_shrink: f32,
     spacing_trim: TextSpacingTrim,
     autospace: TextAutospace,
+    /// Optional override for line-start opening bracket half-width trimming (`Some(false)` for
+    /// `ParagraphStartBracket::FullWidth` on line 0; `Some(true)` for `Flush`/`HalfWidth` on line 0).
+    start_bracket_trim: Option<bool>,
 }
 
 impl JapaneseSpacing {
-    fn with_policy(spacing_trim: TextSpacingTrim, autospace: TextAutospace) -> Self {
+    fn with_policy(
+        spacing_trim: TextSpacingTrim,
+        autospace: TextAutospace,
+        start_bracket_trim: Option<bool>,
+    ) -> Self {
         Self {
             previous: None,
             delta: 0.0,
             elastic: 0.0,
+            yakumono_shrink: 0.0,
             spacing_trim,
             autospace,
+            start_bracket_trim,
         }
     }
 
-    fn consume(&mut self, ch: char, size: f32) -> f32 {
+    fn should_trim_line_start(&self) -> bool {
+        self.start_bracket_trim.unwrap_or(!matches!(
+            self.spacing_trim,
+            TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
+        ))
+    }
+
+    fn consume(&mut self, ch: char, size: f32) -> (f32, f32, f32) {
         use crate::ja::{
-            JlreqCharClass, classify_jlreq, is_jlreq_opening_bracket, is_variation_selector,
-            vertical_yakumono_kerning_em,
+            JlreqCharClass, classify_jlreq, is_cluster_combining_mark, is_jlreq_opening_bracket,
+            jlreq_divided_punct_after_em, jlreq_interior_shrink_em, vertical_yakumono_kerning_em,
         };
-        if is_variation_selector(ch) {
-            return 0.;
+        if is_cluster_combining_mark(ch) {
+            return (0.0, 0.0, 0.0);
         }
         let previous = self.previous.replace((ch, size));
+        let mut shrink_prev = 0.0_f32;
+        let mut shrink_cur = 0.0_f32;
         let adjustment = if let Some((prev, fs)) = previous {
             let japanese = |c| classify_jlreq(c) == JlreqCharClass::FullwidthIdeograph;
             let em = fs.min(size);
@@ -627,20 +706,28 @@ impl JapaneseSpacing {
             } else if self.spacing_trim == TextSpacingTrim::SpaceAll {
                 0.0
             } else {
-                vertical_yakumono_kerning_em(prev, ch) * em
+                let div = jlreq_divided_punct_after_em(prev, ch);
+                if div > 0.0 {
+                    div * em
+                } else {
+                    let kern = vertical_yakumono_kerning_em(prev, ch) * em;
+                    if kern == 0.0 {
+                        let (sa, sb) = jlreq_interior_shrink_em(prev, ch);
+                        shrink_prev = sa * fs;
+                        shrink_cur = sb * size;
+                        self.yakumono_shrink += shrink_prev + shrink_cur;
+                    }
+                    kern
+                }
             }
-        } else if !matches!(
-            self.spacing_trim,
-            TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
-        ) && is_jlreq_opening_bracket(ch)
-        {
+        } else if self.should_trim_line_start() && is_jlreq_opening_bracket(ch) {
             -size * 0.5
         } else {
-            0.
+            0.0
         };
         self.delta += adjustment;
-        self.elastic += adjustment.max(0.);
-        adjustment
+        self.elastic += adjustment.max(0.0);
+        (adjustment, shrink_prev, shrink_cur)
     }
 
     fn end_space(&self) -> f32 {
@@ -667,12 +754,15 @@ fn adjust_japanese_runs(
     limit: f32,
     spacing_trim: TextSpacingTrim,
     autospace: TextAutospace,
+    start_bracket_trim: Option<bool>,
 ) {
-    let mut spacing = JapaneseSpacing::with_policy(spacing_trim, autospace);
+    let mut spacing = JapaneseSpacing::with_policy(spacing_trim, autospace, start_bracket_trim);
     let mut gaps = Vec::new();
-    let mut last = None;
+    // `(run_idx, glyph_idx, max_shrink_pt, shift_ink)` for interior built-in punctuation spaces.
+    let mut interior_shrinks: Vec<(usize, usize, f32, bool)> = Vec::new();
+    let mut last: Option<(usize, usize)> = None;
     for (ri, run) in runs.iter_mut().enumerate() {
-        if run.inline_math.is_some() || run.inline_ruby.is_some() {
+        if run.inline_math.is_some() || run.inline_ruby.is_some() || run.inline_warichu.is_some() {
             spacing.previous = Some((' ', 0.));
             last = None;
             continue;
@@ -690,7 +780,7 @@ fn adjust_japanese_runs(
             else {
                 continue;
             };
-            let raw_shift = spacing.consume(ch, run.font_size_pt);
+            let (raw_shift, shrink_prev, shrink_cur) = spacing.consume(ch, run.font_size_pt);
             // Residual advance normalization: when OpenType `palt`/`halt` already compressed
             // a punctuation glyph toward 0.5em, never double-trim below 0.5em.
             let shift = if raw_shift < 0.0 {
@@ -706,6 +796,14 @@ fn adjust_japanese_runs(
             if shift > 0. {
                 gaps.push((ri, gi, shift));
             }
+            if shrink_prev > 0.0
+                && let Some((pri, pgi)) = last
+            {
+                interior_shrinks.push((pri, pgi, shrink_prev, false));
+            }
+            if shrink_cur > 0.0 {
+                interior_shrinks.push((ri, gi, shrink_cur, true));
+            }
             last = Some((ri, gi));
         }
     }
@@ -714,7 +812,7 @@ fn adjust_japanese_runs(
         return;
     }
     let mut needed = excess;
-    // First remove only the trailing blank half of an end mark.
+    // Step 1 (JLREQ §3.8.2): remove the trailing blank half of an end closing mark/comma/period.
     if let Some((ri, gi)) = last {
         let r = &mut runs[ri];
         let g = &mut r.glyphs[gi];
@@ -725,6 +823,38 @@ fn adjust_japanese_runs(
         r.advance_pt -= trim;
         needed -= trim;
     }
+    // Step 2 (JLREQ §3.8.2–§3.8.3): compress interior built-in punctuation spaces proportionally
+    // without ever collapsing any glyph below 0.5em.
+    if needed > 0.0 && !interior_shrinks.is_empty() {
+        let avail: Vec<(usize, usize, f32, bool)> = interior_shrinks
+            .into_iter()
+            .filter_map(|(ri, gi, cap, shift_ink)| {
+                let r = &runs[ri];
+                let room = (r.glyphs[gi].x_advance_pt - r.font_size_pt * 0.5).max(0.0);
+                let usable = cap.min(room);
+                (usable > 0.01).then_some((ri, gi, usable, shift_ink))
+            })
+            .collect();
+        let total_avail: f32 = avail.iter().map(|x| x.2).sum();
+        if total_avail > 0.0 {
+            let ratio = (needed / total_avail).min(1.0);
+            for (ri, gi, usable, shift_ink) in avail {
+                let r = &mut runs[ri];
+                let g = &mut r.glyphs[gi];
+                let room = (g.x_advance_pt - r.font_size_pt * 0.5).max(0.0);
+                let trim = (usable * ratio).min(room);
+                if trim > 0.0 {
+                    if shift_ink {
+                        g.x_offset_pt -= trim;
+                    }
+                    g.x_advance_pt -= trim;
+                    r.advance_pt -= trim;
+                    needed = (needed - trim).max(0.0);
+                }
+            }
+        }
+    }
+    // Step 3 (JLREQ §3.8.3): recover elastic positive gaps (autospace & divided punctuation).
     if needed > 0. && spacing.elastic > 0. {
         let ratio = (needed / spacing.elastic).min(1.);
         for (ri, gi, gap) in gaps {
@@ -741,6 +871,7 @@ struct PendingLine {
     spacing: Option<JapaneseSpacing>,
     spacing_trim: TextSpacingTrim,
     autospace: TextAutospace,
+    start_bracket_trim: Option<bool>,
     limit: f32,
     runs: Vec<PositionedRun>,
     footnote_calls: Vec<(usize, BoxId)>,
@@ -749,6 +880,33 @@ struct PendingLine {
     descent_pt: f32,
     line_height_pt: f32,
     has_preserve_ws: bool,
+}
+
+fn effective_horizontal_cjk_features(
+    base: &[OpenTypeFeature],
+    trim: TextSpacingTrim,
+) -> std::borrow::Cow<'_, [OpenTypeFeature]> {
+    match trim {
+        TextSpacingTrim::SpaceAll => {
+            let mut out = base.to_vec();
+            for tag in [*b"chws", *b"halt", *b"palt"] {
+                if !out.iter().any(|f| f.tag == tag) {
+                    out.push(OpenTypeFeature::new(tag, 0));
+                }
+            }
+            std::borrow::Cow::Owned(crate::font::canonicalize_features(&out))
+        }
+        TextSpacingTrim::TrimAll => {
+            if base.iter().any(|f| f.tag == *b"halt" || f.tag == *b"palt") {
+                std::borrow::Cow::Borrowed(base)
+            } else {
+                let mut out = base.to_vec();
+                out.push(OpenTypeFeature::new(*b"halt", 1));
+                std::borrow::Cow::Owned(crate::font::canonicalize_features(&out))
+            }
+        }
+        _ => std::borrow::Cow::Borrowed(base),
+    }
 }
 
 fn word_spacing_delta(text: &str, word_spacing_pt: f32) -> f32 {
@@ -805,12 +963,15 @@ impl PendingLine {
         strict: bool,
         spacing_trim: TextSpacingTrim,
         autospace: TextAutospace,
+        start_bracket_trim: Option<bool>,
         limit: f32,
     ) -> Self {
         Self {
-            spacing: strict.then(|| JapaneseSpacing::with_policy(spacing_trim, autospace)),
+            spacing: strict
+                .then(|| JapaneseSpacing::with_policy(spacing_trim, autospace, start_bracket_trim)),
             spacing_trim,
             autospace,
+            start_bracket_trim,
             limit,
             runs: Vec::new(),
             footnote_calls: Vec::new(),
@@ -827,6 +988,7 @@ impl PendingLine {
             self.spacing.is_some(),
             self.spacing_trim,
             self.autospace,
+            None,
             limit,
         )
     }
@@ -849,7 +1011,7 @@ impl PendingLine {
             self.has_preserve_ws = true;
         } else if let Some(spacing) = &mut self.spacing {
             for c in run_text.chars() {
-                self.cursor_x += spacing.consume(c, span.font_size_pt);
+                self.cursor_x += spacing.consume(c, span.font_size_pt).0;
             }
         }
         if let Some(fc) = span.footnote_call
@@ -864,6 +1026,8 @@ impl PendingLine {
             span.optical_sizing == FontOpticalSizing::Auto,
             &span.font_variations,
         );
+        let eff_features =
+            effective_horizontal_cjk_features(&span.font_features, self.spacing_trim);
         let is_rtl = span.bidi_level % 2 == 1;
         let adv = premeasured_adv.unwrap_or_else(|| {
             (session.measure_run_advance_full(
@@ -871,7 +1035,7 @@ impl PendingLine {
                 run_text,
                 span.font_size_pt,
                 is_rtl,
-                &span.font_features,
+                &eff_features,
                 &resolved_vars,
                 span.lang.as_deref(),
                 span.letter_spacing_pt,
@@ -881,6 +1045,46 @@ impl PendingLine {
         let m = fonts.metrics(font_id, span.font_size_pt);
         self.ascent_pt = self.ascent_pt.max(m.ascent_pt);
         self.descent_pt = self.descent_pt.max(m.descent_pt);
+
+        let emphasis_mark = span.emphasis_mark.map(|m_ch| {
+            let em_fs = (span.font_size_pt * 0.5).max(4.5);
+            let resolved = crate::ja::resolve_emphasis_glyph(m_ch, fonts);
+            let m_fid = fonts
+                .select_font_for_char_family(
+                    resolved,
+                    span.font_family.as_deref(),
+                    false,
+                    false,
+                    false,
+                )
+                .unwrap_or(font_id);
+            let mut m_buf = [0u8; 4];
+            let m_str = resolved.encode_utf8(&mut m_buf);
+            let m_shaped = fonts.shape_run(m_fid, m_str, em_fs);
+            let em_m = fonts.metrics(m_fid, em_fs);
+            let em_asc = if em_m.ascent_pt > 0.0 {
+                em_m.ascent_pt
+            } else {
+                em_fs * 0.85
+            };
+            let em_desc = if em_m.descent_pt > 0.0 {
+                em_m.descent_pt
+            } else {
+                em_fs * 0.25
+            };
+            let gap = (span.font_size_pt * 0.08).max(0.6);
+            let y_offset_pt = -(m.ascent_pt + gap + em_desc);
+            self.ascent_pt = self.ascent_pt.max(m.ascent_pt + gap + em_desc + em_asc);
+            HorizontalEmphasisMark {
+                font_id: m_fid,
+                font_size_pt: em_fs,
+                text: m_str.to_owned(),
+                glyphs: m_shaped.glyphs,
+                advance_pt: m_shaped.advance_pt,
+                y_offset_pt,
+            }
+        });
+
         let lh = line_height_override
             .map(|mult| span.font_size_pt * mult)
             .unwrap_or(m.line_height_pt)
@@ -900,7 +1104,7 @@ impl PendingLine {
         self.runs.push(PositionedRun {
             font_id,
             font_size_pt: span.font_size_pt,
-            font_features: span.font_features.clone(),
+            font_features: eff_features.into_owned(),
             font_variations: resolved_vars,
             bidi_level: span.bidi_level,
             lang: span.lang.clone(),
@@ -922,6 +1126,8 @@ impl PendingLine {
             word_spacing_pt: span.word_spacing_pt,
             inline_math: None,
             inline_ruby: None,
+            inline_warichu: None,
+            emphasis_mark,
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
             text_shadow: span.text_shadow.clone(),
@@ -975,6 +1181,8 @@ impl PendingLine {
             word_spacing_pt: 0.0,
             inline_math: Some(math),
             inline_ruby: None,
+            inline_warichu: None,
+            emphasis_mark: None,
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
             text_shadow: None,
@@ -1028,6 +1236,63 @@ impl PendingLine {
             word_spacing_pt: 0.0,
             inline_math: None,
             inline_ruby: Some(ruby),
+            inline_warichu: None,
+            emphasis_mark: None,
+            overprint: span.overprint,
+            processing_step: span.processing_step.clone(),
+            text_shadow: None,
+        });
+        self.cursor_x += adv;
+    }
+
+    fn push_warichu_box(
+        &mut self,
+        warichu: HorizontalWarichuBox,
+        span: &InlineSpan,
+        line_height_override: Option<f32>,
+    ) {
+        if let Some(fc) = span.footnote_call
+            && !self.footnote_calls.contains(&fc)
+        {
+            self.footnote_calls.push(fc);
+        }
+        let adv = warichu.width_pt;
+        self.ascent_pt = self.ascent_pt.max(warichu.ascent_pt);
+        self.descent_pt = self.descent_pt.max(warichu.descent_pt);
+        let min_lh = line_height_override
+            .map(|mult| span.font_size_pt * mult)
+            .unwrap_or(span.font_size_pt * 1.35);
+        self.line_height_pt = self
+            .line_height_pt
+            .max(min_lh)
+            .max(self.ascent_pt + self.descent_pt + 1.5);
+        self.runs.push(PositionedRun {
+            font_id: FontId(0),
+            font_size_pt: span.font_size_pt,
+            font_features: Vec::new(),
+            font_variations: Vec::new(),
+            bidi_level: span.bidi_level,
+            lang: span.lang.clone(),
+            color: span.color,
+            paint: span.paint.clone(),
+            text: String::new(),
+            glyphs: Vec::new(),
+            inline_offset_pt: self.cursor_x,
+            advance_pt: adv,
+            baseline_shift_pt: 0.0,
+            href: span.href.clone(),
+            underline: span.underline,
+            line_through: span.line_through,
+            underline_offset_pt: span.underline_offset_pt,
+            decoration_thickness_pt: span.decoration_thickness_pt,
+            inline_bg: span.inline_bg.clone(),
+            inline_border: span.inline_border.clone(),
+            letter_spacing_pt: 0.0,
+            word_spacing_pt: 0.0,
+            inline_math: None,
+            inline_ruby: None,
+            inline_warichu: Some(warichu),
+            emphasis_mark: None,
             overprint: span.overprint,
             processing_step: span.processing_step.clone(),
             text_shadow: None,
@@ -1039,6 +1304,7 @@ impl PendingLine {
         while let Some(last) = self.runs.last_mut() {
             if last.inline_math.is_none()
                 && last.inline_ruby.is_none()
+                && last.inline_warichu.is_none()
                 && last.text.chars().all(|c| c == ' ')
             {
                 self.cursor_x = (self.cursor_x - last.advance_pt).max(0.0);
@@ -1066,6 +1332,8 @@ impl PendingLine {
                 && run.inline_math.is_none()
                 && last.inline_ruby.is_none()
                 && run.inline_ruby.is_none()
+                && last.inline_warichu.is_none()
+                && run.inline_warichu.is_none()
                 && last.font_id == run.font_id
                 && (last.font_size_pt - run.font_size_pt).abs() < 0.001
                 && last.font_features == run.font_features
@@ -1082,6 +1350,7 @@ impl PendingLine {
                 && last.line_through == run.line_through
                 && last.inline_bg == run.inline_bg
                 && last.inline_border == run.inline_border
+                && last.emphasis_mark == run.emphasis_mark
                 && last.text_shadow == run.text_shadow
             {
                 last.text.push_str(&run.text);
@@ -1092,6 +1361,7 @@ impl PendingLine {
         for run in &mut merged {
             if run.inline_math.is_none()
                 && run.inline_ruby.is_none()
+                && run.inline_warichu.is_none()
                 && run.glyphs.is_empty()
                 && !run.text.is_empty()
             {
@@ -1115,19 +1385,29 @@ impl PendingLine {
                 run.glyphs = shaped.glyphs;
             }
         }
+        // JLREQ §3.3.3 & §3.3.4: apply horizontal ruby overhang over eligible adjacent kana/kanji
+        // and line-start shoulder / line-end foot alignment before finalizing run X offsets.
+        apply_line_ruby_overhang(&mut merged);
         // JLREQ §3.1.5: half-width line-start opening bracket kerning (行頭始め括弧半角起こし)
         // on wrapped prose lines (skip preserve_whitespace / <pre> blocks).
         if self.spacing.is_some() && !self.has_preserve_ws {
-            adjust_japanese_runs(&mut merged, self.limit, self.spacing_trim, self.autospace);
+            adjust_japanese_runs(
+                &mut merged,
+                self.limit,
+                self.spacing_trim,
+                self.autospace,
+                self.start_bracket_trim,
+            );
         } else if trim_end
             && !self.has_preserve_ws
-            && !matches!(
+            && self.start_bracket_trim.unwrap_or(!matches!(
                 self.spacing_trim,
                 TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
-            )
+            ))
             && let Some(first_run) = merged.first_mut()
             && first_run.inline_math.is_none()
             && first_run.inline_ruby.is_none()
+            && first_run.inline_warichu.is_none()
             && first_run
                 .text
                 .chars()
@@ -1168,6 +1448,90 @@ impl PendingLine {
             descent_pt: self.descent_pt,
             line_height_pt: self.line_height_pt,
             footnote_calls: self.footnote_calls,
+        }
+    }
+}
+
+/// Apply JLREQ §3.3.3 overhang and §3.3.4 line-start shoulder / line-end foot alignment to any
+/// horizontal ruby boxes on a finalized line.
+fn apply_line_ruby_overhang(merged: &mut [PositionedRun]) {
+    let n = merged.len();
+    for ri in 0..n {
+        let Some((nat_base_w, max_ruby_w, ruby_fs)) = merged[ri]
+            .inline_ruby
+            .as_ref()
+            .map(|r| (r.natural_base_width_pt, r.width_pt, r.ruby_font_size_pt))
+        else {
+            continue;
+        };
+        if max_ruby_w <= nat_base_w + 0.01 {
+            continue;
+        }
+        let excess = max_ruby_w - nat_base_w;
+        let is_line_start = ri == 0;
+        let is_line_end = ri + 1 == n;
+
+        let neighbor_cap = |idx: usize, take_last: bool, shared: bool| -> f32 {
+            let r = &merged[idx];
+            if r.inline_math.is_some()
+                || r.inline_ruby.is_some()
+                || r.inline_warichu.is_some()
+                || r.glyphs.is_empty()
+            {
+                return 0.0;
+            }
+            let clusters = crate::ja::iter_ivs_clusters(&r.text);
+            let ch = if take_last {
+                clusters.last().map(|c| c.base)
+            } else {
+                clusters.first().map(|c| c.base)
+            };
+            let Some(ch) = ch else {
+                return 0.0;
+            };
+            let mut cap = crate::ja::ruby_overhang_limit_ruby_em(ch) * ruby_fs;
+            if cap <= 0.0 {
+                return 0.0;
+            }
+            if shared {
+                cap *= 0.5;
+            }
+            let glyph_adv = if take_last {
+                r.glyphs.last().map_or(0.0, |g| g.x_advance_pt)
+            } else {
+                r.glyphs.first().map_or(0.0, |g| g.x_advance_pt)
+            };
+            cap.min(glyph_adv * 0.5).max(0.0)
+        };
+
+        let over_b = if ri > 0 {
+            let prev_single = crate::ja::iter_ivs_clusters(&merged[ri - 1].text).len() == 1;
+            let shared_prev = prev_single && ri >= 2 && merged[ri - 2].inline_ruby.is_some();
+            let want = if is_line_end && !is_line_start {
+                excess
+            } else {
+                excess * 0.5
+            };
+            want.min(neighbor_cap(ri - 1, true, shared_prev))
+        } else {
+            0.0
+        };
+        let over_a = if ri + 1 < n {
+            let next_single = crate::ja::iter_ivs_clusters(&merged[ri + 1].text).len() == 1;
+            let shared_next = next_single && ri + 2 < n && merged[ri + 2].inline_ruby.is_some();
+            let want = if is_line_start && !is_line_end {
+                excess
+            } else {
+                excess * 0.5
+            };
+            want.min(neighbor_cap(ri + 1, false, shared_next))
+        } else {
+            0.0
+        };
+
+        if let Some(ruby) = merged[ri].inline_ruby.as_mut() {
+            ruby::apply_horizontal_ruby_overhang(ruby, over_b, over_a, is_line_start, is_line_end);
+            merged[ri].advance_pt = ruby.width_pt;
         }
     }
 }
@@ -1279,6 +1643,8 @@ fn layout_leader_spans(
             word_spacing_pt: 0.0,
             inline_math: None,
             inline_ruby: None,
+            inline_warichu: None,
+            emphasis_mark: None,
             overprint: leader_span.overprint,
             processing_step: leader_span.processing_step.clone(),
             text_shadow: None,
@@ -1352,6 +1718,8 @@ pub struct HorizontalTextPolicy {
     pub direction: Direction,
     /// Bidirectional algorithm mode (`unicode-bidi`).
     pub unicode_bidi: UnicodeBidi,
+    /// JLREQ §3.1.5 paragraph-start opening bracket alignment (`-sorane-paragraph-start-bracket`).
+    pub paragraph_start_bracket: ParagraphStartBracket,
 }
 
 impl From<&crate::style::ComputedStyle> for HorizontalTextPolicy {
@@ -1374,6 +1742,7 @@ impl From<&crate::style::ComputedStyle> for HorizontalTextPolicy {
             hanging_punctuation: style.hanging_punctuation,
             direction: style.direction,
             unicode_bidi: style.unicode_bidi,
+            paragraph_start_bracket: style.paragraph_start_bracket(),
         }
     }
 }
@@ -1410,6 +1779,7 @@ fn preprocess_bidi_spans(
     for sp in spans {
         if sp.inline_math.is_some()
             || sp.inline_ruby.is_some()
+            || sp.inline_warichu.is_some()
             || sp.leader_pattern.is_some()
             || sp.text.is_empty()
         {
@@ -1526,7 +1896,7 @@ pub fn layout_inline_spans_with_policy(
 }
 
 /// Like [`layout_inline_spans_with_policy`], reusing a caller-owned [`crate::font::ShapingSession`]
-/// so `rustybuzz::Face` handles are parsed once across an entire document.
+/// so `harfrust::ShaperFont` handles are parsed once across an entire document.
 pub(crate) fn layout_inline_spans_with_policy_session(
     spans: &[InlineSpan],
     max_inline_pt: f32,
@@ -1550,7 +1920,31 @@ pub(crate) fn layout_inline_spans_with_policy_session(
     let (base_rtl, bidi_owned) = preprocess_bidi_spans(spans, policy);
     let spans: &[InlineSpan] = bidi_owned.as_deref().unwrap_or(spans);
     let max_w = max_inline_pt.max(12.0);
-    let indent = opts.first_line_indent_pt.clamp(-max_w, max_w * 0.5);
+    let starts_with_open_bracket = spans
+        .iter()
+        .find_map(|s| {
+            if s.inline_math.is_some() || s.inline_ruby.is_some() || s.inline_warichu.is_some() {
+                return Some(false);
+            }
+            let t = if s.preserve_whitespace {
+                s.text.as_str()
+            } else {
+                s.text.trim_start_matches(|c: char| c.is_ascii_whitespace())
+            };
+            t.chars().next().map(crate::ja::is_jlreq_opening_bracket)
+        })
+        .unwrap_or(false);
+    let raw_indent = opts.first_line_indent_pt.clamp(-max_w, max_w * 0.5);
+    let (indent, first_start_bracket_trim) = if starts_with_open_bracket {
+        match policy.paragraph_start_bracket {
+            ParagraphStartBracket::Auto => (raw_indent, None),
+            ParagraphStartBracket::Flush => (0.0, Some(true)),
+            ParagraphStartBracket::HalfWidth => (raw_indent, Some(true)),
+            ParagraphStartBracket::FullWidth => (raw_indent, Some(false)),
+        }
+    } else {
+        (raw_indent, None)
+    };
     let first_max_w = (max_w - indent).max(12.0);
     let align = if base_rtl {
         match opts.align {
@@ -1586,6 +1980,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
             max_w,
             first_max_w,
             indent,
+            first_start_bracket_trim,
             eff_opts,
             policy,
             &segmenter,
@@ -1611,6 +2006,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
         line_break == LineBreak::Strict,
         policy.spacing_trim,
         policy.autospace,
+        first_start_bracket_trim,
         eff_first_w,
     );
 
@@ -1700,6 +2096,39 @@ pub(crate) fn layout_inline_spans_with_policy_session(
             cur.push_ruby_box(ruby_box, span, line_height_override);
             continue;
         }
+        if let Some(ref warichu) = span.inline_warichu {
+            let cur_max_w = if lines.is_empty() {
+                eff_first_w
+            } else {
+                eff_max_w
+            };
+            let boxes = layout_horizontal_warichu(warichu, span, cur_max_w, fonts);
+            for wbox in boxes {
+                if wbox.width_pt <= 0.0 && wbox.top_runs.is_empty() && wbox.bottom_runs.is_empty() {
+                    continue;
+                }
+                let lim = if lines.is_empty() {
+                    eff_first_w
+                } else {
+                    eff_max_w
+                };
+                if !cur.is_empty() && cur.cursor_x + wbox.width_pt > lim {
+                    flush_line(
+                        &mut cur,
+                        &mut lines,
+                        &mut forced_break_indices,
+                        true,
+                        false,
+                        session,
+                    );
+                }
+                if let Some(spacing) = &mut cur.spacing {
+                    spacing.previous = Some((' ', 0.));
+                }
+                cur.push_warichu_box(wbox, span, line_height_override);
+            }
+            continue;
+        }
         if let Some(ref math_node) = span.inline_math {
             let env = crate::math::MathEnv {
                 base_font_size_pt: span.font_size_pt.clamp(6.0, 48.0),
@@ -1757,6 +2186,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
                         true,
                         Hyphens::None,
                         HangingPunctuation::None,
+                        line_break,
                     );
                 }
                 if segments.peek().is_some() {
@@ -1861,6 +2291,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
                     && !s.no_wrap
                     && s.inline_math.is_none()
                     && s.inline_ruby.is_none()
+                    && s.inline_warichu.is_none()
             }) {
                 text.push_str(&collapse_whitespace(&next.text));
                 styles.push((text.len(), next));
@@ -1879,6 +2310,7 @@ pub(crate) fn layout_inline_spans_with_policy_session(
                     false,
                     policy.hyphens,
                     policy.hanging_punctuation,
+                    line_break,
                 );
             }
         }
@@ -2049,6 +2481,33 @@ fn greedy_hyphen_candidates(raw: &str, hyphens: Hyphens) -> (String, Vec<usize>)
     }
 }
 
+fn is_kinsoku_segment(runs: &[(FontId, &str, &InlineSpan, f32)], line_break: LineBreak) -> bool {
+    let mut first_ch: Option<char> = None;
+    let mut last_ch: Option<char> = None;
+    let mut prev_ch: Option<char> = None;
+    let mut has_inseparable = false;
+    for &(_, part, _, _) in runs {
+        for ch in part
+            .chars()
+            .filter(|&c| c != '\u{00AD}' && !c.is_whitespace())
+        {
+            if first_ch.is_none() {
+                first_ch = Some(ch);
+            }
+            if let Some(p) = prev_ch
+                && crate::ja::is_inseparable_pair(p, ch)
+            {
+                has_inseparable = true;
+            }
+            prev_ch = Some(ch);
+            last_ch = Some(ch);
+        }
+    }
+    has_inseparable
+        || first_ch.is_some_and(crate::ja::is_kinsoku_no_end)
+        || last_ch.is_some_and(|c| crate::ja::is_kinsoku_no_start(c, line_break))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_text_chunk(
     text: &str,
@@ -2063,6 +2522,7 @@ fn place_text_chunk(
     preserve_ws: bool,
     hyphens: Hyphens,
     hanging: HangingPunctuation,
+    line_break: LineBreak,
 ) {
     let mut start = 0;
     let mut style_index = 0;
@@ -2114,6 +2574,7 @@ fn place_text_chunk(
             0.0
         };
         let available = base_available + end_hang_slack;
+        let kinsoku_seg = !preserve_ws && is_kinsoku_segment(&runs, line_break);
         let adjustment = |state: Option<JapaneseSpacing>| {
             let Some(mut trial) = state.filter(|_| !preserve_ws) else {
                 return 0.;
@@ -2121,10 +2582,15 @@ fn place_text_chunk(
             let before = trial.delta;
             for &(_, part, span, _) in &runs {
                 for c in part.chars().filter(|&c| c != '\u{00AD}') {
-                    trial.consume(c, span.font_size_pt);
+                    let _ = trial.consume(c, span.font_size_pt);
                 }
             }
-            trial.delta - before - trial.elastic - trial.end_space()
+            let interior_shrink = if kinsoku_seg {
+                trial.yakumono_shrink
+            } else {
+                0.0
+            };
+            trial.delta - before - trial.elastic - trial.end_space() - interior_shrink
         };
 
         // Try greedy hyphenation split for a single-run overflowing token when `hyphens` allows it.

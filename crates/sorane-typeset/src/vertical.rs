@@ -8,17 +8,18 @@ use serde::Serialize;
 
 use crate::{
     box_tree::BoxId,
-    font::{FontBundle, FontId, OpenTypeFeature, ShapedGlyph},
+    font::{FontBundle, FontId, FontVariation, OpenTypeFeature, ShapedGlyph},
     inline::{ColorRgba, PaintColor},
     ja::{
         JlreqCharClass, VerticalOrientation, classify_jlreq, is_hanging_punctuation_end,
         is_inseparable_pair, is_jlreq_opening_bracket, is_kinsoku_no_end, is_kinsoku_no_start,
-        iter_ivs_clusters, ruby_overhang_limit_ruby_em, vertical_orientation,
+        is_uax50_transformed_rotated, iter_ivs_clusters, jlreq_divided_punct_after_em,
+        jlreq_interior_shrink_em, ruby_overhang_limit_ruby_em, vertical_orientation,
         vertical_yakumono_kerning_em,
     },
     style::{
-        HangingPunctuation, LineBreak, OverprintMode, ProcessingStep, RubyAlign, RubyPosition,
-        TextAutospace, TextOrientation, TextSpacingTrim, TextWrap,
+        HangingPunctuation, LineBreak, OverprintMode, ParagraphStartBracket, ProcessingStep,
+        RubyAlign, RubyPosition, TextAutospace, TextOrientation, TextSpacingTrim, TextWrap,
     },
 };
 
@@ -213,6 +214,14 @@ pub enum VerticalInlineItem {
         /// Wrapped vertical inline item.
         inner: Box<VerticalInlineItem>,
     },
+    /// Wrapper attaching OpenType Variable Font axis coordinates (`font-variation-settings` /
+    /// `font-weight` / `font-optical-sizing`) to any [`VerticalInlineItem`].
+    VariationWrapped {
+        /// Canonical OpenType variation settings (`wght`, `opsz`, etc.).
+        font_variations: Vec<FontVariation>,
+        /// Wrapped vertical inline item.
+        inner: Box<VerticalInlineItem>,
+    },
 }
 
 /// A positioned glyph run within a [`VerticalShapedLine`].
@@ -260,6 +269,9 @@ pub struct VerticalPositionedRun {
     /// Optional ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_step: Option<ProcessingStep>,
+    /// Resolved OpenType Variable Font axis coordinates applied to this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_variations: Vec<FontVariation>,
 }
 
 impl VerticalPositionedRun {
@@ -373,44 +385,97 @@ struct VAtom {
     inline_bg_paint: Option<PaintColor>,
     overprint: OverprintMode,
     processing_step: Option<ProcessingStep>,
+    font_variations: Vec<FontVariation>,
 }
 
-fn unwrap_prepress(
-    mut item: &VerticalInlineItem,
-) -> (
-    &VerticalInlineItem,
-    Option<&PaintColor>,
-    Option<&PaintColor>,
+type UnwrappedVerticalItem<'a> = (
+    &'a VerticalInlineItem,
+    Option<&'a PaintColor>,
+    Option<&'a PaintColor>,
     OverprintMode,
-    Option<&ProcessingStep>,
-) {
+    Option<&'a ProcessingStep>,
+    &'a [FontVariation],
+);
+
+fn unwrap_prepress(mut item: &VerticalInlineItem) -> UnwrappedVerticalItem<'_> {
     let mut paint: Option<&PaintColor> = None;
     let mut inline_bg_paint: Option<&PaintColor> = None;
     let mut overprint = OverprintMode::Auto;
     let mut processing_step: Option<&ProcessingStep> = None;
-    while let VerticalInlineItem::PrepressWrapped {
-        paint: p,
-        inline_bg_paint: bg,
-        overprint: op,
-        processing_step: ps,
-        inner,
-    } = item
-    {
-        if paint.is_none() {
-            paint = p.as_ref();
+    let mut font_variations: &[FontVariation] = &[];
+    loop {
+        match item {
+            VerticalInlineItem::PrepressWrapped {
+                paint: p,
+                inline_bg_paint: bg,
+                overprint: op,
+                processing_step: ps,
+                inner,
+            } => {
+                if paint.is_none() {
+                    paint = p.as_ref();
+                }
+                if inline_bg_paint.is_none() {
+                    inline_bg_paint = bg.as_ref();
+                }
+                if overprint == OverprintMode::Auto && *op != OverprintMode::Auto {
+                    overprint = *op;
+                }
+                if processing_step.is_none() {
+                    processing_step = ps.as_ref();
+                }
+                item = inner.as_ref();
+            }
+            VerticalInlineItem::VariationWrapped {
+                font_variations: vars,
+                inner,
+            } => {
+                if font_variations.is_empty() && !vars.is_empty() {
+                    font_variations = vars.as_slice();
+                }
+                item = inner.as_ref();
+            }
+            _ => break,
         }
-        if inline_bg_paint.is_none() {
-            inline_bg_paint = bg.as_ref();
-        }
-        if overprint == OverprintMode::Auto && *op != OverprintMode::Auto {
-            overprint = *op;
-        }
-        if processing_step.is_none() {
-            processing_step = ps.as_ref();
-        }
-        item = inner.as_ref();
     }
-    (item, paint, inline_bg_paint, overprint, processing_step)
+    (
+        item,
+        paint,
+        inline_bg_paint,
+        overprint,
+        processing_step,
+        font_variations,
+    )
+}
+
+fn effective_vertical_cjk_features(
+    base: &[OpenTypeFeature],
+    trim: TextSpacingTrim,
+) -> Vec<OpenTypeFeature> {
+    let mut out = base.to_vec();
+    match trim {
+        TextSpacingTrim::SpaceAll => {
+            for tag in [*b"vchw", *b"vhal", *b"vpal"] {
+                if !out.iter().any(|f| f.tag == tag) {
+                    out.push(OpenTypeFeature::new(tag, 0));
+                }
+            }
+        }
+        TextSpacingTrim::TrimAll => {
+            if !out.iter().any(|f| f.tag == *b"vhal" || f.tag == *b"vpal") {
+                out.push(OpenTypeFeature::new(*b"vhal", 1));
+            }
+            if !out.iter().any(|f| f.tag == *b"vkrn") {
+                out.push(OpenTypeFeature::new(*b"vkrn", 1));
+            }
+        }
+        _ => {
+            if !out.iter().any(|f| f.tag == *b"vkrn") {
+                out.push(OpenTypeFeature::new(*b"vkrn", 1));
+            }
+        }
+    }
+    crate::font::canonicalize_features(&out)
 }
 
 /// Extended layout options for vertical (`vertical-rl`) inline flow.
@@ -484,6 +549,8 @@ pub fn layout_vertical_items_with_options(
             spacing_trim: TextSpacingTrim::Normal,
             autospace: TextAutospace::Normal,
             text_wrap: TextWrap::Wrap,
+            paragraph_start_bracket: ParagraphStartBracket::Auto,
+            jidori_target_pt: None,
         },
         hanging,
         line_height_mult,
@@ -503,6 +570,8 @@ pub struct VerticalTextPolicy {
     pub autospace: TextAutospace,
     /// Paragraph line-breaking strategy (`text-wrap`).
     pub text_wrap: TextWrap,
+    /// JLREQ §3.1.5 paragraph-start opening bracket alignment (`-sorane-paragraph-start-bracket`).
+    pub paragraph_start_bracket: ParagraphStartBracket,
 }
 
 impl From<&crate::style::ComputedStyle> for VerticalTextPolicy {
@@ -516,6 +585,7 @@ impl From<&crate::style::ComputedStyle> for VerticalTextPolicy {
             },
             autospace: style.text_autospace,
             text_wrap: style.text_wrap,
+            paragraph_start_bracket: style.paragraph_start_bracket(),
         }
     }
 }
@@ -539,6 +609,8 @@ pub fn layout_vertical_items_with_policy(
             spacing_trim: policy.spacing_trim,
             autospace: policy.autospace,
             text_wrap: policy.text_wrap,
+            paragraph_start_bracket: policy.paragraph_start_bracket,
+            jidori_target_pt: None,
         },
         hanging,
         line_height_mult,
@@ -553,6 +625,8 @@ pub(crate) struct VerticalSpacing {
     pub(crate) spacing_trim: TextSpacingTrim,
     pub(crate) autospace: TextAutospace,
     pub(crate) text_wrap: TextWrap,
+    pub(crate) paragraph_start_bracket: ParagraphStartBracket,
+    pub(crate) jidori_target_pt: Option<f32>,
 }
 
 impl VerticalSpacing {
@@ -579,6 +653,8 @@ impl From<&crate::style::ComputedStyle> for VerticalSpacing {
             },
             autospace: style.text_autospace,
             text_wrap: style.text_wrap,
+            paragraph_start_bracket: style.paragraph_start_bracket(),
+            jidori_target_pt: None,
         }
     }
 }
@@ -650,19 +726,42 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
         let line_langs = lines.iter().map(|l| vec![None; l.runs.len()]).collect();
         return (lines, line_langs);
     }
-    let indent = opts
+    let raw_indent = opts
         .first_line_indent_pt
         .clamp(-max_inline_pt.max(24.0), max_inline_pt.max(24.0) * 0.5);
-    let atoms = atomize_items(items, item_langs, fonts, max_inline_pt.max(24.0));
+    let atoms = atomize_items(
+        items,
+        item_langs,
+        fonts,
+        max_inline_pt.max(24.0),
+        spacing.spacing_trim,
+    );
     if atoms.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let starts_with_open_bracket = atoms
+        .iter()
+        .find(|a| !is_vertical_ascii_space(a))
+        .is_some_and(|a| {
+            matches!(a.kind, VAtomKind::Upright { .. }) && is_jlreq_opening_bracket(a.first_char)
+        });
+    let (indent, first_start_bracket_trim) = if starts_with_open_bracket {
+        match spacing.paragraph_start_bracket {
+            ParagraphStartBracket::Auto => (raw_indent, None),
+            ParagraphStartBracket::Flush => (0.0, Some(true)),
+            ParagraphStartBracket::HalfWidth => (raw_indent, Some(true)),
+            ParagraphStartBracket::FullWidth => (raw_indent, Some(false)),
+        }
+    } else {
+        (raw_indent, None)
+    };
 
     if matches!(spacing.text_wrap, TextWrap::Pretty | TextWrap::Balance)
         && let Some(opt_lines) = try_layout_vertical_optimal(
             &atoms,
             max_h,
             indent,
+            first_start_bracket_trim,
             spacing,
             hanging,
             line_height_mult,
@@ -673,9 +772,14 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
         return opt_lines;
     }
 
-    let line_start_trim = |cur: &[VAtom], a: &VAtom| -> f32 {
+    let line_start_trim = |is_first_line: bool, cur: &[VAtom], a: &VAtom| -> f32 {
+        let should_trim = if is_first_line {
+            first_start_bracket_trim.unwrap_or_else(|| spacing.trim_line_start())
+        } else {
+            spacing.trim_line_start()
+        };
         if cur.is_empty()
-            && spacing.trim_line_start()
+            && should_trim
             && line_break != LineBreak::Anywhere
             && matches!(a.kind, VAtomKind::Upright { .. })
             && is_jlreq_opening_bracket(a.first_char)
@@ -692,7 +796,7 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
             && let Some(first) = cur_atoms.first()
             && crate::ja::is_hanging_punctuation_start(first.first_char, hanging)
         {
-            let start_trim = line_start_trim(&[], first);
+            let start_trim = line_start_trim(true, &[], first);
             let hang_w = (first.advance_pt - start_trim).max(0.0);
             return base - hang_w;
         }
@@ -704,16 +808,23 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
     let mut cur: Vec<VAtom> = Vec::new();
     let mut cursor_y = indent;
     let mut elastic = 0_f32;
+    let mut yakumono_shrink = 0_f32;
 
     let mut atoms: std::collections::VecDeque<VAtom> = atoms.into();
     while let Some(atom) = atoms.pop_front() {
         if matches!(atom.kind, VAtomKind::Break) {
-            let line_indent = effective_line_indent(lines.is_empty(), &cur);
+            let is_first = lines.is_empty();
+            let line_indent = effective_line_indent(is_first, &cur);
             let (line, r_langs) = finish_vertical_line(
                 &cur,
                 spacing,
                 line_height_mult,
                 line_indent,
+                if is_first {
+                    first_start_bracket_trim
+                } else {
+                    None
+                },
                 None,
                 max_h,
                 fonts,
@@ -723,6 +834,7 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
             cur.clear();
             cursor_y = 0.0;
             elastic = 0.;
+            yakumono_shrink = 0.;
             continue;
         }
 
@@ -735,13 +847,17 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
             continue;
         }
 
+        let is_first_line = lines.is_empty();
         let pair_adj = cur
             .last()
             .map_or(0.0, |prev| atom_pair_adjustment_pt(spacing, prev, &atom));
-        let start_trim = line_start_trim(&cur, &atom);
+        let pair_shrink = cur
+            .last()
+            .map_or(0.0, |prev| pair_interior_shrink_pt(spacing, prev, &atom));
+        let start_trim = line_start_trim(is_first_line, &cur, &atom);
         let mut eff_atom_adv = (atom.advance_pt - start_trim).max(0.0);
         if cur.is_empty()
-            && lines.is_empty()
+            && is_first_line
             && crate::ja::is_hanging_punctuation_start(atom.first_char, hanging)
         {
             eff_atom_adv = 0.0;
@@ -759,6 +875,7 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
 
         if cursor_y + pair_adj + eff_atom_adv <= max_h || cur.is_empty() {
             elastic += pair_adj.max(0.);
+            yakumono_shrink += pair_shrink;
             cursor_y += pair_adj + eff_atom_adv;
             cur.push(atom);
             continue;
@@ -785,12 +902,17 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
                 .is_some_and(|next| is_kinsoku_no_start(next.first_char, line_break))
         {
             cur.push(atom);
-            let line_indent = if lines.is_empty() { indent } else { 0.0 };
+            let line_indent = if is_first_line { indent } else { 0.0 };
             let (mut line, r_langs) = finish_vertical_line(
                 &cur,
                 spacing,
                 line_height_mult,
                 line_indent,
+                if is_first_line {
+                    first_start_bracket_trim
+                } else {
+                    None
+                },
                 None,
                 f32::INFINITY,
                 fonts,
@@ -815,13 +937,39 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
             cur.clear();
             cursor_y = 0.0;
             elastic = 0.;
+            yakumono_shrink = 0.;
             continue;
         }
 
-        // Only the quarter-em gaps at Japanese/Latin boundaries are elastic.
-        // Keep the natural advance until the final set of atoms is known.
-        if line_break == LineBreak::Strict && over <= elastic + pair_adj.max(0.) + 0.001 {
+        // JLREQ §3.8.2–§3.8.3 push-in priority (追い込み優先): recover trailing end-mark blank,
+        // interior built-in punctuation spaces, and elastic positive gaps before pushing out
+        // a kinsoku-constrained atom to the next column.
+        let is_kinsoku_overflow = line_break != LineBreak::Anywhere
+            && (is_kinsoku_no_start(atom.first_char, line_break)
+                || cur.last().is_some_and(|prev| {
+                    is_kinsoku_no_end(prev.last_char)
+                        || is_inseparable_pair(prev.last_char, atom.first_char)
+                }));
+        let end_trim_avail = if !spacing.space_all()
+            && line_break == LineBreak::Strict
+            && !hanging.forces_end()
+            && matches!(atom.kind, VAtomKind::Upright { .. })
+            && matches!(
+                classify_jlreq(atom.first_char),
+                JlreqCharClass::CommaPeriod | JlreqCharClass::ClosingBracket
+            ) {
+            (atom.font_size_pt * 0.5).min((atom.advance_pt - atom.font_size_pt * 0.5).max(0.0))
+        } else {
+            0.0
+        };
+        let push_in_budget = if is_kinsoku_overflow && !spacing.space_all() {
+            end_trim_avail + yakumono_shrink + pair_shrink + elastic + pair_adj.max(0.0)
+        } else {
+            elastic + pair_adj.max(0.0)
+        };
+        if line_break == LineBreak::Strict && over <= push_in_budget + 0.001 {
             elastic += pair_adj.max(0.);
+            yakumono_shrink += pair_shrink;
             cursor_y += pair_adj + eff_atom_adv;
             cur.push(atom);
             continue;
@@ -851,13 +999,18 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
         }
         let carried = cur.split_off(split);
 
-        let line_indent = effective_line_indent(lines.is_empty(), &cur);
+        let line_indent = effective_line_indent(is_first_line, &cur);
         let justify_target = opts.justify.then_some(max_h);
         let (line, r_langs) = finish_vertical_line(
             &cur,
             spacing,
             line_height_mult,
             line_indent,
+            if is_first_line {
+                first_start_bracket_trim
+            } else {
+                None
+            },
             justify_target,
             max_h,
             fonts,
@@ -867,13 +1020,18 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
         cur.clear();
         cursor_y = 0.0;
         elastic = 0.;
+        yakumono_shrink = 0.;
 
         for c in carried {
             let adj = cur
                 .last()
                 .map_or(0.0, |prev| atom_pair_adjustment_pt(spacing, prev, &c));
-            let c_trim = line_start_trim(&cur, &c);
+            let c_shrink = cur
+                .last()
+                .map_or(0.0, |prev| pair_interior_shrink_pt(spacing, prev, &c));
+            let c_trim = line_start_trim(false, &cur, &c);
             elastic += adj.max(0.);
+            yakumono_shrink += c_shrink;
             cursor_y += adj + (c.advance_pt - c_trim).max(0.0);
             cur.push(c);
         }
@@ -886,20 +1044,30 @@ pub(crate) fn layout_vertical_with_spacing_and_langs(
             let adj = cur
                 .last()
                 .map_or(0.0, |prev| atom_pair_adjustment_pt(spacing, prev, &atom));
-            let a_trim = line_start_trim(&cur, &atom);
+            let a_shrink = cur
+                .last()
+                .map_or(0.0, |prev| pair_interior_shrink_pt(spacing, prev, &atom));
+            let a_trim = line_start_trim(false, &cur, &atom);
             elastic += adj.max(0.);
+            yakumono_shrink += a_shrink;
             cursor_y += adj + (atom.advance_pt - a_trim).max(0.0);
             cur.push(atom);
         }
     }
 
     if !cur.is_empty() {
-        let line_indent = effective_line_indent(lines.is_empty(), &cur);
+        let is_first = lines.is_empty();
+        let line_indent = effective_line_indent(is_first, &cur);
         let (line, r_langs) = finish_vertical_line(
             &cur,
             spacing,
             line_height_mult,
             line_indent,
+            if is_first {
+                first_start_bracket_trim
+            } else {
+                None
+            },
             None,
             max_h,
             fonts,
@@ -984,6 +1152,7 @@ fn build_vertical_ruby_atom(
         inline_bg_paint: None,
         overprint: OverprintMode::Auto,
         processing_step: None,
+        font_variations: Vec::new(),
     }
 }
 
@@ -1031,6 +1200,7 @@ fn split_vertical_ruby_atom(atom: &VAtom, fonts: &FontBundle) -> Option<Vec<VAto
                 sub.inline_bg_paint = atom.inline_bg_paint.clone();
                 sub.overprint = atom.overprint;
                 sub.processing_step = atom.processing_step.clone();
+                sub.font_variations = atom.font_variations.clone();
                 sub
             })
             .collect(),
@@ -1047,6 +1217,7 @@ fn is_nonspace_latin_atom(a: &VAtom) -> bool {
 }
 
 /// Compute JLREQ spacing adjustment between two adjacent vertical atoms:
+/// - positive full/half space after divided punctuation (`！？`, JLREQ §3.1.7)
 /// - negative compression between consecutive punctuation marks (約物詰め, JLREQ §3.1.4)
 /// - positive quarter-ish space between CJK ideographs and rotated Latin (和欧間アキ, JLREQ §3.2.2).
 fn atom_pair_adjustment_pt(spacing: VerticalSpacing, prev: &VAtom, next: &VAtom) -> f32 {
@@ -1057,6 +1228,10 @@ fn atom_pair_adjustment_pt(spacing: VerticalSpacing, prev: &VAtom, next: &VAtom)
         if spacing.space_all() {
             return 0.;
         }
+        let div = jlreq_divided_punct_after_em(prev.last_char, next.first_char);
+        if div > 0.0 {
+            return div * base_fs;
+        }
         let raw_adj = vertical_yakumono_kerning_em(prev.last_char, next.first_char) * base_fs;
         if raw_adj < 0.0 {
             // Residual advance normalization: when `vpal`/`vhal` already trimmed the mark
@@ -1065,6 +1240,15 @@ fn atom_pair_adjustment_pt(spacing: VerticalSpacing, prev: &VAtom, next: &VAtom)
             return -(-raw_adj).min(residual);
         }
         return raw_adj;
+    }
+    if matches!(prev.kind, VAtomKind::Upright { .. })
+        && is_nonspace_latin_atom(next)
+        && !spacing.space_all()
+    {
+        let div = jlreq_divided_punct_after_em(prev.last_char, next.first_char);
+        if div > 0.0 {
+            return div * base_fs;
+        }
     }
     if (is_ideographic_end(prev)
         && is_nonspace_latin_atom(next)
@@ -1076,6 +1260,24 @@ fn atom_pair_adjustment_pt(spacing: VerticalSpacing, prev: &VAtom, next: &VAtom)
         return 0.25 * base_fs;
     }
     0.0
+}
+
+/// Built-in interior punctuation shrink budget between two adjacent upright atoms for JLREQ §3.8.2–§3.8.3.
+fn pair_interior_shrink_pt(spacing: VerticalSpacing, prev: &VAtom, next: &VAtom) -> f32 {
+    if spacing.space_all()
+        || spacing.line_break != LineBreak::Strict
+        || !matches!(prev.kind, VAtomKind::Upright { .. })
+        || !matches!(next.kind, VAtomKind::Upright { .. })
+    {
+        return 0.0;
+    }
+    if atom_pair_adjustment_pt(spacing, prev, next) != 0.0 {
+        return 0.0;
+    }
+    let (sa, sb) = jlreq_interior_shrink_em(prev.last_char, next.first_char);
+    let prev_room = (prev.advance_pt - prev.font_size_pt * 0.5).max(0.0);
+    let next_room = (next.advance_pt - next.font_size_pt * 0.5).max(0.0);
+    (sa * prev.font_size_pt).min(prev_room) + (sb * next.font_size_pt).min(next_room)
 }
 
 type ShapedVerticalSegment = (FontId, String, Vec<ShapedGlyph>, f32);
@@ -1149,7 +1351,7 @@ fn layout_vertical_leader_items(
     opts: VerticalLayoutOptions,
     fonts: &FontBundle,
 ) -> Vec<VerticalShapedLine> {
-    let (raw_leader, leader_paint, leader_bg_paint, leader_overprint, leader_step) =
+    let (raw_leader, leader_paint, leader_bg_paint, leader_overprint, leader_step, _) =
         unwrap_prepress(leader_item);
     let VerticalInlineItem::Leader {
         pattern,
@@ -1254,6 +1456,8 @@ fn layout_vertical_leader_items(
             spacing_trim: TextSpacingTrim::Normal,
             autospace: TextAutospace::Normal,
             text_wrap: TextWrap::Wrap,
+            paragraph_start_bracket: ParagraphStartBracket::Auto,
+            jidori_target_pt: None,
         },
         HangingPunctuation::None,
         line_height_mult,
@@ -1301,15 +1505,17 @@ fn atomize_items(
     item_langs: &[Option<String>],
     fonts: &FontBundle,
     max_h: f32,
+    spacing_trim: TextSpacingTrim,
 ) -> Vec<VAtom> {
     let mut out = Vec::new();
     for (item_idx, raw_item) in items.iter().enumerate() {
         let item_lang = item_langs.get(item_idx).and_then(|l| l.as_ref());
-        let (item, item_paint, item_bg_paint, item_overprint, item_step) =
+        let (item, item_paint, item_bg_paint, item_overprint, item_step, item_vars) =
             unwrap_prepress(raw_item);
         let atom_start = out.len();
         match item {
-            VerticalInlineItem::PrepressWrapped { .. } => {}
+            VerticalInlineItem::PrepressWrapped { .. }
+            | VerticalInlineItem::VariationWrapped { .. } => {}
             VerticalInlineItem::Warichu {
                 text,
                 font_size_pt,
@@ -1376,6 +1582,7 @@ fn atomize_items(
                         inline_bg_paint: None,
                         overprint: OverprintMode::Auto,
                         processing_step: None,
+                        font_variations: Vec::new(),
                     });
                     start = end;
                 }
@@ -1398,6 +1605,7 @@ fn atomize_items(
                     inline_bg_paint: None,
                     overprint: OverprintMode::Auto,
                     processing_step: None,
+                    font_variations: Vec::new(),
                 });
             }
             VerticalInlineItem::TateChuYoko {
@@ -1479,6 +1687,7 @@ fn atomize_items(
                     inline_bg_paint: None,
                     overprint: OverprintMode::Auto,
                     processing_step: None,
+                    font_variations: Vec::new(),
                 });
             }
             VerticalInlineItem::Ruby {
@@ -1573,12 +1782,14 @@ fn atomize_items(
                 letter_spacing_pt,
                 ..
             } => {
-                let font_features: &[OpenTypeFeature] = match item {
+                let raw_font_features: &[OpenTypeFeature] = match item {
                     VerticalInlineItem::StyledText { font_features, .. } => {
                         font_features.as_slice()
                     }
                     _ => &[],
                 };
+                let eff_vert_features =
+                    effective_vertical_cjk_features(raw_font_features, spacing_trim);
                 let clusters = iter_ivs_clusters(text);
                 let mut i = 0usize;
                 while i < clusters.len() {
@@ -1598,6 +1809,7 @@ fn atomize_items(
                             inline_bg_paint: None,
                             overprint: OverprintMode::Auto,
                             processing_step: None,
+                            font_variations: Vec::new(),
                         });
                         i += 1;
                         continue;
@@ -1618,11 +1830,14 @@ fn atomize_items(
                                     *mono,
                                 )
                                 .unwrap_or(FontId(0));
-                            let shaped = fonts.shape_run_with_features(
+                            let shaped = fonts.shape_run_full_lang(
                                 fid,
                                 " ",
                                 *font_size_pt,
-                                font_features,
+                                false,
+                                raw_font_features,
+                                item_vars,
+                                item_lang.map(String::as_str),
                             );
                             out.push(VAtom {
                                 kind: VAtomKind::Rotated {
@@ -1649,6 +1864,7 @@ fn atomize_items(
                                 inline_bg_paint: None,
                                 overprint: OverprintMode::Auto,
                                 processing_step: None,
+                                font_variations: item_vars.to_vec(),
                             });
                             i += 1;
                             continue;
@@ -1702,8 +1918,8 @@ fn atomize_items(
                             slice,
                             *font_size_pt,
                             false,
-                            font_features,
-                            &[],
+                            raw_font_features,
+                            item_vars,
                             item_lang.map(String::as_str),
                         );
                         out.push(VAtom {
@@ -1731,6 +1947,7 @@ fn atomize_items(
                             inline_bg_paint: None,
                             overprint: OverprintMode::Auto,
                             processing_step: None,
+                            font_variations: item_vars.to_vec(),
                         });
                     } else {
                         let fid = fonts
@@ -1743,12 +1960,63 @@ fn atomize_items(
                                 *mono,
                             )
                             .unwrap_or(FontId(0));
+                        // UAX #50 `Tr` fallback: when a Transformed-Rotated character (e.g. brackets,
+                        // dashes, prolonged sound mark) lacks a `vert` GSUB substitution in `fid`,
+                        // rotate the horizontal glyph 90° clockwise centered in the vertical column.
+                        if orient == VerticalOrientation::TransformedUpright
+                            && is_uax50_transformed_rotated(c.base)
+                            && !fonts.has_vert_substitution(fid, c.base)
+                        {
+                            let shaped = fonts.shape_run_full_lang(
+                                fid,
+                                c.slice,
+                                *font_size_pt,
+                                false,
+                                raw_font_features,
+                                item_vars,
+                                item_lang.map(String::as_str),
+                            );
+                            let adv = if letter_spacing_pt.abs() > 0.001 {
+                                (shaped.advance_pt + *letter_spacing_pt).max(0.0)
+                            } else {
+                                shaped.advance_pt
+                            };
+                            out.push(VAtom {
+                                kind: VAtomKind::Rotated {
+                                    text: c.slice.to_owned(),
+                                    font_id: fid,
+                                    font_size_pt: *font_size_pt,
+                                    color: *color,
+                                    glyphs: shaped.glyphs,
+                                    href: href.clone(),
+                                    footnote_call: *footnote_call,
+                                    underline: *underline,
+                                    line_through: *line_through,
+                                    inline_bg: *inline_bg,
+                                },
+                                first_char: c.base,
+                                last_char: c.base,
+                                advance_pt: adv.max(*font_size_pt * 0.5),
+                                font_size_pt: *font_size_pt,
+                                is_single_char: true,
+                                has_side_annotation: false,
+                                has_ruby: false,
+                                lang: None,
+                                paint: None,
+                                inline_bg_paint: None,
+                                overprint: OverprintMode::Auto,
+                                processing_step: None,
+                                font_variations: item_vars.to_vec(),
+                            });
+                            i += 1;
+                            continue;
+                        }
                         let shaped = fonts.shape_run_vertical_full_lang(
                             fid,
                             c.slice,
                             *font_size_pt,
-                            font_features,
-                            &[],
+                            &eff_vert_features,
+                            item_vars,
                             item_lang.map(String::as_str),
                         );
                         let adv = if letter_spacing_pt.abs() > 0.001 {
@@ -1771,7 +2039,7 @@ fn atomize_items(
                                 text: c.slice.to_owned(),
                                 font_id: fid,
                                 font_size_pt: *font_size_pt,
-                                font_features: font_features.to_vec(),
+                                font_features: eff_vert_features.clone(),
                                 color: *color,
                                 emphasis,
                                 href: href.clone(),
@@ -1793,6 +2061,7 @@ fn atomize_items(
                             inline_bg_paint: None,
                             overprint: OverprintMode::Auto,
                             processing_step: None,
+                            font_variations: item_vars.to_vec(),
                         });
                         i += 1;
                     }
@@ -1804,6 +2073,7 @@ fn atomize_items(
             || item_bg_paint.is_some()
             || item_overprint != OverprintMode::Auto
             || item_step.is_some()
+            || !item_vars.is_empty()
         {
             for atom in &mut out[atom_start..] {
                 if let Some(lang) = item_lang {
@@ -1820,6 +2090,9 @@ fn atomize_items(
                 }
                 if let Some(ps) = item_step {
                     atom.processing_step = Some(ps.clone());
+                }
+                if atom.font_variations.is_empty() && !item_vars.is_empty() {
+                    atom.font_variations = item_vars.to_vec();
                 }
             }
         }
@@ -1843,11 +2116,13 @@ fn adjacent_ruby_overhang_cap(
     cap.min(adj.advance_pt * 0.5).max(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_vertical_line(
     atoms: &[VAtom],
     spacing: VerticalSpacing,
     line_height_mult: f32,
     first_line_indent_pt: f32,
+    start_bracket_trim: Option<bool>,
     justify_target_h: Option<f32>,
     limit: f32,
     fonts: &FontBundle,
@@ -1856,7 +2131,10 @@ fn finish_vertical_line(
     let mut run_langs: Vec<Option<String>> = Vec::new();
     let mut footnote_calls: Vec<(usize, BoxId)> = Vec::new();
     let mut cursor_y = first_line_indent_pt;
-    let mut gaps = Vec::new();
+    let mut gaps: Vec<(usize, f32)> = Vec::new();
+    let mut in_run_gaps: Vec<(usize, usize, f32)> = Vec::new();
+    let mut interior_shrinks: Vec<(usize, usize, f32, bool)> = Vec::new();
+    let mut last_upright_glyph: Option<(usize, usize, f32)> = None;
     let mut max_fs = 10.0_f32;
     let mut has_side = false;
     let mut has_ruby = false;
@@ -1867,10 +2145,27 @@ fn finish_vertical_line(
     let mut i = 0usize;
     while i < atoms.len() {
         let atom = &atoms[i];
+        let mut cross_run_shrink_cur = 0.0_f32;
         if i > 0 {
-            let adj = atom_pair_adjustment_pt(spacing, &atoms[i - 1], atom);
+            let prev = &atoms[i - 1];
+            let adj = atom_pair_adjustment_pt(spacing, prev, atom);
             if adj > 0. && spacing.line_break == LineBreak::Strict {
                 gaps.push((runs.len(), adj));
+            } else if adj == 0.0
+                && !spacing.space_all()
+                && spacing.line_break == LineBreak::Strict
+                && matches!(prev.kind, VAtomKind::Upright { .. })
+                && matches!(atom.kind, VAtomKind::Upright { .. })
+            {
+                let (sa, sb) = jlreq_interior_shrink_em(prev.last_char, atom.first_char);
+                if sa > 0.0
+                    && let Some((pri, pgi, pfs)) = last_upright_glyph
+                {
+                    interior_shrinks.push((pri, pgi, sa * pfs, false));
+                }
+                if sb > 0.0 {
+                    cross_run_shrink_cur = sb * atom.font_size_pt;
+                }
             }
             cursor_y += adj;
         }
@@ -1937,6 +2232,7 @@ fn finish_vertical_line(
                         && atoms[j].inline_bg_paint == atom.inline_bg_paint
                         && atoms[j].overprint == atom.overprint
                         && atoms[j].processing_step == atom.processing_step
+                        && atoms[j].font_variations == atom.font_variations
                     {
                         if let Some(m) = *ne {
                             has_side = true;
@@ -1954,7 +2250,7 @@ fn finish_vertical_line(
                     &combined,
                     *font_size_pt,
                     font_features,
-                    &[],
+                    &atom.font_variations,
                     atom.lang.as_deref(),
                 );
                 let mut eff_adv = shaped.advance_pt;
@@ -1965,18 +2261,21 @@ fn finish_vertical_line(
                         g.y_advance_pt = next_y;
                     }
                 }
-                // Apply JLREQ §3.1.5 line-start opening bracket half-width kerning (行頭始め括弧半角起こし)
-                // and §3.1.4 consecutive-punctuation compression (約物詰め) inside coalesced runs.
+                let parent_run_idx = runs.len();
+                if cross_run_shrink_cur > 0.0 && !shaped.glyphs.is_empty() {
+                    interior_shrinks.push((parent_run_idx, 0, cross_run_shrink_cur, true));
+                }
+                // Apply JLREQ §3.1.5 line-start opening bracket half-width kerning (行頭始め括弧半角起こし),
+                // §3.1.7 post-divided-punctuation spacing, and §3.1.4 consecutive-punctuation compression.
                 let clusters = iter_ivs_clusters(&combined);
+                let trim_line_start =
+                    start_bracket_trim.unwrap_or_else(|| spacing.trim_line_start());
                 if !spacing.space_all()
                     && clusters.len() == shaped.glyphs.len()
                     && !clusters.is_empty()
                 {
                     let mut start_yakumono_idx = 0usize;
-                    if i == 0
-                        && spacing.trim_line_start()
-                        && spacing.line_break != LineBreak::Anywhere
-                    {
+                    if i == 0 && trim_line_start && spacing.line_break != LineBreak::Anywhere {
                         let leading_open_count = clusters
                             .iter()
                             .take_while(|c| is_jlreq_opening_bracket(c.base))
@@ -1996,6 +2295,19 @@ fn finish_vertical_line(
                     if clusters.len() >= 2 {
                         let min_y_adv = -(*font_size_pt * 0.45);
                         for k in start_yakumono_idx..clusters.len() - 1 {
+                            let div_em = jlreq_divided_punct_after_em(
+                                clusters[k].base,
+                                clusters[k + 1].base,
+                            );
+                            if div_em > 0.0 {
+                                let extra = div_em * *font_size_pt;
+                                shaped.glyphs[k].y_advance_pt -= extra;
+                                eff_adv += extra;
+                                if spacing.line_break == LineBreak::Strict {
+                                    in_run_gaps.push((parent_run_idx, k, extra));
+                                }
+                                continue;
+                            }
                             let adj_em = vertical_yakumono_kerning_em(
                                 clusters[k].base,
                                 clusters[k + 1].base,
@@ -2008,9 +2320,36 @@ fn finish_vertical_line(
                                     shaped.glyphs[k].y_advance_pt = target;
                                     eff_adv = (eff_adv - saved).max(0.0);
                                 }
+                            } else if spacing.line_break == LineBreak::Strict {
+                                let (sa, sb) = jlreq_interior_shrink_em(
+                                    clusters[k].base,
+                                    clusters[k + 1].base,
+                                );
+                                if sa > 0.0 {
+                                    interior_shrinks.push((
+                                        parent_run_idx,
+                                        k,
+                                        sa * *font_size_pt,
+                                        false,
+                                    ));
+                                }
+                                if sb > 0.0 {
+                                    interior_shrinks.push((
+                                        parent_run_idx,
+                                        k + 1,
+                                        sb * *font_size_pt,
+                                        true,
+                                    ));
+                                }
                             }
                         }
                     }
+                }
+                if !shaped.glyphs.is_empty() {
+                    last_upright_glyph =
+                        Some((parent_run_idx, shaped.glyphs.len() - 1, *font_size_pt));
+                } else {
+                    last_upright_glyph = None;
                 }
                 let mut glyph_offsets_y = Vec::with_capacity(shaped.glyphs.len());
                 let mut gy = start_y;
@@ -2043,6 +2382,7 @@ fn finish_vertical_line(
                     inline_bg_paint: atom.inline_bg_paint.clone(),
                     overprint: atom.overprint,
                     processing_step: atom.processing_step.clone(),
+                    font_variations: atom.font_variations.clone(),
                 });
                 run_langs.push(atom.lang.clone());
 
@@ -2082,6 +2422,7 @@ fn finish_vertical_line(
                             inline_bg_paint: None,
                             overprint: atom.overprint,
                             processing_step: atom.processing_step.clone(),
+                            font_variations: atom.font_variations.clone(),
                         });
                         run_langs.push(atom.lang.clone());
                     }
@@ -2127,6 +2468,7 @@ fn finish_vertical_line(
                     inline_bg_paint: atom.inline_bg_paint.clone(),
                     overprint: atom.overprint,
                     processing_step: atom.processing_step.clone(),
+                    font_variations: atom.font_variations.clone(),
                 });
                 run_langs.push(atom.lang.clone());
                 cursor_y += atom.advance_pt;
@@ -2165,6 +2507,7 @@ fn finish_vertical_line(
                     inline_bg_paint: atom.inline_bg_paint.clone(),
                     overprint: atom.overprint,
                     processing_step: atom.processing_step.clone(),
+                    font_variations: atom.font_variations.clone(),
                 });
                 run_langs.push(atom.lang.clone());
                 if let Some(m_ch) = *emphasis {
@@ -2195,6 +2538,7 @@ fn finish_vertical_line(
                         inline_bg_paint: None,
                         overprint: atom.overprint,
                         processing_step: atom.processing_step.clone(),
+                        font_variations: atom.font_variations.clone(),
                     });
                     run_langs.push(atom.lang.clone());
                 }
@@ -2217,14 +2561,22 @@ fn finish_vertical_line(
             } => {
                 let ruby_fs = (*base_font_size_pt * 0.5).max(5.5);
                 let max_ruby_h = ruby_h.max(*secondary_ruby_h);
-                // JLREQ §3.3: allow ruby longer than its base to overhang onto eligible
-                // adjacent characters (up to 1 ruby-em on kana, 0.5 ruby-em on kanji, 0 on punctuation/edges).
+                // JLREQ §3.3.3 & §3.3.4: allow ruby longer than its base to overhang onto eligible
+                // adjacent characters (up to 1 ruby-em on kana, 0.5 ruby-em on kanji, 0 on punctuation/edges),
+                // and flush-align base + ruby at line start (肩付き) and line end (足付き).
+                let is_line_start = i == 0;
+                let is_line_end = i + 1 == atoms.len();
                 let (over_before, over_after, eff_slot_h) = if max_ruby_h > *base_h {
-                    let half_over = (max_ruby_h - *base_h) * 0.5;
+                    let excess = max_ruby_h - *base_h;
                     let over_b = if i > 0 {
                         let shared_prev =
                             i >= 2 && matches!(atoms[i - 2].kind, VAtomKind::Ruby { .. });
-                        half_over.min(adjacent_ruby_overhang_cap(
+                        let want = if is_line_end && !is_line_start {
+                            excess
+                        } else {
+                            excess * 0.5
+                        };
+                        want.min(adjacent_ruby_overhang_cap(
                             &atoms[i - 1],
                             atoms[i - 1].last_char,
                             shared_prev,
@@ -2236,7 +2588,12 @@ fn finish_vertical_line(
                     let over_a = if i + 1 < atoms.len() {
                         let shared_next = i + 2 < atoms.len()
                             && matches!(atoms[i + 2].kind, VAtomKind::Ruby { .. });
-                        half_over.min(adjacent_ruby_overhang_cap(
+                        let want = if is_line_start && !is_line_end {
+                            excess
+                        } else {
+                            excess * 0.5
+                        };
+                        want.min(adjacent_ruby_overhang_cap(
                             &atoms[i + 1],
                             atoms[i + 1].first_char,
                             shared_next,
@@ -2252,7 +2609,11 @@ fn finish_vertical_line(
                 };
 
                 let n_base: usize = base_runs.iter().map(|(_, _, g, _)| g.len()).sum();
-                let (base_start_off, base_gap_extra) = if *base_h < eff_slot_h && n_base >= 2 {
+                let (base_start_off, base_gap_extra) = if is_line_start && !is_line_end {
+                    (0.0, 0.0)
+                } else if is_line_end && !is_line_start {
+                    ((eff_slot_h - *base_h).max(0.0), 0.0)
+                } else if *base_h < eff_slot_h && n_base >= 2 {
                     let u = (eff_slot_h - *base_h) / (2.0 * n_base as f32);
                     (u, 2.0 * u)
                 } else {
@@ -2291,6 +2652,7 @@ fn finish_vertical_line(
                         inline_bg_paint: None,
                         overprint: atom.overprint,
                         processing_step: atom.processing_step.clone(),
+                        font_variations: atom.font_variations.clone(),
                     });
                     run_langs.push(atom.lang.clone());
                     by += run_adv;
@@ -2364,6 +2726,7 @@ fn finish_vertical_line(
                             inline_bg_paint: None,
                             overprint: atom.overprint,
                             processing_step: atom.processing_step.clone(),
+                            font_variations: atom.font_variations.clone(),
                         });
                         out_langs.push(lang.clone());
                         ry += run_adv;
@@ -2419,6 +2782,7 @@ fn finish_vertical_line(
                             inline_bg_paint: None,
                             overprint: atom.overprint,
                             processing_step: atom.processing_step.clone(),
+                            font_variations: atom.font_variations.clone(),
                         });
                         run_langs.push(atom.lang.clone());
                         y += adv;
@@ -2431,61 +2795,161 @@ fn finish_vertical_line(
         i += 1;
     }
 
-    if cursor_y > limit && !gaps.is_empty() {
-        let total = gaps.iter().map(|(_, gap)| *gap).sum::<f32>();
-        let ratio = ((cursor_y - limit) / total).min(1.);
-        let mut shift = 0.;
-        let mut gaps = gaps.into_iter().peekable();
-        for (i, run) in runs.iter_mut().enumerate() {
-            while let Some((_, gap)) = gaps.next_if(|(index, _)| *index == i) {
-                shift += gap * ratio;
+    let is_main_upright = |r: &VerticalPositionedRun| {
+        r.rotation_deg.abs() < 0.01 && r.cross_offset_pt.abs() < 0.01 && !r.glyphs.is_empty()
+    };
+
+    if cursor_y > limit {
+        let mut needed = cursor_y - limit;
+        let mut run_shrink_deltas = vec![0.0_f32; runs.len()];
+
+        // Step 1 (JLREQ §3.8.2): remove trailing half-em blank on a line-ending closing mark/comma/period.
+        if !spacing.space_all()
+            && spacing.line_break == LineBreak::Strict
+            && let Some(ri) = runs.iter().rposition(&is_main_upright)
+            && let Some(last_ch) = iter_ivs_clusters(&runs[ri].text).last().map(|c| c.base)
+            && matches!(
+                classify_jlreq(last_ch),
+                JlreqCharClass::CommaPeriod | JlreqCharClass::ClosingBracket
+            )
+        {
+            let r = &mut runs[ri];
+            let fs = r.font_size_pt;
+            if let Some(g) = r.glyphs.last_mut() {
+                let trim = needed
+                    .min(fs * 0.5)
+                    .min((-g.y_advance_pt - fs * 0.5).max(0.0));
+                if trim > 0.0 {
+                    g.y_advance_pt += trim;
+                    r.advance_pt -= trim;
+                    run_shrink_deltas[ri] += trim;
+                    needed = (needed - trim).max(0.0);
+                    cursor_y -= trim;
+                }
             }
-            run.inline_offset_pt -= shift;
         }
-        cursor_y -= shift;
+
+        // Step 2 (JLREQ §3.8.2–§3.8.3): compress interior built-in punctuation blanks proportionally
+        // without collapsing any glyph below 0.5em.
+        if needed > 0.0 && !interior_shrinks.is_empty() {
+            let avail: Vec<(usize, usize, f32, bool)> = interior_shrinks
+                .into_iter()
+                .filter_map(|(ri, gi, cap, shift_ink)| {
+                    let r = runs.get(ri)?;
+                    let g = r.glyphs.get(gi)?;
+                    let room = (-g.y_advance_pt - r.font_size_pt * 0.5).max(0.0);
+                    let usable = cap.min(room);
+                    (usable > 0.01).then_some((ri, gi, usable, shift_ink))
+                })
+                .collect();
+            let total_avail: f32 = avail.iter().map(|x| x.2).sum();
+            if total_avail > 0.0 {
+                let ratio = (needed / total_avail).min(1.0);
+                for (ri, gi, usable, shift_ink) in avail {
+                    let r = &mut runs[ri];
+                    let g = &mut r.glyphs[gi];
+                    let room = (-g.y_advance_pt - r.font_size_pt * 0.5).max(0.0);
+                    let trim = (usable * ratio).min(room);
+                    if trim > 0.0 {
+                        if shift_ink {
+                            g.y_offset_pt += trim;
+                        }
+                        g.y_advance_pt += trim;
+                        r.advance_pt -= trim;
+                        run_shrink_deltas[ri] += trim;
+                        needed = (needed - trim).max(0.0);
+                        cursor_y -= trim;
+                    }
+                }
+            }
+        }
+
+        // Apply run-level inline_offset shifts caused by Step 1 / Step 2 in-run shrinks.
+        if run_shrink_deltas.iter().any(|&d| d > 0.0) {
+            let mut cum = 0.0_f32;
+            for (ri, run) in runs.iter_mut().enumerate() {
+                if !emph_anchors.iter().any(|&(ei, _, _)| ei == ri) {
+                    run.inline_offset_pt -= cum;
+                }
+                cum += run_shrink_deltas[ri];
+            }
+        }
+
+        // Step 3 (JLREQ §3.8.3): recover positive elastic gaps (autospace & divided punctuation).
+        if needed > 0.0 {
+            let total_inter: f32 = gaps.iter().map(|(_, gap)| *gap).sum();
+            let total_in_run: f32 = in_run_gaps.iter().map(|(_, _, gap)| *gap).sum();
+            let total = total_inter + total_in_run;
+            if total > 0.0 {
+                let ratio = (needed / total).min(1.0);
+                let mut in_run_deltas = vec![0.0_f32; runs.len()];
+                for (ri, gi, gap) in in_run_gaps {
+                    let trim = gap * ratio;
+                    if let Some(r) = runs.get_mut(ri)
+                        && let Some(g) = r.glyphs.get_mut(gi)
+                    {
+                        g.y_advance_pt += trim;
+                        r.advance_pt -= trim;
+                        in_run_deltas[ri] += trim;
+                        cursor_y -= trim;
+                    }
+                }
+                let mut shift = 0.0_f32;
+                let mut gaps_iter = gaps.into_iter().peekable();
+                for (ri, run) in runs.iter_mut().enumerate() {
+                    while let Some((_, gap)) = gaps_iter.next_if(|(index, _)| *index == ri) {
+                        let trim = gap * ratio;
+                        shift += trim;
+                        cursor_y -= trim;
+                    }
+                    if !emph_anchors.iter().any(|&(ei, _, _)| ei == ri) {
+                        run.inline_offset_pt -= shift;
+                    }
+                    shift += in_run_deltas[ri];
+                }
+            }
+        }
     }
-    // Vertical justification (`text-align: justify`): distribute column slack across main-column
-    // upright glyphs while keeping side emphasis marks (圏点) anchored to their base glyphs.
-    if let Some(target_h) = justify_target_h {
+
+    // Vertical justification (`text-align: justify` or JLREQ §4.1.7 `-sorane-jidori`): distribute
+    // column slack per JLREQ §3.8.4 priority tiers (Priority 1 punctuation/autospace up to 0.25em
+    // first, then Priority 2 ideograph/kana gaps) while keeping side emphasis marks (圏点) anchored.
+    let eff_justify_target = justify_target_h.or(spacing.jidori_target_pt);
+    let is_jidori = justify_target_h.is_none() && spacing.jidori_target_pt.is_some();
+    if let Some(target_h) = eff_justify_target {
         let slack = target_h - cursor_y;
-        if slack > 0.5 && slack < target_h * 0.35 {
-            let is_main_upright = |r: &VerticalPositionedRun| {
-                r.rotation_deg.abs() < 0.01
-                    && r.cross_offset_pt.abs() < 0.01
-                    && !r.glyphs.is_empty()
-            };
-            let offsets = crate::ja::justification_offsets(
+        let max_slack = if is_jidori {
+            target_h * 0.95
+        } else {
+            target_h * 0.35
+        };
+        if slack > 0.5 && slack < max_slack {
+            let tiers = crate::ja::justification_gap_tiers(
                 runs.iter()
                     .filter(|r| is_main_upright(r))
                     .map(|r| (r.text.as_str(), r.glyphs.as_slice())),
             );
-            let gaps = *offsets.last().unwrap();
-            if gaps > 0 {
-                let extra = slack / gaps as f32;
+            let tier1_cap = if is_jidori {
+                f32::INFINITY
+            } else {
+                max_fs * 0.25
+            };
+            let (deltas, _) = crate::ja::distribute_jlreq_justification(&tiers, slack, tier1_cap);
+            if deltas.iter().any(|&d| d > 0.0) {
                 let mut seen_glyphs = 0usize;
                 let mut cum_shift = 0.0_f32;
-                let mut parent_shift_before: Vec<(usize, usize)> = Vec::new();
                 for (ri, run) in runs.iter_mut().enumerate() {
-                    let is_emph = emph_anchors.iter().any(|&(ei, _, _)| ei == ri);
-                    if is_emph {
-                        if let Some(&(_, p_idx, g_idx)) =
-                            emph_anchors.iter().find(|&&(ei, _, _)| ei == ri)
-                            && let Some(&(_, start_seen)) =
-                                parent_shift_before.iter().find(|&&(pi, _)| pi == p_idx)
-                        {
-                            run.inline_offset_pt +=
-                                offsets[(start_seen + g_idx).min(offsets.len() - 1)] as f32 * extra;
-                        }
+                    if emph_anchors.iter().any(|&(ei, _, _)| ei == ri) {
                         continue;
                     }
                     run.inline_offset_pt += cum_shift;
                     if is_main_upright(run) {
-                        parent_shift_before.push((ri, seen_glyphs));
                         for g in &mut run.glyphs {
-                            if offsets[seen_glyphs + 1] > offsets[seen_glyphs] {
-                                g.y_advance_pt -= extra;
-                                run.advance_pt += extra;
-                                cum_shift += extra;
+                            let add = deltas.get(seen_glyphs).copied().unwrap_or(0.0);
+                            if add > 0.0 {
+                                g.y_advance_pt -= add;
+                                run.advance_pt += add;
+                                cum_shift += add;
                             }
                             seen_glyphs += 1;
                         }
@@ -2494,6 +2958,19 @@ fn finish_vertical_line(
                 cursor_y += cum_shift;
             }
         }
+    }
+
+    // Re-sync side emphasis marks (圏点) to their parent base glyphs after any shrinking/justification.
+    for &(emph_idx, parent_idx, glyph_idx) in &emph_anchors {
+        let target_y = {
+            let parent = &runs[parent_idx];
+            let mut y = parent.inline_offset_pt;
+            for g in parent.glyphs.iter().take(glyph_idx) {
+                y += (-g.y_advance_pt).max(0.0);
+            }
+            y
+        };
+        runs[emph_idx].inline_offset_pt = target_y;
     }
 
     let has_double_ruby = atoms.iter().any(|a| {
@@ -2529,19 +3006,7 @@ fn finish_vertical_line(
 }
 
 fn resolve_emphasis_glyph(ch: char, fonts: &FontBundle) -> char {
-    if let Some(fid) = fonts.select_font_for_char(ch, false, false)
-        && fonts.covers_char(fid, ch)
-    {
-        return ch;
-    }
-    for fallback in ['・', '•', '●', '.'] {
-        if let Some(fid) = fonts.select_font_for_char(fallback, false, false)
-            && fonts.covers_char(fid, fallback)
-        {
-            return fallback;
-        }
-    }
-    ch
+    crate::ja::resolve_emphasis_glyph(ch, fonts)
 }
 
 fn is_vertical_ascii_space(a: &VAtom) -> bool {
@@ -2553,6 +3018,7 @@ fn try_layout_vertical_optimal(
     atoms: &[VAtom],
     max_h: f32,
     indent: f32,
+    first_start_bracket_trim: Option<bool>,
     spacing: VerticalSpacing,
     hanging: HangingPunctuation,
     line_height_mult: f32,
@@ -2563,8 +3029,13 @@ fn try_layout_vertical_optimal(
         BreakItem, BreakParams, GlueTier, INF_PENALTY, pt_to_sp, solve_balanced, solve_knuth_plass,
     };
 
-    let line_start_trim_of = |a: &VAtom| -> f32 {
-        if spacing.trim_line_start()
+    let line_start_trim_of = |a: &VAtom, is_first_doc_line: bool| -> f32 {
+        let should_trim = if is_first_doc_line {
+            first_start_bracket_trim.unwrap_or_else(|| spacing.trim_line_start())
+        } else {
+            spacing.trim_line_start()
+        };
+        if should_trim
             && spacing.line_break != LineBreak::Anywhere
             && matches!(a.kind, VAtomKind::Upright { .. })
             && is_jlreq_opening_bracket(a.first_char)
@@ -2590,12 +3061,18 @@ fn try_layout_vertical_optimal(
 
         if raw_para.is_empty() {
             if pos < atoms.len() {
-                let line_indent = if global_line_idx == 0 { indent } else { 0.0 };
+                let is_first = global_line_idx == 0;
+                let line_indent = if is_first { indent } else { 0.0 };
                 let (line, r_langs) = finish_vertical_line(
                     &[],
                     spacing,
                     line_height_mult,
                     line_indent,
+                    if is_first {
+                        first_start_bracket_trim
+                    } else {
+                        None
+                    },
                     None,
                     max_h,
                     fonts,
@@ -2687,7 +3164,22 @@ fn try_layout_vertical_optimal(
                         ));
                         item_to_atom.push(None);
                     } else {
-                        break_items.push(BreakItem::glue(0.0, em * 0.15, 0.0, GlueTier::Ideograph));
+                        let shrink = pair_interior_shrink_pt(spacing, prev, atom);
+                        if shrink > 0.0 {
+                            break_items.push(BreakItem::glue(
+                                0.0,
+                                em * 0.25,
+                                shrink.min(em * 0.5),
+                                GlueTier::Punctuation,
+                            ));
+                        } else {
+                            break_items.push(BreakItem::glue(
+                                0.0,
+                                em * 0.15,
+                                0.0,
+                                GlueTier::Ideograph,
+                            ));
+                        }
                         item_to_atom.push(None);
                     }
                 }
@@ -2695,7 +3187,7 @@ fn try_layout_vertical_optimal(
 
             let mut eff_adv = atom.advance_pt;
             if prev_atom_idx.is_none() {
-                let trim = line_start_trim_of(atom);
+                let trim = line_start_trim_of(atom, global_line_idx == 0);
                 eff_adv = (eff_adv - trim).max(0.0);
                 if global_line_idx == 0
                     && crate::ja::is_hanging_punctuation_start(atom.first_char, hanging)
@@ -2775,7 +3267,7 @@ fn try_layout_vertical_optimal(
                 && let Some(first) = slice.first()
                 && crate::ja::is_hanging_punctuation_start(first.first_char, hanging)
             {
-                let start_trim = line_start_trim_of(first);
+                let start_trim = line_start_trim_of(first, true);
                 let hang_w = (first.advance_pt - start_trim).max(0.0);
                 base_indent - hang_w
             } else {
@@ -2787,6 +3279,11 @@ fn try_layout_vertical_optimal(
                 spacing,
                 line_height_mult,
                 line_indent,
+                if is_first_doc_line {
+                    first_start_bracket_trim
+                } else {
+                    None
+                },
                 justify_target,
                 max_h,
                 fonts,

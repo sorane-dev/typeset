@@ -1827,6 +1827,8 @@ pub fn render_pdf_with_prepress(
         xmp_metadata: is_validated,
         cmyk_profile,
         configuration,
+        #[cfg(feature = "svg")]
+        render_svg_glyph_fn: krilla_svg::render_svg_glyph,
         ..Default::default()
     };
     let mut doc = Document::new_with(settings);
@@ -2723,34 +2725,140 @@ fn draw_item_onto_surface(
                 )
                 && !glyphs.is_empty()
             {
-                let kg = build_krilla_glyphs(glyphs, text, *font_size_pt, is_validated);
-                if !kg.is_empty() {
+                let has_beyond_64k = glyphs.iter().any(|g| g.glyph_id > u32::from(u16::MAX));
+                if !has_beyond_64k {
+                    let kg = build_krilla_glyphs(glyphs, text, *font_size_pt, is_validated);
+                    if !kg.is_empty() {
+                        surface.set_fill(Some(to_krilla_fill(color, color_ctx)));
+                        surface.set_stroke(None);
+                        if rotation_deg.abs() > 0.01 {
+                            surface.push_transform(&Transform::from_rotate_at(
+                                *rotation_deg,
+                                *x,
+                                *baseline_y,
+                            ));
+                            surface.draw_glyphs(
+                                Point::from_xy(*x, *baseline_y),
+                                &kg,
+                                font,
+                                text,
+                                *font_size_pt,
+                                false,
+                            );
+                            surface.pop();
+                        } else {
+                            surface.draw_glyphs(
+                                Point::from_xy(*x, *baseline_y),
+                                &kg,
+                                font,
+                                text,
+                                *font_size_pt,
+                                false,
+                            );
+                        }
+                    }
+                } else {
+                    // Beyond 64K (ISO/IEC 14496-22:2026) safe bridge: PDF CIDFont is limited to
+                    // 16-bit CIDs (`0..=65535`). Draw <= 65535 glyphs normally and render any
+                    // `glyph_id > 65535` directly as exact resolution-independent vector outlines
+                    // via `skrifa::outline::OutlinePen` so PDF/A/X/UA export never panics.
                     surface.set_fill(Some(to_krilla_fill(color, color_ctx)));
                     surface.set_stroke(None);
-                    if rotation_deg.abs() > 0.01 {
+                    let rotated = rotation_deg.abs() > 0.01;
+                    if rotated {
                         surface.push_transform(&Transform::from_rotate_at(
                             *rotation_deg,
                             *x,
                             *baseline_y,
                         ));
-                        surface.draw_glyphs(
-                            Point::from_xy(*x, *baseline_y),
-                            &kg,
-                            font,
-                            text,
-                            *font_size_pt,
-                            false,
-                        );
+                    }
+                    let mut cur_x = *x;
+                    let mut cur_y = *baseline_y;
+                    let mut idx = 0usize;
+                    while idx < glyphs.len() {
+                        if glyphs[idx].glyph_id <= u32::from(u16::MAX) {
+                            let start = idx;
+                            while idx < glyphs.len() && glyphs[idx].glyph_id <= u32::from(u16::MAX)
+                            {
+                                idx += 1;
+                            }
+                            let chunk = &glyphs[start..idx];
+                            let kg = build_krilla_glyphs(chunk, text, *font_size_pt, is_validated);
+                            if !kg.is_empty() {
+                                surface.draw_glyphs(
+                                    Point::from_xy(cur_x, cur_y),
+                                    &kg,
+                                    font.clone(),
+                                    text,
+                                    *font_size_pt,
+                                    false,
+                                );
+                            }
+                            for g in chunk {
+                                cur_x += g.x_advance_pt;
+                                cur_y -= g.y_advance_pt;
+                            }
+                        } else {
+                            let g = &glyphs[idx];
+                            if let Some(cmds) = fonts.glyph_outline_commands(
+                                *font_id,
+                                g.glyph_id,
+                                *font_size_pt,
+                                font_variations,
+                            ) && !cmds.is_empty()
+                            {
+                                let ox = cur_x + g.x_offset_pt;
+                                let oy = cur_y - g.y_offset_pt;
+                                let mut pb = PathBuilder::new();
+                                for cmd in cmds {
+                                    match cmd {
+                                        crate::font::GlyphOutlineCommand::MoveTo(px, py) => {
+                                            pb.move_to(ox + px, oy - py);
+                                        }
+                                        crate::font::GlyphOutlineCommand::LineTo(px, py) => {
+                                            pb.line_to(ox + px, oy - py);
+                                        }
+                                        crate::font::GlyphOutlineCommand::QuadTo(
+                                            cx,
+                                            cy,
+                                            px,
+                                            py,
+                                        ) => {
+                                            pb.quad_to(ox + cx, oy - cy, ox + px, oy - py);
+                                        }
+                                        crate::font::GlyphOutlineCommand::CurveTo(
+                                            cx0,
+                                            cy0,
+                                            cx1,
+                                            cy1,
+                                            px,
+                                            py,
+                                        ) => {
+                                            pb.cubic_to(
+                                                ox + cx0,
+                                                oy - cy0,
+                                                ox + cx1,
+                                                oy - cy1,
+                                                ox + px,
+                                                oy - py,
+                                            );
+                                        }
+                                        crate::font::GlyphOutlineCommand::Close => {
+                                            pb.close();
+                                        }
+                                    }
+                                }
+                                if let Some(path) = pb.finish() {
+                                    surface.draw_path(&path);
+                                }
+                            }
+                            cur_x += g.x_advance_pt;
+                            cur_y -= g.y_advance_pt;
+                            idx += 1;
+                        }
+                    }
+                    if rotated {
                         surface.pop();
-                    } else {
-                        surface.draw_glyphs(
-                            Point::from_xy(*x, *baseline_y),
-                            &kg,
-                            font,
-                            text,
-                            *font_size_pt,
-                            false,
-                        );
                     }
                 }
             }

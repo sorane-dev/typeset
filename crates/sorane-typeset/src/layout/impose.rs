@@ -74,6 +74,15 @@ pub struct ImpositionOptions {
     /// registration-color fold marks are placed at `slot_w` and `slot_w + spine_width_pt`.
     #[serde(default)]
     pub spine_width_pt: f32,
+    /// Optional pages-per-signature (折り丁ページ数, e.g. `8`, `16`, `32`) for multi-signature
+    /// [`ImpositionMode::Booklet`] imposition (糸かがり／並製折り丁). Rounded up to a multiple of 4
+    /// (`>= 4`). When `None`, the entire document is imposed as a single saddle-stitch signature.
+    #[serde(default)]
+    pub signature_pages: Option<usize>,
+    /// Emit bindery collation marks (背丁 / 丁合マーク) stepped vertically along the spine fold on the
+    /// outermost front sheet of each booklet signature (K100% black `Artifact` bars).
+    #[serde(default)]
+    pub collation_marks: bool,
 }
 
 fn default_true() -> bool {
@@ -88,6 +97,8 @@ impl Default for ImpositionOptions {
             first_page_alone: true,
             creep_pt: 0.0,
             spine_width_pt: 0.0,
+            signature_pages: None,
+            collation_marks: false,
         }
     }
 }
@@ -144,17 +155,31 @@ impl ImpositionOptions {
         }
         self
     }
+
+    /// Set pages per signature (折り丁, rounded up to a multiple of 4) for multi-signature booklet imposition.
+    pub fn with_signature_pages(mut self, pages: usize) -> Self {
+        self.signature_pages = (pages > 0).then(|| pages.div_ceil(4) * 4);
+        self
+    }
+
+    /// Enable or disable bindery spine collation marks (背丁) on outermost signature fronts.
+    pub fn with_collation_marks(mut self, enabled: bool) -> Self {
+        self.collation_marks = enabled;
+        self
+    }
 }
 
 /// Planned imposed sheet specification before materializing [`PageFragment`] items.
 enum SheetPlan {
     /// Standalone single-page sheet (used for cover/back-cover when `Spread` has `first_page_alone`).
     Single(usize),
-    /// 2-up imposed sheet placing `left` and `right` source pages side-by-side with optional inward `creep_pt`.
+    /// 2-up imposed sheet placing `left` and `right` source pages side-by-side with optional inward `creep_pt`
+    /// and optional bindery collation mark index (背丁).
     Pair {
         left: Option<usize>,
         right: Option<usize>,
         creep_pt: f32,
+        collation_sig_idx: Option<usize>,
     },
 }
 
@@ -181,6 +206,7 @@ fn build_spread_plan(page_count: usize, opts: &ImpositionOptions) -> Vec<SheetPl
                 left,
                 right,
                 creep_pt: 0.0,
+                collation_sig_idx: None,
             });
             cursor += 2;
         } else {
@@ -195,6 +221,7 @@ fn build_spread_plan(page_count: usize, opts: &ImpositionOptions) -> Vec<SheetPl
                     left,
                     right,
                     creep_pt: 0.0,
+                    collation_sig_idx: None,
                 });
             }
             cursor += 1;
@@ -207,50 +234,63 @@ fn build_booklet_plan(page_count: usize, opts: &ImpositionOptions) -> Vec<SheetP
     if page_count == 0 {
         return Vec::new();
     }
-    let padded_n = page_count.div_ceil(4) * 4;
-    let sheet_count = padded_n / 4;
     let total_creep = sanitize_non_negative(opts.creep_pt);
-    let page_opt = |idx: usize| (idx < page_count).then_some(idx);
+    let sig_size = opts
+        .signature_pages
+        .filter(|&n| n > 0)
+        .map(|n| n.div_ceil(4) * 4)
+        .unwrap_or_else(|| page_count.div_ceil(4) * 4);
+    let sig_count = page_count.div_ceil(sig_size);
+    let mut plans = Vec::with_capacity(sig_count * (sig_size / 2));
 
-    let mut plans = Vec::with_capacity(sheet_count * 2);
-    for s in 0..sheet_count {
-        let shift = if sheet_count > 1 && total_creep > 0.0 {
-            total_creep * (s as f32) / ((sheet_count - 1) as f32)
-        } else {
-            0.0
-        };
-        let front_outer = padded_n - 1 - 2 * s;
-        let front_inner = 2 * s;
-        let back_inner = 2 * s + 1;
-        let back_outer = padded_n - 2 - 2 * s;
+    for sig_idx in 0..sig_count {
+        let base = sig_idx * sig_size;
+        let sig_actual = (page_count - base).min(sig_size);
+        let padded_n = sig_actual.div_ceil(4) * 4;
+        let sheet_count = padded_n / 4;
+        let page_opt = |local_idx: usize| (local_idx < sig_actual).then_some(base + local_idx);
 
-        let (front_left, front_right, back_left, back_right) = match opts.binding {
-            // Left binding (左綴じ): front = [N-2s | 2s+1], back = [2s+2 | N-1-2s] (1-based)
-            BindingSide::Left => (
-                page_opt(front_outer),
-                page_opt(front_inner),
-                page_opt(back_inner),
-                page_opt(back_outer),
-            ),
-            // Right binding (右綴じ): front = [2s+1 | N-2s], back = [N-1-2s | 2s+2] (1-based)
-            BindingSide::Right => (
-                page_opt(front_inner),
-                page_opt(front_outer),
-                page_opt(back_outer),
-                page_opt(back_inner),
-            ),
-        };
+        for s in 0..sheet_count {
+            let shift = if sheet_count > 1 && total_creep > 0.0 {
+                total_creep * (s as f32) / ((sheet_count - 1) as f32)
+            } else {
+                0.0
+            };
+            let front_outer = padded_n - 1 - 2 * s;
+            let front_inner = 2 * s;
+            let back_inner = 2 * s + 1;
+            let back_outer = padded_n - 2 - 2 * s;
 
-        plans.push(SheetPlan::Pair {
-            left: front_left,
-            right: front_right,
-            creep_pt: shift,
-        });
-        plans.push(SheetPlan::Pair {
-            left: back_left,
-            right: back_right,
-            creep_pt: shift,
-        });
+            let (front_left, front_right, back_left, back_right) = match opts.binding {
+                // Left binding (左綴じ): front = [N-2s | 2s+1], back = [2s+2 | N-1-2s] (1-based)
+                BindingSide::Left => (
+                    page_opt(front_outer),
+                    page_opt(front_inner),
+                    page_opt(back_inner),
+                    page_opt(back_outer),
+                ),
+                // Right binding (右綴じ): front = [2s+1 | N-2s], back = [N-1-2s | 2s+2] (1-based)
+                BindingSide::Right => (
+                    page_opt(front_inner),
+                    page_opt(front_outer),
+                    page_opt(back_outer),
+                    page_opt(back_inner),
+                ),
+            };
+
+            plans.push(SheetPlan::Pair {
+                left: front_left,
+                right: front_right,
+                creep_pt: shift,
+                collation_sig_idx: (opts.collation_marks && s == 0).then_some(sig_idx),
+            });
+            plans.push(SheetPlan::Pair {
+                left: back_left,
+                right: back_right,
+                creep_pt: shift,
+                collation_sig_idx: None,
+            });
+        }
     }
     plans
 }
@@ -318,6 +358,7 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
                 left,
                 right,
                 creep_pt,
+                collation_sig_idx,
             } => {
                 let left_page = left.map(|i| &tree.pages[i]);
                 let right_page = right.map(|i| &tree.pages[i]);
@@ -388,7 +429,8 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
 
                 let mut items = Vec::with_capacity(
                     left_page.map_or(0, |p| p.items.len() + 2)
-                        + right_page.map_or(0, |p| p.items.len() + 2),
+                        + right_page.map_or(0, |p| p.items.len() + 2)
+                        + usize::from(collation_sig_idx.is_some()),
                 );
 
                 // Clamp creep so shifted pages never exceed half the slot width.
@@ -420,6 +462,31 @@ pub fn impose_fragment_tree(tree: &FragmentTree, opts: &ImpositionOptions) -> Fr
                         h: sheet_h + 2.0 * bleed,
                     };
                     push_clipped_half(&mut items, rp, dx, dy, right_clip);
+                }
+
+                if let Some(sig_idx) = collation_sig_idx {
+                    // Bindery collation mark (背丁): K100% step bar centered on the spine fold.
+                    const MARK_W: f32 = 3.0;
+                    const MARK_H: f32 = 8.0;
+                    const MARK_STEP: f32 = 10.0;
+                    let top_anchor = (margin_pt.top * 0.5).clamp(18.0, 48.0);
+                    let usable_h = (sheet_h - top_anchor * 2.0).max(MARK_H);
+                    let max_steps = ((usable_h / MARK_STEP).floor() as usize).max(1);
+                    let mark_y = top_anchor + (sig_idx % max_steps) as f32 * MARK_STEP;
+                    let spine_center_x = slot_w + spine_w * 0.5;
+                    items.push(TaggedDrawItem {
+                        tag: SemanticTag::Artifact,
+                        item: DrawItem::Rect {
+                            rect: RectPt {
+                                x: spine_center_x - MARK_W * 0.5,
+                                y: mark_y,
+                                w: MARK_W,
+                                h: MARK_H,
+                            },
+                            fill: Some(crate::inline::PaintColor::cmyk(0, 0, 0, 255)),
+                            stroke: None,
+                        },
+                    });
                 }
 
                 let baseline_grid_pt = left_page

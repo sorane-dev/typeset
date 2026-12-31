@@ -12,14 +12,26 @@ pub fn is_variation_selector(ch: char) -> bool {
     matches!(ch as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
 }
 
-/// One base scalar value paired with an optional trailing variation selector (SVS/IVS).
+/// Return whether `ch` is a Japanese combining kana voiced/semi-voiced sound mark (`U+3099` / `U+309A`).
+pub fn is_combining_kana_mark(ch: char) -> bool {
+    matches!(ch, '\u{3099}' | '\u{309A}')
+}
+
+/// Return whether `ch` must stay attached to its preceding base character during font selection
+/// and line breaking (SVS/IVS variation selectors and combining kana voiced/semi-voiced marks).
+pub fn is_cluster_combining_mark(ch: char) -> bool {
+    is_variation_selector(ch) || is_combining_kana_mark(ch)
+}
+
+/// One base scalar value paired with an optional trailing variation selector (SVS/IVS)
+/// or Japanese combining kana sound mark (`U+3099`/`U+309A`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphemeCluster<'a> {
     /// Base Unicode scalar value.
     pub base: char,
     /// Optional trailing variation selector (`U+FE00..=U+FE0F` or `U+E0100..=U+E01EF`).
     pub selector: Option<char>,
-    /// Verbatim UTF-8 slice covering `base` and `selector` (if present).
+    /// Verbatim UTF-8 slice covering `base` and any attached combining marks/selector.
     pub slice: &'a str,
     /// Inclusive start byte offset in the source string.
     pub byte_start: usize,
@@ -27,20 +39,23 @@ pub struct GraphemeCluster<'a> {
     pub byte_end: usize,
 }
 
-/// Group `text` into atomic base + optional variation-selector clusters.
+/// Group `text` into atomic base + trailing variation-selector / combining-kana-mark clusters.
 ///
-/// Prevents IVS sequences such as `葛\u{E0100}` or `渡邉\u{E0100}` from being split
-/// during font fallback selection or line breaking.
+/// Prevents IVS sequences (`葛\u{E0100}`, `渡邉\u{E0100}`) and NFD voiced/semi-voiced kana
+/// (`か\u{309A}`, `う\u{3099}`) from being split during font fallback selection or line breaking.
 pub fn iter_ivs_clusters(text: &str) -> Vec<GraphemeCluster<'_>> {
     let mut out = Vec::new();
     let mut iter = text.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
         let mut end = start + ch.len_utf8();
         let mut selector = None;
-        if let Some(&(_, next_ch)) = iter.peek()
-            && is_variation_selector(next_ch)
-        {
-            selector = Some(next_ch);
+        while let Some(&(_, next_ch)) = iter.peek() {
+            if !is_cluster_combining_mark(next_ch) {
+                break;
+            }
+            if selector.is_none() && is_variation_selector(next_ch) {
+                selector = Some(next_ch);
+            }
             end += next_ch.len_utf8();
             iter.next();
         }
@@ -183,15 +198,63 @@ fn is_transformed_upright(ch: char) -> bool {
     )
 }
 
-/// Return whether `ch` is prohibited at the start of a line (行頭禁則 / JLREQ cl-02..cl-05, etc.).
+/// Return `true` for UAX #50 `Tr` (Transformed-Rotated) characters whose vertical presentation
+/// uses OpenType `vert` GSUB substitution when available, and falls back to 90° clockwise rotation
+/// when the font lacks a `vert` glyph substitution.
+pub fn is_uax50_transformed_rotated(ch: char) -> bool {
+    matches!(
+        ch,
+        '「' | '」'
+            | '『'
+            | '』'
+            | '（'
+            | '）'
+            | '［'
+            | '］'
+            | '｛'
+            | '｝'
+            | '〈'
+            | '〉'
+            | '《'
+            | '》'
+            | '【'
+            | '】'
+            | '〔'
+            | '〕'
+            | '〖'
+            | '〗'
+            | '〘'
+            | '〙'
+            | '〚'
+            | '〛'
+            | '：'
+            | '；'
+            | 'ー'
+            | '〜'
+            | '～'
+            | '…'
+            | '‥'
+            | '―'
+            | '—'
+            | '–'
+            | '－'
+            | '＝'
+    )
+}
+
+/// Return whether `ch` is prohibited at the start of a line (行頭禁則 / JLREQ cl-02..cl-05, cl-13, etc.).
 pub fn is_kinsoku_no_start(ch: char, mode: LineBreak) -> bool {
     if mode == LineBreak::Anywhere {
         return false;
     }
     if matches!(
-        classify_jlreq(ch),
-        JlreqCharClass::ClosingBracket | JlreqCharClass::CommaPeriod
-    ) || ")]},.;:!?！？’”｣％‰℃°′″%".contains(ch)
+        classify_jlreq_detailed(ch),
+        JlreqDetailedClass::ClosingBracket
+            | JlreqDetailedClass::Comma
+            | JlreqDetailedClass::Period
+            | JlreqDetailedClass::DividedPunctuation
+            | JlreqDetailedClass::Postfix
+    ) || ")]},.;:!?'’”｣".contains(ch)
     {
         return true;
     }
@@ -206,14 +269,23 @@ pub fn is_kinsoku_no_start(ch: char, mode: LineBreak) -> bool {
             || ('ㇰ'..='ㇿ').contains(&ch))
 }
 
-/// Return whether `ch` is prohibited at the end of a line (行末禁則 / JLREQ opening brackets).
+/// Return whether `ch` is prohibited at the end of a line (行末禁則 / JLREQ cl-01 opening brackets & cl-12 prefixes).
 pub fn is_kinsoku_no_end(ch: char) -> bool {
-    classify_jlreq(ch) == JlreqCharClass::OpeningBracket || "([{‘“｢￥¥＄$".contains(ch)
+    matches!(
+        classify_jlreq_detailed(ch),
+        JlreqDetailedClass::OpeningBracket | JlreqDetailedClass::Prefix
+    ) || "([{‘“｢".contains(ch)
 }
 
-/// Return whether `(prev, next)` is an inseparable JLREQ pair (分離禁止文字).
+fn is_numeric_digit(ch: char) -> bool {
+    ch.is_ascii_digit() || matches!(ch, '０'..='９')
+}
+
+/// Return whether `(prev, next)` is an inseparable JLREQ pair (分離禁止文字 + 前置/後置記号と数字).
 pub fn is_inseparable_pair(prev: char, next: char) -> bool {
-    matches!(prev, '０'..='９') && matches!(next, '０'..='９')
+    (matches!(prev, '０'..='９') && matches!(next, '０'..='９'))
+        || (classify_jlreq_detailed(prev) == JlreqDetailedClass::Prefix && is_numeric_digit(next))
+        || (is_numeric_digit(prev) && classify_jlreq_detailed(next) == JlreqDetailedClass::Postfix)
         || matches!(
             (prev, next),
             ('…', '…') | ('‥', '‥') | ('―', '―') | ('—', '—') | ('〳', '〵') | ('〴', '〵')
@@ -304,16 +376,89 @@ pub enum JlreqCharClass {
     Other,
 }
 
-/// Classify `ch` into a simplified [`JlreqCharClass`].
-pub fn classify_jlreq(ch: char) -> JlreqCharClass {
+/// Detailed W3C JLREQ Appendix A character classes (`cl-01`–`cl-19` core subset) used for
+/// divided-punctuation spacing (§3.1.7), prefix/postfix inseparability, push-in compression
+/// budgets (§3.8.2–§3.8.3), and priority justification tiers (§3.8.4).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JlreqDetailedClass {
+    /// Opening brackets (`cl-01`: `「『（［｛〈《【〔〖〘〚〝`).
+    OpeningBracket,
+    /// Closing brackets (`cl-02`: `」』）］｝〉》】〕〗〙〛〟〞`).
+    ClosingBracket,
+    /// Divided punctuation (`cl-04`: `！？‼⁇⁈⁉`).
+    DividedPunctuation,
+    /// Middle dots (`cl-05`: `・：；`).
+    MiddleDot,
+    /// Full stops (`cl-06`: `。．`).
+    Period,
+    /// Commas (`cl-07`: `、，`).
+    Comma,
+    /// Inseparable characters (`cl-08`: `…‥―—〳〴〵`).
+    Inseparable,
+    /// Small kana (`cl-11`: `ぁぃぅぇぉっゃゅょゎ...`).
+    SmallKana,
+    /// Prefix abbreviations (`cl-12`: `￥¥＄$£€＃№〒`).
+    Prefix,
+    /// Postfix abbreviations (`cl-13`: `％%‰℃℉°′″¢`).
+    Postfix,
+    /// Ideographic fullwidth space (`cl-14`: `U+3000`).
+    IdeographicSpace,
+    /// Fullwidth ideographs, normal kana, and iteration marks (`cl-15`/`cl-16`/`cl-19`).
+    FullwidthIdeograph,
+    /// ASCII / Latin alphanumeric words.
+    Western,
+    /// Whitespace or other characters.
+    Other,
+}
+
+/// Classify `ch` into [`JlreqDetailedClass`] per W3C JLREQ Appendix A.
+pub fn classify_jlreq_detailed(ch: char) -> JlreqDetailedClass {
     match ch {
         '「' | '『' | '（' | '［' | '｛' | '〈' | '《' | '【' | '〔' | '〖' | '〘' | '〚'
-        | '〝' => JlreqCharClass::OpeningBracket,
+        | '〝' => JlreqDetailedClass::OpeningBracket,
         '」' | '』' | '）' | '］' | '｝' | '〉' | '》' | '】' | '〕' | '〗' | '〙' | '〛'
-        | '〟' | '〞' => JlreqCharClass::ClosingBracket,
-        '、' | '。' | '，' | '．' => JlreqCharClass::CommaPeriod,
-        '・' | '：' | '；' => JlreqCharClass::MiddleDot,
-        '々' | '〻' | 'ー' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => JlreqCharClass::FullwidthIdeograph,
+        | '〟' | '〞' => JlreqDetailedClass::ClosingBracket,
+        '！' | '？' | '‼' | '⁇' | '⁈' | '⁉' => JlreqDetailedClass::DividedPunctuation,
+        '・' | '：' | '；' => JlreqDetailedClass::MiddleDot,
+        '。' | '．' => JlreqDetailedClass::Period,
+        '、' | '，' => JlreqDetailedClass::Comma,
+        '…' | '‥' | '―' | '—' | '〳' | '〴' | '〵' => JlreqDetailedClass::Inseparable,
+        'ぁ'
+        | 'ぃ'
+        | 'ぅ'
+        | 'ぇ'
+        | 'ぉ'
+        | 'っ'
+        | 'ゃ'
+        | 'ゅ'
+        | 'ょ'
+        | 'ゎ'
+        | 'ゕ'
+        | 'ゖ'
+        | 'ァ'
+        | 'ィ'
+        | 'ゥ'
+        | 'ェ'
+        | 'ォ'
+        | 'ッ'
+        | 'ャ'
+        | 'ュ'
+        | 'ョ'
+        | 'ヮ'
+        | 'ヵ'
+        | 'ヶ'
+        | 'ㇰ'..='ㇿ' => JlreqDetailedClass::SmallKana,
+        '￥' | '¥' | '＄' | '$' | '£' | '€' | '＃' | '№' | '〒' => {
+            JlreqDetailedClass::Prefix
+        }
+        '％' | '%' | '‰' | '℃' | '℉' | '°' | '′' | '″' | '¢' => {
+            JlreqDetailedClass::Postfix
+        }
+        '\u{3000}' => JlreqDetailedClass::IdeographicSpace,
+        '々' | '〻' | 'ー' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => {
+            JlreqDetailedClass::FullwidthIdeograph
+        }
         _ => {
             let cp = ch as u32;
             if matches!(
@@ -326,27 +471,130 @@ pub fn classify_jlreq(ch: char) -> JlreqCharClass {
                     | 0xF900..=0xFAFF
                     | 0x20000..=0x323AF
             ) {
-                JlreqCharClass::FullwidthIdeograph
+                JlreqDetailedClass::FullwidthIdeograph
+            } else if ch.is_ascii_alphanumeric() {
+                JlreqDetailedClass::Western
             } else {
-                JlreqCharClass::Other
+                JlreqDetailedClass::Other
             }
         }
     }
 }
 
-/// Return vertical consecutive-punctuation compression in `em` units per JLREQ §3.1.4.
+/// Classify `ch` into a simplified [`JlreqCharClass`].
+pub fn classify_jlreq(ch: char) -> JlreqCharClass {
+    match classify_jlreq_detailed(ch) {
+        JlreqDetailedClass::OpeningBracket => JlreqCharClass::OpeningBracket,
+        JlreqDetailedClass::ClosingBracket => JlreqCharClass::ClosingBracket,
+        JlreqDetailedClass::Comma | JlreqDetailedClass::Period => JlreqCharClass::CommaPeriod,
+        JlreqDetailedClass::MiddleDot => JlreqCharClass::MiddleDot,
+        JlreqDetailedClass::FullwidthIdeograph | JlreqDetailedClass::SmallKana => {
+            JlreqCharClass::FullwidthIdeograph
+        }
+        _ => JlreqCharClass::Other,
+    }
+}
+
+/// Return consecutive-punctuation compression in `em` units per JLREQ §3.1.4.
 ///
-/// Negative values shorten the downward advance between `prev` and `next` (e.g. `-0.50` removes
+/// Negative values shorten the advance between `prev` and `next` (e.g. `-0.50` removes
 /// a half-em gap between `」` and `「`).
 pub fn vertical_yakumono_kerning_em(prev: char, next: char) -> f32 {
     use JlreqCharClass::{ClosingBracket, CommaPeriod, MiddleDot, OpeningBracket};
     match (classify_jlreq(prev), classify_jlreq(next)) {
         (ClosingBracket, CommaPeriod | OpeningBracket | ClosingBracket) => -0.50,
         (OpeningBracket, OpeningBracket) => -0.50,
-        (CommaPeriod, OpeningBracket | ClosingBracket) => -0.50,
+        (CommaPeriod, OpeningBracket | ClosingBracket | MiddleDot) => -0.50,
         (MiddleDot, OpeningBracket) | (ClosingBracket, MiddleDot) => -0.50,
         _ => 0.0,
     }
+}
+
+/// Return automatic post-punctuation spacing in `em` units after divided punctuation
+/// (`！` `？` `‼` `⁇` `⁈` `⁉`) per JLREQ §3.1.7.
+///
+/// - Followed by ideographs, kana, Western text, prefixes, or inseparable marks: `+1.0em` (全角アキ)
+/// - Followed by an opening bracket (`「` etc., which already carries `0.5em` leading blank): `+0.5em`
+/// - Followed by closing brackets, commas, periods, middle dots, divided punctuation, or whitespace
+///   (including already-typed fullwidth space `U+3000`): `0.0em` (no double spacing)
+pub fn jlreq_divided_punct_after_em(prev: char, next: char) -> f32 {
+    use JlreqDetailedClass as C;
+    if classify_jlreq_detailed(prev) != C::DividedPunctuation {
+        return 0.0;
+    }
+    if next.is_whitespace() {
+        return 0.0;
+    }
+    match classify_jlreq_detailed(next) {
+        C::ClosingBracket
+        | C::Comma
+        | C::Period
+        | C::MiddleDot
+        | C::DividedPunctuation
+        | C::IdeographicSpace
+        | C::Postfix => 0.0,
+        C::OpeningBracket => 0.50,
+        C::FullwidthIdeograph | C::SmallKana | C::Inseparable | C::Prefix | C::Western => 1.00,
+        C::Other => 0.0,
+    }
+}
+
+/// Return the built-in punctuation space `(shrink_after_prev_em, shrink_before_next_em)`
+/// available for JLREQ §3.8.2–§3.8.3 push-in compression (追い込み処理) between `prev` and `next`.
+///
+/// Returns `(0.0, 0.0)` when the pair is already compressed by [`vertical_yakumono_kerning_em`]
+/// so adjacent punctuation glyphs never double-compress or overlap.
+pub fn jlreq_interior_shrink_em(prev: char, next: char) -> (f32, f32) {
+    if vertical_yakumono_kerning_em(prev, next) < 0.0 {
+        return (0.0, 0.0);
+    }
+    use JlreqDetailedClass as C;
+    let pc = classify_jlreq_detailed(prev);
+    let nc = classify_jlreq_detailed(next);
+    let after_prev = match pc {
+        // Comma, period, and closing brackets carry a 0.5em trailing blank.
+        C::Comma | C::Period | C::ClosingBracket => 0.50,
+        // Middle dots carry a 0.25em trailing blank.
+        C::MiddleDot => 0.25,
+        _ => 0.0,
+    };
+    let before_next = match nc {
+        // Opening brackets carry a 0.5em leading blank.
+        C::OpeningBracket => 0.50,
+        // Middle dots carry a 0.25em leading blank (avoid double-counting middle-dot + middle-dot).
+        C::MiddleDot if pc != C::MiddleDot => 0.25,
+        _ => 0.0,
+    };
+    (after_prev, before_next)
+}
+
+/// Classify a character boundary `(prev, next)` into a JLREQ §3.8.4 justification expansion tier:
+/// - `0`: locked (never expand: kinsoku boundaries, inseparable pairs, compressed yakumono, ASCII words)
+/// - `1`: Priority 1 (Japanese-Western boundaries, punctuation built-in spaces, middle dots, divided punctuation)
+/// - `2`: Priority 2 (normal ideograph/kana inter-character gaps, expanded only after Priority 1 reaches its cap)
+pub fn jlreq_justification_gap_tier(prev: char, next: char) -> u8 {
+    if is_kinsoku_no_end(prev)
+        || is_kinsoku_no_start(next, LineBreak::Strict)
+        || is_inseparable_pair(prev, next)
+        || vertical_yakumono_kerning_em(prev, next) < 0.0
+        || (prev.is_ascii_alphanumeric() && next.is_ascii_alphanumeric())
+    {
+        return 0;
+    }
+    use JlreqDetailedClass as C;
+    let pc = classify_jlreq_detailed(prev);
+    let nc = classify_jlreq_detailed(next);
+    let is_ja = |c: C| matches!(c, C::FullwidthIdeograph | C::SmallKana);
+    if matches!(
+        pc,
+        C::Comma | C::Period | C::ClosingBracket | C::MiddleDot | C::DividedPunctuation
+    ) || matches!(nc, C::OpeningBracket | C::MiddleDot)
+        || (is_ja(pc) && nc == C::Western)
+        || (pc == C::Western && is_ja(nc))
+    {
+        return 1;
+    }
+    2
 }
 
 /// Return whether `ch` is a fullwidth opening bracket eligible for line-start half-width
@@ -414,35 +662,106 @@ pub fn parse_emphasis_mark(raw: &str) -> Option<char> {
     Some(if is_open { '﹆' } else { '﹅' })
 }
 
-/// For each glyph boundary, count the preceding expandable gaps. A cumulative
-/// count keeps emphasis marks aligned even when some gaps are locked.
-pub(crate) fn justification_offsets<'a>(
+/// Resolve an emphasis mark character to a glyph covered by `fonts`, falling back through
+/// standard Japanese/Latin emphasis dot symbols when the requested mark is missing.
+pub(crate) fn resolve_emphasis_glyph(ch: char, fonts: &crate::font::FontBundle) -> char {
+    if let Some(fid) = fonts.select_font_for_char(ch, false, false)
+        && fonts.covers_char(fid, ch)
+    {
+        return ch;
+    }
+    for fallback in ['・', '•', '●', '.'] {
+        if let Some(fid) = fonts.select_font_for_char(fallback, false, false)
+            && fonts.covers_char(fid, fallback)
+        {
+            return fallback;
+        }
+    }
+    ch
+}
+
+/// Compute per-glyph-boundary JLREQ §3.8.4 justification tiers (`0` = locked, `1` = Priority 1
+/// punctuation/autospace, `2` = Priority 2 ideograph/kana) across a sequence of shaped runs.
+///
+/// The returned vector has length `total_glyphs`, where entry `i` (`0..total_glyphs - 1`) is the
+/// expansion tier for the gap immediately after glyph `i` (the last entry is always `0`).
+pub(crate) fn justification_gap_tiers<'a>(
     runs: impl Iterator<Item = (&'a str, &'a [crate::font::ShapedGlyph])>,
-) -> Vec<usize> {
-    let mut offsets = vec![0];
-    let mut previous = None;
-    let mut count = 0;
+) -> Vec<u8> {
+    let mut tiers = Vec::new();
+    let mut previous: Option<(usize, u32, Option<char>)> = None;
     for (ri, (text, glyphs)) in runs.enumerate() {
         for glyph in glyphs {
             let ch = text
                 .get(glyph.cluster as usize..)
                 .and_then(|s| s.chars().next());
             if let Some((run, cluster, prev)) = previous {
-                if (run, cluster) != (ri, glyph.cluster)
+                let tier = if (run, cluster) != (ri, glyph.cluster)
                     && let (Some(a), Some(b)) = (prev, ch)
-                    && !is_kinsoku_no_end(a)
-                    && !is_kinsoku_no_start(b, LineBreak::Strict)
-                    && !is_inseparable_pair(a, b)
-                    && vertical_yakumono_kerning_em(a, b) == 0.0
-                    && !(a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric())
                 {
-                    count += 1;
-                }
-                offsets.push(count);
+                    jlreq_justification_gap_tier(a, b)
+                } else {
+                    0
+                };
+                tiers.push(tier);
             }
             previous = Some((ri, glyph.cluster, ch));
         }
     }
-    offsets.push(count);
-    offsets
+    if previous.is_some() {
+        tiers.push(0);
+    }
+    tiers
+}
+
+/// Distribute `slack` across per-glyph expansion `tiers` (`0` = locked, `1` = Priority 1, `2` = Priority 2)
+/// per JLREQ §3.8.4: expand Priority 1 gaps up to `tier1_cap_pt` first, and distribute any remaining
+/// slack evenly across Priority 2 gaps (returning per-glyph delta and cumulative prefix shifts).
+pub(crate) fn distribute_jlreq_justification(
+    tiers: &[u8],
+    slack: f32,
+    tier1_cap_pt: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = tiers.len();
+    let mut deltas = vec![0.0_f32; n];
+    let mut prefix = vec![0.0_f32; n + 1];
+    if n < 2 || slack <= 0.0 {
+        return (deltas, prefix);
+    }
+    let t1_count = tiers.iter().filter(|&&t| t == 1).count();
+    let t2_count = tiers.iter().filter(|&&t| t == 2).count();
+    if t1_count == 0 && t2_count == 0 {
+        return (deltas, prefix);
+    }
+    let mut remaining = slack;
+    let t1_add = if t1_count > 0 {
+        let desired = remaining / t1_count as f32;
+        let capped = if t2_count > 0 {
+            desired.min(tier1_cap_pt.max(0.0))
+        } else {
+            desired
+        };
+        remaining = (remaining - capped * t1_count as f32).max(0.0);
+        capped
+    } else {
+        0.0
+    };
+    let t2_add = if t2_count > 0 && remaining > 0.0 {
+        remaining / t2_count as f32
+    } else {
+        0.0
+    };
+    let mut cum = 0.0_f32;
+    for (i, &tier) in tiers.iter().enumerate() {
+        prefix[i] = cum;
+        let add = match tier {
+            1 => t1_add,
+            2 => t2_add,
+            _ => 0.0,
+        };
+        deltas[i] = add;
+        cum += add;
+    }
+    prefix[n] = cum;
+    (deltas, prefix)
 }

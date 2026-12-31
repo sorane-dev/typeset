@@ -74,6 +74,15 @@ pub struct HorizontalRubyBox {
     pub position: RubyPosition,
     /// Ruby alignment/justification mode.
     pub align: RubyAlign,
+    /// Un-stretched natural advance width of the base runs (`pt`), for JLREQ §3.3.3 overhang.
+    #[serde(skip)]
+    pub(crate) natural_base_width_pt: f32,
+    /// Un-stretched per-glyph horizontal advances of `base_runs`, for JLREQ §3.3.3/§3.3.4 rebalance.
+    #[serde(skip)]
+    pub(crate) natural_base_glyph_advances: Vec<Vec<f32>>,
+    /// Effective ruby font size (`pt`), for JLREQ §3.3.3 overhang limit calculation.
+    #[serde(skip)]
+    pub(crate) ruby_font_size_pt: f32,
 }
 
 struct RubyPartStyle<'a> {
@@ -270,6 +279,10 @@ pub fn layout_horizontal_ruby(
     );
 
     let box_w = base_w.max(ruby_w);
+    let natural_base_glyph_advances: Vec<Vec<f32>> = base_runs
+        .iter()
+        .map(|r| r.glyphs.iter().map(|g| g.x_advance_pt).collect())
+        .collect();
     let base_align = if base_w < box_w {
         RubyAlign::SpaceAround
     } else {
@@ -307,6 +320,9 @@ pub fn layout_horizontal_ruby(
         ruby_width_pt,
         position: ruby.position,
         align: ruby.align,
+        natural_base_width_pt: base_w,
+        natural_base_glyph_advances,
+        ruby_font_size_pt: ruby_fs,
     }
 }
 
@@ -383,6 +399,10 @@ pub fn layout_horizontal_double_ruby(
     );
 
     let box_w = base_w.max(pri_w).max(sec_w);
+    let natural_base_glyph_advances: Vec<Vec<f32>> = base_runs
+        .iter()
+        .map(|r| r.glyphs.iter().map(|g| g.x_advance_pt).collect())
+        .collect();
     let base_align = if base_w < box_w {
         RubyAlign::SpaceAround
     } else {
@@ -459,7 +479,245 @@ pub fn layout_horizontal_double_ruby(
         ruby_width_pt,
         position: primary.position,
         align: primary.align,
+        natural_base_width_pt: base_w,
+        natural_base_glyph_advances,
+        ruby_font_size_pt: ruby_fs,
     }
+}
+
+/// Apply JLREQ §3.3.3 ruby overhang onto eligible adjacent characters and JLREQ §3.3.4
+/// line-start shoulder / line-end foot alignment to a [`HorizontalRubyBox`] whose ruby text
+/// is wider than its base text.
+pub(crate) fn apply_horizontal_ruby_overhang(
+    ruby: &mut HorizontalRubyBox,
+    over_before: f32,
+    over_after: f32,
+    is_line_start: bool,
+    is_line_end: bool,
+) {
+    let nat_base_w = ruby.natural_base_width_pt;
+    let max_ruby_w = ruby.width_pt;
+    if max_ruby_w <= nat_base_w + 0.01 {
+        return;
+    }
+    let over_b = over_before.max(0.0);
+    let over_a = over_after.max(0.0);
+    let eff_slot_w = (max_ruby_w - over_b - over_a).max(nat_base_w);
+
+    // Reset base glyph advances to their natural widths before re-distributing within `eff_slot_w`.
+    for (run, nat_advs) in ruby
+        .base_runs
+        .iter_mut()
+        .zip(ruby.natural_base_glyph_advances.iter())
+    {
+        let mut adv = 0.0_f32;
+        for (g, &nat) in run.glyphs.iter_mut().zip(nat_advs.iter()) {
+            g.x_advance_pt = nat;
+            adv += nat;
+        }
+        run.advance_pt = adv;
+    }
+
+    let (base_start_x_pt, base_width_pt) = if is_line_start && !is_line_end {
+        // JLREQ §3.3.4 line-start shoulder alignment (行頭肩付き): align base & ruby flush-start.
+        distribute_ruby_runs(&mut ruby.base_runs, eff_slot_w, RubyAlign::Start)
+    } else if is_line_end && !is_line_start {
+        // JLREQ §3.3.4 line-end foot alignment (行末足付き): align base & ruby flush-end.
+        let lead = (eff_slot_w - nat_base_w).max(0.0);
+        let mut x = lead;
+        for r in &mut ruby.base_runs {
+            r.x_pt = x;
+            x += r.advance_pt;
+        }
+        (lead, nat_base_w)
+    } else {
+        let base_align = if nat_base_w < eff_slot_w {
+            RubyAlign::SpaceAround
+        } else {
+            RubyAlign::Start
+        };
+        distribute_ruby_runs(&mut ruby.base_runs, eff_slot_w, base_align)
+    };
+
+    // Shift ruby annotation runs into `[-over_b, eff_slot_w + over_a]` so overhang sits cleanly
+    // above/below neighboring characters (and flush-start / flush-end at line edges).
+    let ruby_span_x = -over_b;
+    let ruby_shift = if is_line_start && !is_line_end {
+        -ruby.ruby_start_x_pt
+    } else if is_line_end && !is_line_start {
+        (eff_slot_w - ruby.ruby_width_pt) - ruby.ruby_start_x_pt
+    } else {
+        ruby_span_x
+    };
+    if ruby_shift.abs() > 0.001 {
+        for rr in &mut ruby.ruby_runs {
+            rr.x_pt += ruby_shift;
+        }
+        ruby.ruby_start_x_pt += ruby_shift;
+    }
+    ruby.base_start_x_pt = base_start_x_pt;
+    ruby.base_width_pt = base_width_pt;
+    ruby.width_pt = eff_slot_w;
+}
+
+/// Pre-shaped horizontal emphasis mark (`text-emphasis` / 圏点・傍点, JLREQ §3.5) attached
+/// to a [`super::PositionedRun`] so each non-whitespace cluster receives a centered mark above.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HorizontalEmphasisMark {
+    /// Font face identifier inside [`FontBundle`].
+    pub font_id: FontId,
+    /// Emphasis mark font size (`0.5 * base_fs`, min `4.5pt`).
+    pub font_size_pt: f32,
+    /// Resolved emphasis glyph text (e.g., `"﹅"`, `"•"`, `"●"`).
+    pub text: String,
+    /// Shaped glyph sequence for one emphasis mark.
+    pub glyphs: Vec<ShapedGlyph>,
+    /// Horizontal advance width of one mark in points (`pt`).
+    pub advance_pt: f32,
+    /// Baseline Y offset relative to the enclosing line baseline (`pt`, negative = above).
+    pub y_offset_pt: f32,
+}
+
+/// Horizontal two-line inline note (`<span class="sorane-warichu">`, JLREQ §3.4) carried on
+/// an [`InlineSpan`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InlineWarichu {
+    /// Plain note text without enclosing brackets (matching vertical warichu).
+    pub text: String,
+}
+
+/// Laid-out horizontal two-line warichu box (top half-size line + bottom half-size line).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HorizontalWarichuBox {
+    /// Top half-size line runs (`y_offset_pt` in upper half of the em-box).
+    pub top_runs: Vec<HorizontalRubyRun>,
+    /// Bottom half-size line runs (`y_offset_pt` in lower half of the em-box).
+    pub bottom_runs: Vec<HorizontalRubyRun>,
+    /// Total inline advance width (`max(top_w, bottom_w)`).
+    pub width_pt: f32,
+    /// Total ascent above the enclosing line baseline (`pt`).
+    pub ascent_pt: f32,
+    /// Total descent below the enclosing line baseline (`pt`).
+    pub descent_pt: f32,
+}
+
+/// Lay out a horizontal two-line warichu note (JLREQ §3.4) into one or more balanced
+/// [`HorizontalWarichuBox`] chunks that each fit within `max_w` while respecting kinsoku.
+pub fn layout_horizontal_warichu(
+    warichu: &InlineWarichu,
+    span: &InlineSpan,
+    max_w: f32,
+    fonts: &FontBundle,
+) -> Vec<HorizontalWarichuBox> {
+    use crate::ja::{is_inseparable_pair, is_kinsoku_no_end, is_kinsoku_no_start};
+    use crate::style::LineBreak;
+
+    let text = warichu.text.as_str();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let base_fs = span.font_size_pt.max(4.0);
+    let sub_fs = (base_fs * 0.5).max(4.5);
+    let paint = span.effective_paint();
+    let capacity = ((max_w.max(sub_fs * 2.0)) / sub_fs).floor().max(1.0) as usize;
+    let boundaries: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new()
+        .segment_str(text)
+        .collect();
+    let count = boundaries.len().saturating_sub(1);
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let legal = |idx: usize| {
+        let (a, b) = text.split_at(boundaries[idx]);
+        let (Some(l), Some(r)) = (a.chars().next_back(), b.chars().next()) else {
+            return true;
+        };
+        !is_kinsoku_no_end(l)
+            && !is_kinsoku_no_start(r, LineBreak::Strict)
+            && !is_inseparable_pair(l, r)
+    };
+
+    let base_fid = fonts
+        .select_font_for_char_family(
+            text.chars().next().unwrap_or('あ'),
+            span.font_family.as_deref(),
+            span.bold,
+            span.italic,
+            span.mono,
+        )
+        .unwrap_or(FontId(0));
+    let bm = fonts.metrics(base_fid, base_fs);
+    let base_ascent = if bm.ascent_pt > 0.0 {
+        bm.ascent_pt
+    } else {
+        base_fs * 0.85
+    };
+    let base_descent = if bm.descent_pt > 0.0 {
+        bm.descent_pt
+    } else {
+        base_fs * 0.25
+    };
+    let gap = (base_fs * 0.08).max(0.6);
+    let part_style = RubyPartStyle {
+        font_size_pt: sub_fs,
+        font_family: span.font_family.as_deref(),
+        font_features: &span.font_features,
+        bold: span.bold,
+        italic: span.italic,
+        mono: span.mono,
+        color: &paint,
+        letter_spacing_pt: 0.0,
+    };
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < count {
+        let max_end = (start + 2 * capacity).min(count);
+        let end = (start + 1..=max_end)
+            .rev()
+            .find(|&idx| legal(idx))
+            .unwrap_or(max_end);
+        let mid = start + (end - start).div_ceil(2);
+        let split = if end - start <= 1 {
+            end
+        } else {
+            ((start + 1).max(end.saturating_sub(capacity))..=(start + capacity).min(end - 1))
+                .filter(|&idx| legal(idx))
+                .min_by_key(|idx| idx.abs_diff(mid))
+                .unwrap_or(mid)
+        };
+        let top_text = &text[boundaries[start]..boundaries[split]];
+        let bot_text = &text[boundaries[split]..boundaries[end]];
+        let (mut top_runs, top_w, top_asc, top_desc) =
+            shape_ruby_part(top_text, &part_style, fonts);
+        let (mut bot_runs, bot_w, bot_asc, bot_desc) = if bot_text.is_empty() {
+            (Vec::new(), 0.0, top_asc, top_desc)
+        } else {
+            shape_ruby_part(bot_text, &part_style, fonts)
+        };
+
+        let total_h = (top_asc + top_desc) + gap + (bot_asc + bot_desc);
+        let mid_y = (base_descent - base_ascent) * 0.5;
+        let top_box_top = mid_y - total_h * 0.5;
+        let top_baseline = top_box_top + top_asc;
+        let bottom_baseline = top_baseline + top_desc + gap + bot_asc;
+        for r in &mut top_runs {
+            r.y_offset_pt = top_baseline;
+        }
+        for r in &mut bot_runs {
+            r.y_offset_pt = bottom_baseline;
+        }
+        out.push(HorizontalWarichuBox {
+            top_runs,
+            bottom_runs: bot_runs,
+            width_pt: top_w.max(bot_w),
+            ascent_pt: (-top_box_top).max(base_ascent),
+            descent_pt: (bottom_baseline + bot_desc).max(base_descent),
+        });
+        start = end;
+    }
+    out
 }
 
 /// Split a multi-character group/jukugo ruby pair `(base, ruby)` into grapheme-aligned
