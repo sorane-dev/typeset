@@ -363,7 +363,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.12",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1996,7 +1996,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
- "skrifa 0.42.1",
+ "skrifa 0.50.0",
  "sorane-mark",
  "sorane-xml",
  "taffy",
