@@ -2,6 +2,38 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-31
+
+### Added
+- **Composite `@font-face` Metrics & Mojigumi Presets (PR #39)**:
+  - Added `@font-face` metric override descriptors (`size-adjust`, `ascent-override`, `descent-override`, `line-gap-override`, `-sorane-baseline-shift`) for both `data:` and `local(...)` rules across horizontal and vertical layout (`FontFaceMetricsOverride`).
+  - Added Japanese mojigumi spacing presets (`MojigumiPreset` / `-sorane-mojigumi-preset: standard | yakumono-hankaku | gyomatsu-hankaku | gyomatsu-zenkaku`).
+- **Pure Rust ICC RGB→CMYK CMM, Single-Plate Proofs, TAC Heatmap & HTML Preflight Certificate (PR #39)**:
+  - Added pure safe Rust ICC color management module (`src/pdf/cmm.rs`: `IccCmykTransform`, `RenderingIntent`, `SeparationPlate`) parsing ICC v2 (`mft1`/`mft2`) and v4 (`mBA `) CMYK `prtr` `B2A0`/`B2A1`/`B2A2` LUTs with Bradford D65→D50 adaptation, XYZ/Lab PCS, Adobe Black Point Compensation, all 4 rendering intents, TAC-clamped analytic GCR fallback, and $17^3$ fast raster separation for vectors, gradients, and FlateDecode rasters (`--convert-rgb-to-cmyk`, `--rendering-intent`, `--no-bpc`).
+  - Added single-plate monochrome separation proofs (`--separation-plate cyan|magenta|yellow|black`), Total Area Coverage (`>300%`/`>320%`) & overprint visual heatmap proof overlay (`--tac-heatmap`), and standalone HTML press-readiness certificate (`preflight_report_to_html` / `--preflight-report-html` / WASM `preflightHtmlToHtmlReport`).
+- **Spread-Spanning Figures, Book Structure Planner (台割) & Running Header Auto-Fit (PR #39)**:
+  - Added spine-spanning double-page figures (`-sorane-spread-span: both`, `.sorane-spread-figure`, `.spread`, `data-spread-span="both"`) in both horizontal LTR and `vertical-rl` RTL with opposite-side spine clipping and optional `<figcaption>`.
+  - Added commercial book structure & signature planner (`FragmentTree::analyze_book_structure`, `BookStructureReport`, CLI `--book-plan` / `--book-plan-json`, WASM `analyzeBookStructureToJson`) reporting signature count/padding, chapter recto/verso parity, blank pages, and trailing short-page warnings.
+  - Added `@page` running header auto-shrink and ellipsis truncation (`RunningFit`, `-sorane-running-fit: shrink | ellipsis`, `text-overflow: ellipsis`) for horizontal and vertical margin boxes.
+- **Japanese Gojuon Index Auto-Grouping & Reading Normalization (PR #39)**:
+  - Added JIS X 4061 Gojuon collation key normalization (`normalize_ja_gojuon_key`, `ja_gojuon_group_heading`) with automatic `あ`–`わ` / `英数・記号` `Heading(3)` group headings in `role="doc-index"` for Japanese/kana indexes (`data-index-group="none"` to opt out).
+- **Visual Revision Diff & Redline Proof PDF (PR #39)**:
+  - Added `src/diff.rs` (`diff_fragment_trees`, `build_revision_proof_tree`, `DocumentDiffReport`) producing edition diffs with translucent highlights, recto/verso-aware outer-margin change bars, structured JSON output, CLI flags (`--diff-against`, `--diff-pdf`, `--diff-json`), and WASM `diffHtmlToJson`.
+- **OpenType `COLR` v0/v1 Color Fonts & `PdfStandard::PdfX6` (ISO 15930-9:2020) (PR #39)**:
+  - Added pure-Rust `COLR` v0/v1 color glyph extraction (`FontBundle::has_colr_table`, `extract_colr_glyph_commands`) and multi-color vector PDF rendering.
+  - Added `PdfStandard::PdfX6` (`--pdf-standard pdf-x6`, WASM `"pdf-x6"`) emitting `%PDF-2.0`, CMYK `prtr` ICC profiles up to v4.4, `GTS_PDFX` `/OutputIntents`, `PDF/X-6` XMP & `/Info`, and `audit_pdfx6_bytes`.
+
+### Security & Hardening
+- **SORANE-SEC-GL Wave 0–4.4 Hardening (PR #38)**:
+  - Enforced `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` across the crate library and eliminated all production `unwrap`/`expect` calls.
+  - Hardened untrusted HTML/CSS/SVG/DOM/EPUB/WebPub/CLI/PDF input bounds, added `deny.toml` + `cargo deny check` supply-chain gate, added signed WASM manifest emission & loader verification (`emit-manifest.mjs`, `test-wasm-loader-security.mjs`), added Dependabot & adversarial fuzz regression coverage (`tests/adversarial_fuzz.rs`), and pinned release/audit tool checksums.
+
+### Changed
+- Upgraded `skrifa` from `0.42.1` to `0.50.0` (PR #40).
+
+### Documentation
+- Updated `docs/css-typesetting-spec.md`, `docs/prepress-pdfx4-spec.md`, `crates/sorane-typeset/README.md`, and `crates/sorane-typeset/wasm/loader.d.mts` for v1.7.0.
+
 ## [1.6.0] - 2026-12-31
 
 ### Added
