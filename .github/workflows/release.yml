@@ -213,6 +213,20 @@ jobs:
           (cd "$RUNNER_TEMP/sorane-typeset-wasm" && npm pack --pack-destination "$RUNNER_TEMP/wasm-pack")
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/wasm-pack/sorane-typeset-${RELEASE_VERSION}-wasm.tar.gz" sorane-typeset-wasm
           node scripts/generate-sbom.mjs --package sorane-typeset --all-features "$RUNNER_TEMP/wasm-pack/sorane-typeset-${RELEASE_VERSION}.cdx.json"
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const p = process.argv[1];
+            const sbom = JSON.parse(fs.readFileSync(p, "utf8"));
+            if (!sbom.serialNumber) {
+              const b = crypto.createHash("sha256").update(JSON.stringify({ components: sbom.components, dependencies: sbom.dependencies })).digest().subarray(0, 16);
+              b[6] = (b[6] & 0x0f) | 0x50;
+              b[8] = (b[8] & 0x3f) | 0x80;
+              const h = b.toString("hex");
+              sbom.serialNumber = `urn:uuid:${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20,32)}`;
+              fs.writeFileSync(p, JSON.stringify(sbom, null, 2) + "\n");
+            }
+          ' "$RUNNER_TEMP/wasm-pack/sorane-typeset-${RELEASE_VERSION}.cdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm-package

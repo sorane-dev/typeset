@@ -15,6 +15,7 @@
 //   --include-dev           Include dev-dependencies in the dependency closure
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
@@ -211,10 +212,23 @@ if (opts.allFeatures) properties.push({ name: "sorane:all-features", value: "tru
 if (opts.target) properties.push({ name: "sorane:target", value: opts.target });
 if (opts.includeDev) properties.push({ name: "sorane:include-dev", value: "true" });
 
+function deterministicSerialNumber(seed) {
+  const bytes = createHash("sha256").update(seed).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `urn:uuid:${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+const serialNumber = deterministicSerialNumber(
+  JSON.stringify({ root: purlFor(rootPkg), properties, components, dependencies }),
+);
+
 const sbom = {
   $schema: "http://cyclonedx.org/schema/bom-1.6.schema.json",
   bomFormat: "CycloneDX",
   specVersion: "1.6",
+  serialNumber,
   version: 1,
   metadata: {
     timestamp: new Date().toISOString(),
