@@ -114,6 +114,9 @@ and assets from its own WebPub manifest or Sorane Mark project. Keep any linked
 PDFs next to the review. The HTML includes text from both editions. Treat the
 file and exported notes as manuscript material.
 
+Use “Link to this item” to bookmark a candidate within this report. The fragment
+contains only a generated item ID. Regenerating the report may reassign IDs.
+
 Export decisions, notes and optional active time as JSON before closing the tab.
 Importing checks that the saved file belongs to this comparison. Nothing is
 uploaded. The timer pauses when the tab is hidden. Record time in external

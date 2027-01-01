@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-WttNgoyDDM82GshE97iNbHElL0pdnyF94pAtdPVo2zw='; script-src 'sha256-/5D5qs0Vk5/sE4i8kzFvnzvKCkm8N6v/tbtvMy4AT54='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-WttNgoyDDM82GshE97iNbHElL0pdnyF94pAtdPVo2zw='; script-src 'sha256-8w0gbiymh/Z3W2fGCstY+0YoCQwxtGYd/Vb0bxr/kNc='; base-uri 'none'; form-action 'none'">
 <title>Sorane Typeset · Revision review</title>
 <style>
 *{box-sizing:border-box}
@@ -340,7 +340,9 @@ function select(item) {
       content.append(d);
     }
   }
-  $("links").replaceChildren();
+  const bookmark = el("a",t("この箇所のリンク","Link to this item"));
+  bookmark.href = "#"+item.id;
+  $("links").replaceChildren(bookmark);
   addPdf(t("改訂版 PDF","Revised PDF"),data.revised,item.page);
   addPdf(t("赤字 PDF","Redline PDF"),data.proof,item.page);
   if (item.span && item.page) {
@@ -382,6 +384,11 @@ $("timer").onclick = () => {
   else { started = performance.now(); dirty = true; tick(); }
 };
 document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
+window.addEventListener("beforeunload", event => {
+  if (!dirty) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
 setInterval(tick,1000);
 async function signature() {
   const buffer = new TextEncoder().encode(source);
@@ -429,8 +436,24 @@ $("file").onchange = async () => {
     notify(t("記録を読み込みました。","Imported notes."));
   } catch { notify(t("この校正用の記録ではないか、内容が不正です。","Invalid notes or a different revision.")); }
 };
+// Only generated item IDs appear in the fragment, never manuscript text or notes.
+function followBookmark() {
+  const id = location.hash.slice(1);
+  if (!id) return false;
+  for (const [key,items] of Object.entries(all)) {
+    const target = items.find(item => item.id === id);
+    if (!target) continue;
+    if (selected !== target) {
+      if (mode !== key || !visible.includes(target)) changeMode(key);
+      select(target);
+    }
+    return true;
+  }
+  return false;
+}
+window.addEventListener("hashchange",followBookmark);
 tick();
-changeMode(mode);
+if (!followBookmark()) changeMode(mode);
 </script>
 </body>
 </html>

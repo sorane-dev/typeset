@@ -45,17 +45,22 @@ try {
   assert.equal(await page.locator("#priority").textContent(), "1");
   assert.equal(await page.locator(".before mark").first().textContent(), "Previous");
   assert.equal(await page.locator(".after mark").first().textContent(), "Current");
-  assert.equal(await page.locator("#links a").count(), 2);
+  assert.equal(await page.locator("#links a[href*='.pdf']").count(), 2);
+  assert.equal(await page.locator("#links a[href^='#']").getAttribute("href"), "#t0");
+  const unsaved = () => page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  assert.equal(await unsaved(), false);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
   const data = JSON.parse(await page.locator("#review-data").textContent());
   assert.deepEqual(data.report, JSON.parse(await readFile(join(dir, "changes.json"), "utf8")));
   await page.locator("#memo").fill("Check wording");
   await page.locator("#choices [data-key=fix]").click();
+  assert.equal(await unsaved(), true);
   const download = page.waitForEvent("download");
   await page.locator("#save").click();
   const record = await (await download).path();
   const saved = JSON.parse(await readFile(record, "utf8"));
   assert.equal(saved.entries[0].state, "fix");
+  assert.equal(await unsaved(), false);
   await page.reload();
   await page.locator("#file").setInputFiles(record);
   await page.waitForFunction(() => document.getElementById("memo").value === "Check wording");
@@ -66,6 +71,13 @@ try {
   await page.getByText("Invalid notes or a different revision.").waitFor();
   await page.locator("#tabs [data-key=page]").click();
   assert.equal(await page.locator("#list .row").count(), data.report.changed_pages.length);
+  await page.locator("#links a[href^='#']").click();
+  assert.equal(new URL(page.url()).hash, "#p1");
+  await page.reload();
+  assert.equal(await page.locator("#tabs [data-key=page]").getAttribute("aria-pressed"), "true");
+  await page.goto(pathToFileURL(html).href + "#t0");
+  await page.locator(".after mark").first().waitFor();
+  assert.equal(await page.locator("#tabs [data-key=text]").getAttribute("aria-pressed"), "true");
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();
