@@ -636,6 +636,16 @@ fn justify_line_runs(runs: &mut [PositionedRun], max_inline_pt: f32, force_justi
             }
         } else {
             let extra = slack / space_positions.len() as f32;
+            // A long following token can leave only one or two word spaces
+            // to fill the line. Prefer a ragged edge to large holes in prose.
+            // Explicit last-line justification remains under author control.
+            if !force_justify
+                && space_positions
+                    .iter()
+                    .any(|&(ri, _)| extra > runs[ri].font_size_pt * 0.5)
+            {
+                return width;
+            }
             for (ri, gi) in space_positions {
                 runs[ri].glyphs[gi].x_advance_pt += extra;
                 runs[ri].advance_pt += extra;

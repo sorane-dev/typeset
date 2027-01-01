@@ -1571,6 +1571,7 @@ impl Paginator<'_> {
         self.current.cursor_y += if mt > 0.0 { mt } else { 4.0 };
         if b.style.break_inside == BreakInside::Avoid
             && self.current.has_content
+            && self.fragment_after_heading != Some(b.id)
             && total_h <= self.current.content_h()
             && total_h > self.current.remaining_h()
         {

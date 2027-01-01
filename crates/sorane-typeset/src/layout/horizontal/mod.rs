@@ -118,6 +118,19 @@ impl Paginator<'_> {
         let Some(next_id) = next_id else {
             return 28.0_f32.min(cap);
         };
+        // Section wrappers often start with another heading. Account for
+        // that heading and its own keep instead of estimating two body lines.
+        let wrapper = self.tree.get(next_id);
+        let next_id = if wrapper.tag.as_deref() == Some("section")
+            && let Some(&first) = wrapper.children.iter().find(|&&id| {
+                !matches!(&self.tree.get(id).kind, BoxKind::Text(text) if text.trim().is_empty())
+            })
+            && self.is_heading(first)
+        {
+            first
+        } else {
+            next_id
+        };
         let next = self.tree.get(next_id);
         let next_fs = next.style.font_size_pt.clamp(6.0, 48.0);
         let next_lh = resolve_line_height_mult(next.style.line_height.as_deref(), next_fs, 1.5);
@@ -137,7 +150,7 @@ impl Paginator<'_> {
             .clamp(0.0, 36.0);
         let next_tag = next.tag.as_deref().unwrap_or("");
 
-        let est = if matches!(next_tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        let est = if self.is_heading(next_id)
             || next.style.break_after == crate::style::BreakValue::Avoid
         {
             let h_self = next_mt + next_fs * 1.45 + next_mb;
@@ -1398,6 +1411,7 @@ impl Paginator<'_> {
         let box_h: f32 = lines.iter().map(|l| l.line_height_pt).sum::<f32>() + pt + pb;
 
         if self.current.has_content
+            && self.fragment_after_heading != Some(b.id)
             && box_h <= self.current.content_h()
             && box_h > self.current.remaining_h()
         {
