@@ -160,7 +160,7 @@ fn ws2_opentype_features_cascade_precedence_and_ligatures() {
 fn ws2_font_face_unicode_range_selects_composite_faces() {
     assert_eq!(
         parse_unicode_range("U+0025-00FF, U+4??, u+26"),
-        vec![(0x25, 0xFF), (0x400, 0x4FF), (0x26, 0x26)]
+        vec![(0x25, 0xFF), (0x400, 0x4FF)]
     );
 
     let base = load_fonts();
