@@ -502,7 +502,21 @@ fn svgz_use_billion_laughs_and_raster_bomb_are_blocked() {
         </body></html>"#
     );
     let res = render_html_to_pdf(&html, &[], &fonts, &PdfOptions::default());
+    #[cfg(feature = "svg")]
     assert!(res.is_ok(), "SVG/raster bomb handling failed: {res:?}");
+    #[cfg(not(feature = "svg"))]
+    {
+        // Compact builds reject SVG before the remainder of the page is drawn.
+        // Keep the raster assertion independent of that feature boundary.
+        assert!(
+            matches!(res, Err(sorane_typeset::TypesetError::SvgDecode(message))
+            if message.contains("requires the `svg` feature"))
+        );
+        let raster =
+            format!(r#"<img src="data:image/png;base64,{bomb_png_b64}" alt="bomb"><p>ok</p>"#);
+        let res = render_html_to_pdf(&raster, &[], &fonts, &PdfOptions::default());
+        assert!(res.is_ok(), "raster handling failed: {res:?}");
+    }
 }
 
 #[test]
