@@ -754,6 +754,71 @@ fn p2_rgb_to_cmyk_separation_clears_pf04_and_renders_plates_heatmap_and_html_cer
     let _ = rasterize_page(&heatmap_pdf, 0, 0.5);
 }
 
+#[test]
+fn link_annotations_and_ink_proofs_follow_the_text_advance() {
+    use hayro::hayro_syntax::object::{Array, Dict, Rect, String as PdfString};
+
+    let mut fonts = FontBundle::new();
+    let ipa = fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").unwrap();
+    fonts.add_font(FontRole::Regular, ipa, 0).unwrap();
+    for (mode, label, vertical) in [
+        ("horizontal-tb", "市民のための利用案内", false),
+        ("vertical-rl", "ABCDEFGHIJKLMN", true),
+        ("vertical-rl", "市民のための利用案内", true),
+    ] {
+        let html = format!(
+            r#"<html lang="ja"><style>@page {{size:A5;margin:16mm}}
+            html {{writing-mode:{mode}}} body,p {{margin:0;font-size:13pt}}
+            a {{color:device-cmyk(.95,.95,.95,.95)}}</style>
+            <body><p><a href="https://example.org/">{label}</a></p></body></html>"#
+        );
+        let tree = paginate_document(&prepare_document(&html, &[]), &fonts).unwrap();
+        let proof = render_pdf_with_prepress(
+            &tree,
+            &fonts,
+            &PdfOptions::default(),
+            &PdfMetadata::default(),
+            &PrepressOptions::default().with_tac_heatmap(true),
+        )
+        .unwrap();
+        let pdf = Pdf::new(Arc::new(proof.clone())).unwrap();
+        let annotations = pdf.pages()[0].raw().get::<Array<'_>>(b"Annots").unwrap();
+        let link = annotations.iter::<Dict<'_>>().next().unwrap();
+        let action = link.get::<Dict<'_>>(b"A").unwrap();
+        assert_eq!(
+            action.get::<PdfString<'_>>(b"URI").unwrap().as_bytes(),
+            b"https://example.org/"
+        );
+        let rect = link.get::<Rect>(b"Rect").unwrap();
+        let (long, short) = if vertical {
+            (rect.height(), rect.width())
+        } else {
+            (rect.width(), rect.height())
+        };
+        assert!(long >= 90. && short < 20., "{mode} {label} {rect:?}");
+
+        // Inspect the far half of the clickable area in the rendered proof. PDF
+        // coordinates start at bottom left, while the raster starts at top left.
+        let raster = rasterize_page(&proof, 0, 1.0);
+        let page_h = f64::from(tree.pages[0].size.height_pt);
+        let x0 = if vertical {
+            rect.x0
+        } else {
+            rect.x0 + long / 2.
+        };
+        let y0 = page_h - rect.y1 + if vertical { long / 2. } else { 0. };
+        let red = raster
+            .data()
+            .chunks(usize::from(raster.width()))
+            .take((page_h - rect.y0) as usize)
+            .skip(y0 as usize)
+            .flat_map(|row| row.iter().take(rect.x1 as usize).skip(x0 as usize))
+            .filter(|px| px.r.saturating_sub(px.g) > 40)
+            .count();
+        assert!(red > 100, "missing ink warning over {mode} {label}: {red}");
+    }
+}
+
 // ============================================================================
 // P3: Spread-spanning figures, Book structure plan & Running header fit
 // ============================================================================

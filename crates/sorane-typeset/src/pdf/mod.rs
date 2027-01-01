@@ -64,6 +64,7 @@ use crate::{
     layout::{
         DrawItem, FragmentTree, HeaderScope, ImageFormat, ImpositionMode, ImpositionOptions,
         OutlineEntry, PageFragment, PathCommand, SemanticTag, TableCellTag, impose_fragment_tree,
+        vertical_advance,
     },
     style::{BlendMode, MarkStyle, OverprintMode, ProcessingStep},
 };
@@ -2603,6 +2604,7 @@ pub fn render_pdf_with_prepress(
                     text,
                     advance_pt,
                     rotation_deg,
+                    glyphs,
                     href: Some(url),
                     ..
                 } = &tagged.item
@@ -2632,7 +2634,7 @@ pub fn render_pdf_with_prepress(
                     }
                 };
                 if let Some(target) = target {
-                    let link_rect = if rotation_deg.abs() > 0.01 {
+                    let link_rect = if vertical_advance(*rotation_deg, glyphs) {
                         Rect::from_xywh(
                             offset + *x - *font_size_pt * 0.5,
                             offset + *baseline_y,
@@ -3702,10 +3704,11 @@ fn draw_tac_heatmap_overlay(
                 advance_pt,
                 color,
                 rotation_deg,
+                glyphs,
                 ..
             } => {
                 let t = paint_tac_pct(color);
-                let rect = if rotation_deg.abs() > 1.0 {
+                let rect = if vertical_advance(*rotation_deg, glyphs) {
                     RectPt {
                         x: *x - *font_size_pt * 0.5,
                         y: *baseline_y,
