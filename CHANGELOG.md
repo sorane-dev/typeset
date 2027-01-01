@@ -2,6 +2,23 @@
 
 All notable changes to `sorane-typeset` and `@sorane/typeset` are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2027-01-01
+
+### Fixed
+- Print preflight now checks ink coverage and small black text using the colors emitted to PDF. It applies the selected PDF/X profile limits. The Wasm JSON and HTML reports now fail if the PDF cannot be generated. (#46, #55)
+- Tagged PDF headings follow the preceding heading level, including generated Japanese index groups. Vertical links and highlights follow the text advance direction. (#47, #53, #55)
+- The full and compact Wasm loaders now expose the documented `preflightHtmlToHtmlReport`, `diffHtmlToJson`, and `analyzeBookStructureToJson` functions. (#48, #55)
+- Revision proofs detect paint, decoration, and page geometry changes. Upright vertical text no longer triggers spurious horizontal overflow warnings. (#49, #55)
+- Corrected CSS `font` shorthand parsing and HTML title and language defaults for PDF output. (#50, #55)
+- Blocks with `break-inside: avoid` that exceed a full page can start in the remaining space. This can change pagination, so regenerate page references and review proofs when upgrading. (#54, #55)
+
+### Security
+- Tightened input limits and validation for SVG, raster images, fonts, CSS, MathML, and PDF generation. EPUB and WebPub processing now filters active content and checks archive paths. (#51)
+
+### Build and distribution
+- Added a deterministic serial number to the CycloneDX SBOM for release attestations. (#43)
+- Updated `wasm-bindgen` to 0.2.132 and the `sorane-mark` and test-only `sorane-xml` dependencies to the 1.4 series. Corrected dependency documentation. (#44, #45, #52, #55)
+
 ## [1.7.0] - 2026-12-31
 
 ### Added
