@@ -507,18 +507,52 @@ export async function renderHtmlToPdf(html, fonts, options = {}) {
   );
 }
 
-/**
- * Run commercial offset prepress preflight (GWG 2022 + ISO 15930-7 PDF/X-4) and return the
- * structured PreflightReport as JSON text.
- */
-export async function preflightHtmlToJson(html, fonts, options = {}) {
+async function preflightHtml(html, fonts, options, format) {
   if (typeof html !== "string") {
     throw new TypeError("html must be a string");
   }
-  const mod = await initTypeset(options);
+  const extraCss = validateExtraCss(options);
+  const mod = await initTypeset(renderInitOptions(options));
   const optionsJson = toPdfOptionsJson(options);
+  const run = format === "html" ? mod.preflightHtmlToHtmlReport : mod.preflightHtmlToJson;
+  return withFontBundle(mod, fonts, (bundle) => run(html, extraCss, bundle, optionsJson));
+}
+
+/** Return the structured prepress report as JSON text. */
+export async function preflightHtmlToJson(html, fonts, options = {}) {
+  return preflightHtml(html, fonts, options, "json");
+}
+
+/** Return a standalone HTML prepress report. */
+export async function preflightHtmlToHtmlReport(html, fonts, options = {}) {
+  return preflightHtml(html, fonts, options, "html");
+}
+
+/** Compare two editions with a shared stylesheet and font bundle. */
+export async function diffHtmlToJson(oldHtml, newHtml, fonts, options = {}) {
+  if (typeof oldHtml !== "string" || typeof newHtml !== "string") {
+    throw new TypeError("oldHtml and newHtml must be strings");
+  }
+  const extraCss = validateExtraCss(options);
+  const mod = await initTypeset(renderInitOptions(options));
   return withFontBundle(mod, fonts, (bundle) =>
-    mod.preflightHtmlToJson(html, options.extraCss ?? undefined, bundle, optionsJson),
+    mod.diffHtmlToJson(oldHtml, newHtml, extraCss, bundle),
+  );
+}
+
+/** Return pagination, signature and padding diagnostics as JSON text. */
+export async function analyzeBookStructureToJson(html, fonts, signaturePages, options = {}) {
+  if (typeof html !== "string") {
+    throw new TypeError("html must be a string");
+  }
+  if (signaturePages !== undefined &&
+      (!Number.isInteger(signaturePages) || signaturePages < 1 || signaturePages > 0xffffffff)) {
+    throw new RangeError("signaturePages must be a positive 32-bit unsigned integer");
+  }
+  const extraCss = validateExtraCss(options);
+  const mod = await initTypeset(renderInitOptions(options));
+  return withFontBundle(mod, fonts, (bundle) =>
+    mod.analyzeBookStructureToJson(html, extraCss, bundle, signaturePages),
   );
 }
 
