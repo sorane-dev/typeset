@@ -48,7 +48,7 @@ impl LengthPercentage {
         root_font_size_pt: f32,
         percent_basis_pt: Option<f32>,
     ) -> Option<f32> {
-        match self {
+        let out = match self {
             Self::Pt(v) => Some(v),
             Self::Px(v) => Some(v * 72.0 / 96.0),
             Self::Mm(v) => Some(v * 72.0 / 25.4),
@@ -63,7 +63,8 @@ impl LengthPercentage {
             }
             Self::Zero => Some(0.0),
             Self::Auto => None,
-        }
+        };
+        out.filter(|pt| pt.is_finite())
     }
 }
 
@@ -88,7 +89,7 @@ fn parse_length_token(parser: &mut Parser<'_>) -> Option<LengthPercentage> {
     match parser.next().ok()? {
         Token::Ident(ident) if ident.eq_ignore_ascii_case("auto") => Some(LengthPercentage::Auto),
         Token::Number { value, .. } if *value == 0.0 => Some(LengthPercentage::Zero),
-        Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
+        Token::Percentage { unit_value, .. } if (*unit_value * 100.0).is_finite() => {
             Some(LengthPercentage::Percent(*unit_value * 100.0))
         }
         Token::Dimension { value, unit, .. } if value.is_finite() => {
@@ -149,13 +150,15 @@ pub fn parse_box_shorthand_2(raw: &str) -> Option<[LengthPercentage; 2]> {
 }
 
 const MAX_MATH_EXPR_DEPTH: usize = 32;
+const MAX_MATH_EVAL_STEPS: usize = 256;
 
 /// Evaluate a CSS `calc(...)` expression supporting `+`, `-`, `*`, `/`, parentheses,
 /// unary signs, lengths, and numeric scalars into typographic points (`pt`).
 pub fn eval_calc_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
     let trimmed = raw.trim();
     let inner = strip_css_fn(trimmed, "calc")?;
-    eval_calc_expr(inner, font_size_pt, root_font_size_pt, 0)
+    let mut steps = MAX_MATH_EVAL_STEPS;
+    eval_calc_expr(inner, font_size_pt, root_font_size_pt, 0, &mut steps)
 }
 
 /// Evaluate CSS math length functions `calc(...)`, `min(...)`, and `max(...)` into points (`pt`).
@@ -163,7 +166,8 @@ pub fn eval_calc_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Opt
 /// For `min(...)` / `max(...)`, unresolvable arguments (e.g. viewport units like `vw`) are
 /// skipped; `None` is returned only when no argument resolves.
 pub fn eval_math_length_pt(raw: &str, font_size_pt: f32, root_font_size_pt: f32) -> Option<f32> {
-    eval_math_length_pt_depth(raw, font_size_pt, root_font_size_pt, 0)
+    let mut steps = MAX_MATH_EVAL_STEPS;
+    eval_math_length_pt_depth(raw, font_size_pt, root_font_size_pt, 0, &mut steps)
 }
 
 fn eval_math_length_pt_depth(
@@ -171,24 +175,30 @@ fn eval_math_length_pt_depth(
     font_size_pt: f32,
     root_font_size_pt: f32,
     depth: usize,
+    steps: &mut usize,
 ) -> Option<f32> {
-    if depth >= MAX_MATH_EXPR_DEPTH {
+    if depth >= MAX_MATH_EXPR_DEPTH || *steps == 0 {
         return None;
     }
+    *steps -= 1;
     let trimmed = raw.trim();
     if let Some(inner) = strip_css_fn(trimmed, "calc") {
-        return eval_calc_expr(inner, font_size_pt, root_font_size_pt, depth + 1);
+        return eval_calc_expr(inner, font_size_pt, root_font_size_pt, depth + 1, steps);
     }
     if let Some(inner) = strip_css_fn(trimmed, "min") {
         return split_top_level_commas(inner)
             .into_iter()
-            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt, depth + 1))
+            .filter_map(|arg| {
+                eval_math_arg_pt(arg, font_size_pt, root_font_size_pt, depth + 1, steps)
+            })
             .reduce(f32::min);
     }
     if let Some(inner) = strip_css_fn(trimmed, "max") {
         return split_top_level_commas(inner)
             .into_iter()
-            .filter_map(|arg| eval_math_arg_pt(arg, font_size_pt, root_font_size_pt, depth + 1))
+            .filter_map(|arg| {
+                eval_math_arg_pt(arg, font_size_pt, root_font_size_pt, depth + 1, steps)
+            })
             .reduce(f32::max);
     }
     None
@@ -217,13 +227,19 @@ fn eval_math_arg_pt(
     font_size_pt: f32,
     root_font_size_pt: f32,
     depth: usize,
+    steps: &mut usize,
 ) -> Option<f32> {
-    if depth >= MAX_MATH_EXPR_DEPTH {
+    if depth >= MAX_MATH_EXPR_DEPTH || *steps == 0 {
         return None;
     }
     let t = arg.trim();
-    if let Some(v) = eval_math_length_pt_depth(t, font_size_pt, root_font_size_pt, depth + 1) {
-        return Some(v);
+    // If `t` is already a top-level `calc`/`min`/`max` call, do not fall through to
+    // `eval_calc_expr` on `None` (avoids exponential re-evaluation of failing nested calls).
+    if strip_css_fn(t, "calc").is_some()
+        || strip_css_fn(t, "min").is_some()
+        || strip_css_fn(t, "max").is_some()
+    {
+        return eval_math_length_pt_depth(t, font_size_pt, root_font_size_pt, depth + 1, steps);
     }
     if let Some(v) =
         parse_length_percentage(t).and_then(|l| l.to_pt(font_size_pt, root_font_size_pt, None))
@@ -231,7 +247,7 @@ fn eval_math_arg_pt(
         return v.is_finite().then_some(v);
     }
     // Support bare arithmetic inside min()/max() arguments (e.g. `min(10pt * 2, 1in)`).
-    eval_calc_expr(t, font_size_pt, root_font_size_pt, depth + 1)
+    eval_calc_expr(t, font_size_pt, root_font_size_pt, depth + 1, steps)
 }
 
 fn eval_calc_expr(
@@ -239,23 +255,37 @@ fn eval_calc_expr(
     font_size_pt: f32,
     root_font_size_pt: f32,
     depth: usize,
+    steps: &mut usize,
 ) -> Option<f32> {
-    if depth >= MAX_MATH_EXPR_DEPTH {
+    if depth >= MAX_MATH_EXPR_DEPTH || *steps == 0 {
         return None;
     }
+    *steps -= 1;
     let mut parser = Parser::new(inner);
-    let val = parse_calc_add(&mut parser, font_size_pt, root_font_size_pt, depth + 1)?;
+    let val = parse_calc_add(
+        &mut parser,
+        font_size_pt,
+        root_font_size_pt,
+        depth + 1,
+        steps,
+    )?;
     if parser.next().is_ok() || !val.is_finite() {
         return None;
     }
     Some(val)
 }
 
-fn parse_calc_add(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) -> Option<f32> {
-    if depth >= MAX_MATH_EXPR_DEPTH {
+fn parse_calc_add(
+    parser: &mut Parser<'_>,
+    fs: f32,
+    root_fs: f32,
+    depth: usize,
+    steps: &mut usize,
+) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH || *steps == 0 {
         return None;
     }
-    let mut lhs = parse_calc_mul(parser, fs, root_fs, depth)?;
+    let mut lhs = parse_calc_mul(parser, fs, root_fs, depth, steps)?;
     while !parser.is_exhausted() {
         let state = parser.state();
         let op = match parser.next() {
@@ -266,26 +296,32 @@ fn parse_calc_add(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) 
                 break;
             }
         };
-        let rhs = parse_calc_mul(parser, fs, root_fs, depth)?;
+        let rhs = parse_calc_mul(parser, fs, root_fs, depth, steps)?;
         lhs += op * rhs;
     }
     Some(lhs)
 }
 
-fn parse_calc_mul(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) -> Option<f32> {
-    if depth >= MAX_MATH_EXPR_DEPTH {
+fn parse_calc_mul(
+    parser: &mut Parser<'_>,
+    fs: f32,
+    root_fs: f32,
+    depth: usize,
+    steps: &mut usize,
+) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH || *steps == 0 {
         return None;
     }
-    let mut lhs = parse_calc_primary(parser, fs, root_fs, depth)?;
+    let mut lhs = parse_calc_primary(parser, fs, root_fs, depth, steps)?;
     while !parser.is_exhausted() {
         let state = parser.state();
         match parser.next() {
             Ok(Token::Delim('*')) => {
-                let rhs = parse_calc_primary(parser, fs, root_fs, depth)?;
+                let rhs = parse_calc_primary(parser, fs, root_fs, depth, steps)?;
                 lhs *= rhs;
             }
             Ok(Token::Delim('/')) => {
-                let rhs = parse_calc_primary(parser, fs, root_fs, depth)?;
+                let rhs = parse_calc_primary(parser, fs, root_fs, depth, steps)?;
                 if rhs.abs() < 1e-6 {
                     return None;
                 }
@@ -300,18 +336,25 @@ fn parse_calc_mul(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) 
     Some(lhs)
 }
 
-fn parse_calc_primary(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usize) -> Option<f32> {
-    if depth >= MAX_MATH_EXPR_DEPTH {
+fn parse_calc_primary(
+    parser: &mut Parser<'_>,
+    fs: f32,
+    root_fs: f32,
+    depth: usize,
+    steps: &mut usize,
+) -> Option<f32> {
+    if depth >= MAX_MATH_EXPR_DEPTH || *steps == 0 {
         return None;
     }
+    *steps -= 1;
     let state = parser.state();
     match parser.next().ok()? {
-        Token::Delim('+') => parse_calc_primary(parser, fs, root_fs, depth + 1),
-        Token::Delim('-') => parse_calc_primary(parser, fs, root_fs, depth + 1).map(|v| -v),
+        Token::Delim('+') => parse_calc_primary(parser, fs, root_fs, depth + 1, steps),
+        Token::Delim('-') => parse_calc_primary(parser, fs, root_fs, depth + 1, steps).map(|v| -v),
         Token::Number { value, .. } if value.is_finite() => Some(*value),
         Token::ParenthesisBlock => parser
             .parse_nested_block(|nested| {
-                parse_calc_add(nested, fs, root_fs, depth + 1)
+                parse_calc_add(nested, fs, root_fs, depth + 1, steps)
                     .ok_or_else(|| nested.new_error_for_next_token::<()>())
             })
             .ok(),
@@ -323,14 +366,14 @@ fn parse_calc_primary(parser: &mut Parser<'_>, fs: f32, root_fs: f32, depth: usi
                 })
                 .ok()?;
             match fn_name.as_str() {
-                "calc" => eval_calc_expr(&raw_args, fs, root_fs, depth + 1),
+                "calc" => eval_calc_expr(&raw_args, fs, root_fs, depth + 1, steps),
                 "min" => split_top_level_commas(&raw_args)
                     .into_iter()
-                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs, depth + 1))
+                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs, depth + 1, steps))
                     .reduce(f32::min),
                 "max" => split_top_level_commas(&raw_args)
                     .into_iter()
-                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs, depth + 1))
+                    .filter_map(|arg| eval_math_arg_pt(arg, fs, root_fs, depth + 1, steps))
                     .reduce(f32::max),
                 _ => None,
             }
@@ -595,8 +638,9 @@ fn parse_content_items(raw: &str) -> Vec<ContentItem> {
 }
 
 fn parse_content_items_from_parser(parser: &mut Parser<'_>) -> Vec<ContentItem> {
+    const MAX_CONTENT_ITEMS: usize = 128;
     let mut items = Vec::new();
-    while !parser.is_exhausted() {
+    while !parser.is_exhausted() && items.len() < MAX_CONTENT_ITEMS {
         let Ok(token) = parser.next() else {
             break;
         };
@@ -852,17 +896,30 @@ pub fn parse_counter_ops(raw: &str, default_value: i32) -> Vec<CounterOp> {
 
 const MAX_VAR_DEPTH: usize = 16;
 const MAX_RESOLVED_VAR_BYTES: usize = 16 * 1024;
+const MAX_VAR_EXPANSIONS: usize = 256;
 
 /// Expand CSS `var(--name[, fallback])` references using `custom_props`
-/// with cycle detection, depth cap (16), and expanded-output byte budget.
+/// with cycle detection, depth cap (16), total expansion step cap (256),
+/// and expanded-output byte budget (16 KiB).
+///
+/// Properly ignores `var(` inside CSS quoted strings, comments, and compound identifiers.
 pub fn resolve_vars(raw: &str, custom_props: &BTreeMap<String, String>) -> String {
     if find_ascii_ci(raw, "var(").is_none() {
         return raw.to_owned();
     }
     let mut active: Vec<&str> = Vec::new();
-    let mut budget = MAX_RESOLVED_VAR_BYTES.max(raw.len());
+    let mut budget = MAX_RESOLVED_VAR_BYTES;
+    let mut steps = MAX_VAR_EXPANSIONS;
     let mut out = String::with_capacity(raw.len().min(MAX_RESOLVED_VAR_BYTES));
-    resolve_vars_inner(raw, custom_props, 0, &mut active, &mut budget, &mut out);
+    resolve_vars_inner(
+        raw,
+        custom_props,
+        0,
+        &mut active,
+        &mut budget,
+        &mut steps,
+        &mut out,
+    );
     out
 }
 
@@ -876,15 +933,65 @@ fn push_bounded(out: &mut String, s: &str, budget: &mut usize) -> bool {
     true
 }
 
+/// Find the next unquoted, uncommented CSS `var(` function token at an identifier boundary.
+fn find_next_css_var_call(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes
+            .get(i..i + 4)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"var("))
+        {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'-' | b'_')
+                    || !bytes[i - 1].is_ascii());
+            if !prev_is_ident {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn resolve_vars_inner<'a>(
     raw: &str,
     custom_props: &'a BTreeMap<String, String>,
     depth: usize,
     active: &mut Vec<&'a str>,
     budget: &mut usize,
+    steps: &mut usize,
     out: &mut String,
 ) {
-    if *budget == 0 {
+    if *budget == 0 || *steps == 0 {
         return;
     }
     if depth >= MAX_VAR_DEPTH {
@@ -894,9 +1001,9 @@ fn resolve_vars_inner<'a>(
     let mut cursor = 0usize;
     let bytes = raw.as_bytes();
 
-    while cursor < bytes.len() && *budget > 0 {
+    while cursor < bytes.len() && *budget > 0 && *steps > 0 {
         let remaining = &raw[cursor..];
-        let Some(pos) = find_ascii_ci(remaining, "var(") else {
+        let Some(pos) = find_next_css_var_call(remaining) else {
             let _ = push_bounded(out, remaining, budget);
             break;
         };
@@ -908,6 +1015,7 @@ fn resolve_vars_inner<'a>(
             let _ = push_bounded(out, &remaining[pos..], budget);
             break;
         };
+        *steps -= 1;
         let args = &raw[args_start..args_start + close_rel];
         let parts = split_top_level_commas(args);
         let var_name = parts.first().copied().unwrap_or("").trim();
@@ -920,11 +1028,19 @@ fn resolve_vars_inner<'a>(
             let key_str = key.as_str();
             if !active.contains(&key_str) {
                 active.push(key_str);
-                resolve_vars_inner(val, custom_props, depth + 1, active, budget, out);
+                resolve_vars_inner(val, custom_props, depth + 1, active, budget, steps, out);
                 active.pop();
             }
         } else if !fallback.is_empty() {
-            resolve_vars_inner(&fallback, custom_props, depth + 1, active, budget, out);
+            resolve_vars_inner(
+                &fallback,
+                custom_props,
+                depth + 1,
+                active,
+                budget,
+                steps,
+                out,
+            );
         }
         cursor = args_start + close_rel + 1;
     }

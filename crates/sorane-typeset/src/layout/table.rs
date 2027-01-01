@@ -393,26 +393,34 @@ impl Paginator<'_> {
         row_ids: &[BoxId],
         is_header_section: bool,
     ) -> (Vec<RawTableCell>, usize) {
+        const MAX_TABLE_COLS: usize = 256;
+        const MAX_TABLE_GRID_CELLS: usize = 200_000;
         let row_count = row_ids.len();
         let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); row_count];
         let mut placed = Vec::new();
         let mut max_cols = 1usize;
+        let mut total_grid_cells = 0usize;
 
-        for (r, &tr_id) in row_ids.iter().enumerate() {
+        'rows: for (r, &tr_id) in row_ids.iter().enumerate() {
             let tr = self.tree.get(tr_id);
             let mut col = 0usize;
             for &cid in &tr.children {
                 let cell = self.tree.get(cid);
-                let (colspan, rowspan) = match cell.kind {
-                    BoxKind::TableCell { colspan, rowspan } => {
-                        ((colspan as usize).max(1), (rowspan as usize).max(1))
-                    }
+                let (raw_colspan, raw_rowspan) = match cell.kind {
+                    BoxKind::TableCell { colspan, rowspan } => (
+                        (colspan as usize).clamp(1, MAX_TABLE_COLS),
+                        (rowspan as usize).clamp(1, 1024),
+                    ),
                     _ => continue,
                 };
-                let eff_rowspan = rowspan.min((row_count - r).max(1));
+                let eff_rowspan = raw_rowspan.min((row_count - r).max(1));
                 loop {
+                    if col >= MAX_TABLE_COLS {
+                        continue 'rows;
+                    }
+                    let eff_colspan = raw_colspan.min(MAX_TABLE_COLS - col);
                     let slot_free = (r..r + eff_rowspan).all(|rr| {
-                        (col..col + colspan)
+                        (col..col + eff_colspan)
                             .all(|cc| !occupied[rr].get(cc).copied().unwrap_or(false))
                     });
                     if slot_free {
@@ -420,6 +428,12 @@ impl Paginator<'_> {
                     }
                     col += 1;
                 }
+                let colspan = raw_colspan.min(MAX_TABLE_COLS - col);
+                let cell_area = eff_rowspan.saturating_mul(colspan);
+                if total_grid_cells.saturating_add(cell_area) > MAX_TABLE_GRID_CELLS {
+                    break 'rows;
+                }
+                total_grid_cells += cell_area;
                 for occ_row in &mut occupied[r..r + eff_rowspan] {
                     if occ_row.len() < col + colspan {
                         occ_row.resize(col + colspan, false);
@@ -440,7 +454,7 @@ impl Paginator<'_> {
                     header_scope,
                     box_id: cid,
                 });
-                col += colspan;
+                col = col.saturating_add(colspan);
             }
         }
         (placed, max_cols)
@@ -457,13 +471,19 @@ impl Paginator<'_> {
         table_explicit_fs: bool,
         table_layout: TableLayout,
     ) -> Vec<f32> {
+        let max_hint_w = table_w.max(14_400.0);
         if table_layout == TableLayout::Fixed {
             let mut widths = vec![0.0_f32; total_cols];
             let mut fixed_sum = 0.0_f32;
             let mut flex_indices = Vec::new();
             for (i, slot) in widths.iter_mut().enumerate().take(total_cols) {
-                if let Some(hint) = col_width_hints.get(i).copied().flatten() {
-                    let w = hint.max(16.0);
+                if let Some(hint) = col_width_hints
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|h| h.is_finite())
+                {
+                    let w = hint.clamp(16.0, max_hint_w);
                     *slot = w;
                     fixed_sum += w;
                 } else {
@@ -535,6 +555,9 @@ impl Paginator<'_> {
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
                         unwrapped += self.fonts.shape_run(c_fid, s, cell_fs).advance_pt;
+                        if unwrapped + h_pad + 4.0 >= max_single {
+                            break;
+                        }
                     }
                     natural_w = (unwrapped + h_pad + 4.0).min(max_single);
                 }
@@ -557,15 +580,25 @@ impl Paginator<'_> {
             }
         }
 
-        let has_hints =
-            (0..total_cols).any(|i| col_width_hints.get(i).copied().flatten().is_some());
+        let has_hints = (0..total_cols).any(|i| {
+            col_width_hints
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|h| h.is_finite())
+        });
         if has_hints {
             let mut widths = vec![0.0_f32; total_cols];
             let mut fixed_sum = 0.0_f32;
             let mut flex_indices = Vec::new();
             for (i, slot) in widths.iter_mut().enumerate().take(total_cols) {
-                if let Some(hint) = col_width_hints.get(i).copied().flatten() {
-                    let w = hint.max(16.0);
+                if let Some(hint) = col_width_hints
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|h| h.is_finite())
+                {
+                    let w = hint.clamp(16.0, max_hint_w);
                     *slot = w;
                     fixed_sum += w;
                 } else {
@@ -723,6 +756,9 @@ impl Paginator<'_> {
         }
         match &block.kind {
             BoxKind::Replaced(ReplacedKind::Svg { xml }) => {
+                if xml.len() > crate::svg_compat::MAX_SVG_BYTES {
+                    return;
+                }
                 let (iw, ih) = measure_svg_intrinsic_size(
                     xml.as_bytes(),
                     &self.usvg_fontdb,

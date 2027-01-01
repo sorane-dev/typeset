@@ -2,12 +2,15 @@
 
 //! CSS cascade resolution, specificity/layer ordering, and logical property normalization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     css::{
         RawDeclaration, StyleRule, Stylesheet, parse_inline_style,
-        selector::{ComplexSelector, PseudoElement, SimpleSelector, Specificity, matches_selector},
+        selector::{
+            ComplexSelector, DomSiblingIndex, PseudoElement, SimpleSelector, Specificity,
+            matches_selector_with_index,
+        },
         values::{
             LengthPercentage, eval_math_length_pt, parse_box_shorthand_2, parse_box_shorthand_4,
             parse_content_value, parse_counter_ops, parse_length_percentage, parse_string_set,
@@ -119,34 +122,33 @@ impl<'a> RuleBucket<'a> {
         self.universal.push(item);
     }
 
-    fn collect_into(&self, dom: &Dom, node_id: NodeId, matched: &mut Vec<MatchedDecl<'a>>) {
+    fn collect_into(
+        &self,
+        dom: &Dom,
+        sib_index: &DomSiblingIndex,
+        node_id: NodeId,
+        matched: &mut Vec<MatchedDecl<'a>>,
+    ) {
+        const MAX_MATCHED_DECLS_PER_ELEMENT: usize = 2048;
         if self.is_empty() {
             return;
         }
         let Some(el) = dom.element(node_id) else {
             return;
         };
+        // Deduplicate matched rules per element (keyed by rule pointer) keeping only the
+        // highest-specificity matching selector per rule, preventing S * D amplification.
+        let mut winning_rules: HashMap<usize, IndexedSelector<'a>> = HashMap::new();
         let mut visit = |candidates: &[IndexedSelector<'a>]| {
             for &item in candidates {
-                if matches_selector(dom, node_id, item.sel) {
-                    for decl in &item.rule.declarations {
-                        let (important_origin, layer_rank) = if item.is_ua {
-                            (if decl.important { 3 } else { 0 }, 0)
-                        } else if decl.important {
-                            (2, item.important_layer_rank)
-                        } else {
-                            (1, item.normal_layer_rank)
-                        };
-                        matched.push(MatchedDecl {
-                            decl,
-                            priority: DeclPriority {
-                                important_origin,
-                                layer_rank,
-                                specificity: item.sel.specificity,
-                                source_order: item.rule.source_order,
-                            },
-                        });
-                    }
+                let rule_key = item.rule as *const StyleRule as usize;
+                if let Some(existing) = winning_rules.get(&rule_key)
+                    && existing.sel.specificity >= item.sel.specificity
+                {
+                    continue;
+                }
+                if matches_selector_with_index(dom, sib_index, node_id, item.sel) {
+                    winning_rules.insert(rule_key, item);
                 }
             }
         };
@@ -156,13 +158,11 @@ impl<'a> RuleBucket<'a> {
         {
             visit(cands);
         }
-        for (idx, cls) in el.classes.iter().enumerate() {
-            // Avoid double-visiting when an element repeats the same class token.
-            if el.classes[..idx].iter().any(|prev| prev == cls) {
-                continue;
-            }
-            if let Some(cands) = self.by_class.get(cls.as_str()) {
-                visit(cands);
+        if !self.by_class.is_empty() {
+            for cls in &el.classes {
+                if let Some(cands) = self.by_class.get(cls.as_str()) {
+                    visit(cands);
+                }
             }
         }
         if let Some(cands) = self.by_tag.get(el.tag.as_str()) {
@@ -170,6 +170,41 @@ impl<'a> RuleBucket<'a> {
         }
         if !self.universal.is_empty() {
             visit(&self.universal);
+        }
+
+        // Emit declarations in deterministic rule order, deduplicating identical property names
+        // within each rule (keeping the last normal and last `!important` declaration per name).
+        let mut rules: Vec<IndexedSelector<'a>> = winning_rules.into_values().collect();
+        rules.sort_by_key(|r| (r.is_ua, r.rule.source_order));
+        for item in rules {
+            let mut last_idx_by_key: HashMap<(&str, bool), usize> = HashMap::new();
+            for (idx, decl) in item.rule.declarations.iter().enumerate() {
+                last_idx_by_key.insert((decl.name.as_str(), decl.important), idx);
+            }
+            for (idx, decl) in item.rule.declarations.iter().enumerate() {
+                if last_idx_by_key.get(&(decl.name.as_str(), decl.important)) != Some(&idx) {
+                    continue;
+                }
+                if matched.len() >= MAX_MATCHED_DECLS_PER_ELEMENT {
+                    return;
+                }
+                let (important_origin, layer_rank) = if item.is_ua {
+                    (if decl.important { 3 } else { 0 }, 0)
+                } else if decl.important {
+                    (2, item.important_layer_rank)
+                } else {
+                    (1, item.normal_layer_rank)
+                };
+                matched.push(MatchedDecl {
+                    decl,
+                    priority: DeclPriority {
+                        important_origin,
+                        layer_rank,
+                        specificity: item.sel.specificity,
+                        source_order: item.rule.source_order,
+                    },
+                });
+            }
         }
     }
 }
@@ -257,6 +292,7 @@ impl<'a> SelectorIndex<'a> {
 pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
     let ua = ua_print_stylesheet_cached();
     let index = SelectorIndex::build(ua, author);
+    let sib_index = DomSiblingIndex::new(dom);
     let count = dom.nodes.len();
     let mut styles = vec![ComputedStyle::default(); count];
     let mut pseudos = vec![PseudoStyles::default(); count];
@@ -269,13 +305,20 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
             if depth >= MAX_CASCADE_DEPTH || dom.element(node_id).is_none() {
                 continue;
             }
-            let is_root = dom.document_element() == Some(node_id);
+            let is_root = node_id == html_id;
             let parent_style = match parent_id {
                 Some(pid) => &styles[pid.0],
                 None => &base,
             };
-            let style =
-                resolve_element_style(dom, node_id, parent_style, root_font_size_pt, &index, None);
+            let style = resolve_element_style(
+                dom,
+                &sib_index,
+                node_id,
+                parent_style,
+                root_font_size_pt,
+                &index,
+                None,
+            );
             let next_root_fs = if is_root {
                 style.font_size_pt
             } else {
@@ -285,6 +328,7 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
             let pseudo_set = PseudoStyles {
                 before: resolve_pseudo_if_matched(
                     dom,
+                    &sib_index,
                     node_id,
                     &style,
                     next_root_fs,
@@ -293,6 +337,7 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
                 ),
                 after: resolve_pseudo_if_matched(
                     dom,
+                    &sib_index,
                     node_id,
                     &style,
                     next_root_fs,
@@ -301,6 +346,7 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
                 ),
                 footnote_call: resolve_pseudo_if_matched(
                     dom,
+                    &sib_index,
                     node_id,
                     &style,
                     next_root_fs,
@@ -309,6 +355,7 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
                 ),
                 footnote_marker: resolve_pseudo_if_matched(
                     dom,
+                    &sib_index,
                     node_id,
                     &style,
                     next_root_fs,
@@ -317,6 +364,7 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
                 ),
                 first_letter: resolve_pseudo_if_matched(
                     dom,
+                    &sib_index,
                     node_id,
                     &style,
                     next_root_fs,
@@ -325,6 +373,7 @@ pub fn compute_styles(dom: &Dom, author: &Stylesheet) -> StyledTree {
                 ),
                 first_line: resolve_pseudo_if_matched(
                     dom,
+                    &sib_index,
                     node_id,
                     &style,
                     next_root_fs,
@@ -366,6 +415,7 @@ fn layer_rank(sheet: &Stylesheet, layer: Option<&str>, important: bool) -> usize
 
 fn collect_matching_decls<'a>(
     dom: &Dom,
+    sib_index: &DomSiblingIndex,
     node_id: NodeId,
     index: &SelectorIndex<'a>,
     inline_decls: &'a [RawDeclaration],
@@ -373,11 +423,11 @@ fn collect_matching_decls<'a>(
 ) -> Vec<MatchedDecl<'a>> {
     let mut matched = Vec::new();
     if let Some(bucket) = index.bucket(pseudo) {
-        bucket.collect_into(dom, node_id, &mut matched);
+        bucket.collect_into(dom, sib_index, node_id, &mut matched);
     }
 
     if pseudo.is_none() {
-        for (idx, decl) in inline_decls.iter().enumerate() {
+        for (idx, decl) in inline_decls.iter().take(256).enumerate() {
             matched.push(MatchedDecl {
                 decl,
                 priority: DeclPriority {
@@ -396,6 +446,7 @@ fn collect_matching_decls<'a>(
 
 fn resolve_pseudo_if_matched(
     dom: &Dom,
+    sib_index: &DomSiblingIndex,
     node_id: NodeId,
     parent_style: &ComputedStyle,
     root_font_size_pt: f32,
@@ -405,7 +456,7 @@ fn resolve_pseudo_if_matched(
     if index.bucket(Some(pseudo)).is_none_or(RuleBucket::is_empty) {
         return None;
     }
-    let matched = collect_matching_decls(dom, node_id, index, &[], Some(pseudo));
+    let matched = collect_matching_decls(dom, sib_index, node_id, index, &[], Some(pseudo));
     if matched.is_empty() {
         return None;
     }
@@ -418,6 +469,7 @@ fn resolve_pseudo_if_matched(
 
 fn resolve_element_style(
     dom: &Dom,
+    sib_index: &DomSiblingIndex,
     node_id: NodeId,
     parent_style: &ComputedStyle,
     root_font_size_pt: f32,
@@ -431,7 +483,7 @@ fn resolve_element_style(
     } else {
         Vec::new()
     };
-    let matched = collect_matching_decls(dom, node_id, index, &inline_decls, pseudo);
+    let matched = collect_matching_decls(dom, sib_index, node_id, index, &inline_decls, pseudo);
     let mut style = apply_matched_decls(parent_style, root_font_size_pt, &matched);
     if pseudo.is_none() {
         if let Some(lang) = dom.attr(node_id, "lang").filter(|l| !l.trim().is_empty()) {
@@ -468,20 +520,67 @@ fn resolve_element_style(
     style
 }
 
+fn is_reserved_internal_custom_prop(name: &str) -> bool {
+    name.starts_with("--sorane-local-")
+        || matches!(
+            name,
+            "--sorane-quotes"
+                | "--sorane-content-raw"
+                | "--sorane-caption-side"
+                | "--sorane-overflow-wrap"
+                | "--sorane-border-spacing"
+                | "--sorane-table-layout"
+                | "--sorane-vertical-align"
+                | "--sorane-aspect-ratio"
+        )
+}
+
 fn apply_matched_decls(
     parent_style: &ComputedStyle,
     root_font_size_pt: f32,
     matched: &[MatchedDecl<'_>],
 ) -> ComputedStyle {
+    const MAX_CUSTOM_PROPS_PER_ELEMENT: usize = 256;
+    const MAX_CUSTOM_PROP_VALUE_BYTES: usize = 8 * 1024;
+    const MAX_TOTAL_CUSTOM_PROP_BYTES: usize = 32 * 1024;
+
     let mut style = ComputedStyle::inherit_from(parent_style);
     let mut winners: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    let mut custom_bytes: usize = style
+        .custom_properties
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
 
     // Collapse to winning declaration per property name in ascending cascade priority order.
     for m in matched {
         if m.decl.name.starts_with("--") {
-            style
-                .custom_properties
-                .insert(m.decl.name.clone(), m.decl.value.clone());
+            if is_reserved_internal_custom_prop(&m.decl.name) {
+                continue;
+            }
+            if m.decl.value.len() > MAX_CUSTOM_PROP_VALUE_BYTES {
+                continue;
+            }
+            let entry_bytes = m.decl.name.len() + m.decl.value.len();
+            if let Some(prev) = style.custom_properties.get(&m.decl.name) {
+                let prev_bytes = m.decl.name.len() + prev.len();
+                let next_total = custom_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(entry_bytes);
+                if next_total <= MAX_TOTAL_CUSTOM_PROP_BYTES {
+                    custom_bytes = next_total;
+                    style
+                        .custom_properties
+                        .insert(m.decl.name.clone(), m.decl.value.clone());
+                }
+            } else if style.custom_properties.len() < MAX_CUSTOM_PROPS_PER_ELEMENT
+                && custom_bytes.saturating_add(entry_bytes) <= MAX_TOTAL_CUSTOM_PROP_BYTES
+            {
+                custom_bytes += entry_bytes;
+                style
+                    .custom_properties
+                    .insert(m.decl.name.clone(), m.decl.value.clone());
+            }
         } else {
             let is_author = matches!(m.priority.important_origin, 1 | 2);
             winners.insert(m.decl.name.as_str(), (m.decl.value.as_str(), is_author));
@@ -513,8 +612,8 @@ fn apply_matched_decls(
     let wm = style.writing_mode;
     let fs = style.font_size_pt;
 
-    // Physical and logical margins/borders can target the same edge. Apply these in
-    // cascade order so later shorthands/longhands override earlier ones accurately.
+    // Physical and logical margins/borders can target the same edge. Keep only the last
+    // winning occurrence of each margin/border property name while preserving relative cascade order.
     let is_margin = |name: &str| name == "margin" || name.starts_with("margin-");
     let is_border = |name: &str| {
         (name == "border" || name.starts_with("border-"))
@@ -522,12 +621,19 @@ fn apply_matched_decls(
             && name != "border-collapse"
             && name != "border-spacing"
     };
-    for m in matched
-        .iter()
-        .filter(|m| is_margin(&m.decl.name) || is_border(&m.decl.name))
-    {
-        let val = resolve_vars(&m.decl.value, &style.custom_properties);
-        apply_property(&mut style, &m.decl.name, &val, wm, fs, root_font_size_pt);
+    let mut last_mb_pos: HashMap<&str, usize> = HashMap::new();
+    for (idx, m) in matched.iter().enumerate() {
+        if is_margin(&m.decl.name) || is_border(&m.decl.name) {
+            last_mb_pos.insert(m.decl.name.as_str(), idx);
+        }
+    }
+    for (idx, m) in matched.iter().enumerate() {
+        if (is_margin(&m.decl.name) || is_border(&m.decl.name))
+            && last_mb_pos.get(m.decl.name.as_str()) == Some(&idx)
+        {
+            let val = resolve_vars(&m.decl.value, &style.custom_properties);
+            apply_property(&mut style, &m.decl.name, &val, wm, fs, root_font_size_pt);
+        }
     }
 
     // Pass 2: apply all remaining declarations in deterministic BTreeMap key order,
@@ -2010,10 +2116,10 @@ fn apply_property(
                 style.border_width = map_physical_edges_to_logical(
                     wm,
                     PhysicalEdges {
-                        top: t.to_pt(fs, root_fs, None).unwrap_or(0.0),
-                        right: r.to_pt(fs, root_fs, None).unwrap_or(0.0),
-                        bottom: b.to_pt(fs, root_fs, None).unwrap_or(0.0),
-                        left: l.to_pt(fs, root_fs, None).unwrap_or(0.0),
+                        top: t.to_pt(fs, root_fs, None).unwrap_or(0.0).clamp(0.0, 1000.0),
+                        right: r.to_pt(fs, root_fs, None).unwrap_or(0.0).clamp(0.0, 1000.0),
+                        bottom: b.to_pt(fs, root_fs, None).unwrap_or(0.0).clamp(0.0, 1000.0),
+                        left: l.to_pt(fs, root_fs, None).unwrap_or(0.0).clamp(0.0, 1000.0),
                     },
                 );
             }
@@ -2142,12 +2248,12 @@ fn apply_property(
         }
         "orphans" => {
             if let Ok(n) = trimmed.parse::<u16>() {
-                style.orphans = n.max(1);
+                style.orphans = n.clamp(1, 100);
             }
         }
         "widows" => {
             if let Ok(n) = trimmed.parse::<u16>() {
-                style.widows = n.max(1);
+                style.widows = n.clamp(1, 100);
             }
         }
         "float" => {
@@ -2279,7 +2385,11 @@ fn apply_property(
             style.column_count = if lower == "auto" {
                 None
             } else {
-                lower.parse::<u8>().ok().filter(|&n| n >= 1)
+                lower
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .map(|n| n.min(16))
             };
         }
         "columns" => {
@@ -2298,8 +2408,9 @@ fn apply_property(
             style.column_count = found_count;
         }
         "column-gap" => {
-            style.column_gap_pt =
-                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None));
+            style.column_gap_pt = parse_length_or_math(trimmed, fs, root_fs)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+                .map(|pt| pt.clamp(0.0, 1000.0));
         }
         "column-rule" => {
             style.column_rule = (!trimmed.eq_ignore_ascii_case("none")).then(|| trimmed.to_owned());
@@ -2347,16 +2458,18 @@ fn apply_property(
         }
         "flex-grow" => {
             if let Ok(n) = trimmed.parse::<f32>()
+                && n.is_finite()
                 && n >= 0.0
             {
-                style.flex_grow = n;
+                style.flex_grow = n.min(10_000.0);
             }
         }
         "flex-shrink" => {
             if let Ok(n) = trimmed.parse::<f32>()
+                && n.is_finite()
                 && n >= 0.0
             {
-                style.flex_shrink = n;
+                style.flex_shrink = n.min(10_000.0);
             }
         }
         "flex" => {
@@ -2373,31 +2486,38 @@ fn apply_property(
                 _ => {
                     let nums: Vec<f32> = lower
                         .split_whitespace()
-                        .filter_map(|t| t.parse::<f32>().ok())
+                        .filter_map(|t| t.parse::<f32>().ok().filter(|v| v.is_finite()))
                         .collect();
                     if let Some(&g) = nums.first()
                         && g >= 0.0
                     {
-                        style.flex_grow = g;
-                        style.flex_shrink = nums.get(1).copied().unwrap_or(1.0).max(0.0);
+                        style.flex_grow = g.min(10_000.0);
+                        style.flex_shrink =
+                            nums.get(1).copied().unwrap_or(1.0).clamp(0.0, 10_000.0);
                     }
                 }
             }
         }
         "gap" => {
             if let Some([row_g, col_g]) = parse_box_shorthand_2(trimmed) {
-                style.row_gap_pt = row_g.to_pt(fs, root_fs, None);
-                style.column_gap_pt = col_g.to_pt(fs, root_fs, None);
+                style.row_gap_pt = row_g
+                    .to_pt(fs, root_fs, None)
+                    .map(|pt| pt.clamp(0.0, 1000.0));
+                style.column_gap_pt = col_g
+                    .to_pt(fs, root_fs, None)
+                    .map(|pt| pt.clamp(0.0, 1000.0));
             } else if let Some(pt) =
                 parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None))
             {
-                style.row_gap_pt = Some(pt);
-                style.column_gap_pt = Some(pt);
+                let clamped = pt.clamp(0.0, 1000.0);
+                style.row_gap_pt = Some(clamped);
+                style.column_gap_pt = Some(clamped);
             }
         }
         "row-gap" => {
-            style.row_gap_pt =
-                parse_length_or_math(trimmed, fs, root_fs).and_then(|l| l.to_pt(fs, root_fs, None));
+            style.row_gap_pt = parse_length_or_math(trimmed, fs, root_fs)
+                .and_then(|l| l.to_pt(fs, root_fs, None))
+                .map(|pt| pt.clamp(0.0, 1000.0));
         }
         "grid-template-columns" => {
             let lower = trimmed.to_ascii_lowercase();

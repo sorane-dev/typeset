@@ -307,10 +307,24 @@ where
             ))
         })?;
     let canon_manifest = resolve_contained_file_under(&canon_dir, dir, manifest_rel, "manifest")?;
-    let manifest_text = std::fs::read_to_string(&canon_manifest).map_err(|e| {
-        TypesetError::EpubEncode(format!("failed to read {}: {e}", canon_manifest.display()))
-    })?;
+    let manifest_text =
+        crate::webpub::read_bounded_string(&canon_manifest, crate::webpub::MAX_WEBPUB_TEXT_BYTES)
+            .map_err(|e| {
+            TypesetError::EpubEncode(format!("failed to read {}: {e}", canon_manifest.display()))
+        })?;
     let manifest = parse_webpub_manifest(&manifest_text)?;
+    if manifest.reading_order.len() > crate::webpub::MAX_WEBPUB_CHAPTERS {
+        return Err(TypesetError::EpubEncode(format!(
+            "EPUB publication readingOrder exceeds {} chapters",
+            crate::webpub::MAX_WEBPUB_CHAPTERS
+        )));
+    }
+    if manifest.resources.len() > crate::webpub::MAX_WEBPUB_RESOURCES {
+        return Err(TypesetError::EpubEncode(format!(
+            "EPUB publication resources exceed {} entries",
+            crate::webpub::MAX_WEBPUB_RESOURCES
+        )));
+    }
 
     let mut owned_css: Vec<String> = Vec::new();
     for css in base_css {
@@ -328,14 +342,24 @@ where
     }
 
     let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
+    let mut total_chapter_bytes = 0usize;
     for item in &manifest.reading_order {
         let chapter_path = resolve_contained_file_under(&canon_dir, dir, &item.url, "chapter")?;
-        let raw_text = std::fs::read_to_string(&chapter_path).map_err(|e| {
-            TypesetError::EpubEncode(format!(
-                "failed to read chapter {}: {e}",
-                chapter_path.display()
-            ))
-        })?;
+        let raw_text =
+            crate::webpub::read_bounded_string(&chapter_path, crate::webpub::MAX_WEBPUB_TEXT_BYTES)
+                .map_err(|e| {
+                    TypesetError::EpubEncode(format!(
+                        "failed to read chapter {}: {e}",
+                        chapter_path.display()
+                    ))
+                })?;
+        total_chapter_bytes = total_chapter_bytes.saturating_add(raw_text.len());
+        if total_chapter_bytes > crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES {
+            return Err(TypesetError::EpubEncode(format!(
+                "EPUB chapters exceed {} byte cumulative text limit",
+                crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES
+            )));
+        }
         let raw_html = transform_chapter(&item.url, &chapter_path, &raw_text)?;
         let chapter_dir = chapter_path.parent().unwrap_or(dir);
         let html = inline_local_images_in_html(&raw_html, chapter_dir, &canon_dir);
@@ -373,6 +397,22 @@ fn build_epub_inner(
         return Err(TypesetError::EpubEncode(
             "EPUB publication contains no chapters".to_owned(),
         ));
+    }
+    if chapters.len() > crate::webpub::MAX_WEBPUB_CHAPTERS {
+        return Err(TypesetError::EpubEncode(format!(
+            "EPUB publication exceeds {} chapters",
+            crate::webpub::MAX_WEBPUB_CHAPTERS
+        )));
+    }
+    let total_html_bytes = chapters
+        .iter()
+        .try_fold(0usize, |acc, ch| acc.checked_add(ch.html.len()))
+        .unwrap_or(usize::MAX);
+    if total_html_bytes > crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES {
+        return Err(TypesetError::EpubEncode(format!(
+            "EPUB chapter HTML exceeds {} byte cumulative limit",
+            crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES
+        )));
     }
 
     // Parse every chapter once to gather metadata, embedded `<style>` blocks, and DOMs.
@@ -637,7 +677,35 @@ fn build_epub_inner(
     }
 
     let mut all_assets = image_pool.into_assets();
-    all_assets.extend(options.extra_assets.iter().cloned());
+    for asset in &options.extra_assets {
+        let mut norm = asset.clone();
+        norm.href = norm.href.trim_start_matches("./").to_owned();
+        if norm.media_type.eq_ignore_ascii_case("image/svg+xml") {
+            norm.bytes =
+                crate::svg_compat::sanitize_svg_for_epub(&norm.bytes).ok_or_else(|| {
+                    TypesetError::EpubEncode(format!(
+                        "invalid or oversized SVG EPUB asset: {}",
+                        norm.href
+                    ))
+                })?;
+        }
+        all_assets.push(norm);
+    }
+
+    let normalized_cover = match options.cover_image.as_ref() {
+        Some(cov) => {
+            let mut norm = cov.clone();
+            norm.href = norm.href.trim_start_matches("./").to_owned();
+            if norm.media_type.eq_ignore_ascii_case("image/svg+xml") {
+                norm.bytes =
+                    crate::svg_compat::sanitize_svg_for_epub(&norm.bytes).ok_or_else(|| {
+                        TypesetError::EpubEncode("invalid or oversized SVG cover image".to_owned())
+                    })?;
+            }
+            Some(norm)
+        }
+        None => None,
+    };
 
     let pkg_meta = ResolvedPackageMeta {
         identifier,
@@ -664,13 +732,13 @@ fn build_epub_inner(
         &packaged_chapters,
         &stylesheet_manifest,
         &all_assets,
-        options.cover_image.as_ref(),
+        normalized_cover.as_ref(),
     );
     let nav_xhtml = build_nav_xhtml(
         &pkg_meta,
         &packaged_chapters,
         &nav_css_refs,
-        options.cover_image.is_some(),
+        normalized_cover.is_some(),
     );
 
     // Assemble deterministic OCF ZIP archive.
@@ -689,12 +757,12 @@ fn build_epub_inner(
     for (_, href, content) in &stylesheet_entries {
         zip.add_entry(&format!("OEBPS/{href}"), content.as_bytes(), true)?;
     }
-    if let Some(ref cover) = options.cover_image {
-        let cover_rel_from_text = format!("../{}", cover.href.trim_start_matches("./"));
+    if let Some(ref cover) = normalized_cover {
+        let cover_rel_from_text = format!("../{}", cover.href);
         let cover_xhtml = build_cover_xhtml(&title, &lang, &cover_rel_from_text, &text_css_refs);
         zip.add_entry("OEBPS/text/cover.xhtml", cover_xhtml.as_bytes(), true)?;
         zip.add_entry(
-            &format!("OEBPS/{}", cover.href.trim_start_matches("./")),
+            &format!("OEBPS/{}", cover.href),
             &cover.bytes,
             should_compress_media_type(&cover.media_type),
         )?;
@@ -703,9 +771,8 @@ fn build_epub_inner(
         zip.add_entry(path, xhtml.as_bytes(), true)?;
     }
     for asset in &all_assets {
-        let norm_href = asset.href.trim_start_matches("./");
         zip.add_entry(
-            &format!("OEBPS/{norm_href}"),
+            &format!("OEBPS/{}", asset.href),
             &asset.bytes,
             should_compress_media_type(&asset.media_type),
         )?;
@@ -788,11 +855,25 @@ fn is_valid_epub_modified_timestamp(ts: &str) -> bool {
         return false;
     }
     let digits = |idxs: &[usize]| idxs.iter().all(|&i| b[i].is_ascii_digit());
-    digits(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18])
+    if !(digits(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18])
         && b[4] == b'-'
         && b[7] == b'-'
         && b[10] == b'T'
         && b[13] == b':'
         && b[16] == b':'
-        && b[19] == b'Z'
+        && b[19] == b'Z')
+    {
+        return false;
+    }
+    let d2 = |i: usize| (b[i] - b'0') * 10 + (b[i + 1] - b'0');
+    let month = d2(5);
+    let day = d2(8);
+    let hour = d2(11);
+    let minute = d2(14);
+    let second = d2(17);
+    (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && second <= 59
 }

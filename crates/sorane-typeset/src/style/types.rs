@@ -1760,10 +1760,11 @@ impl ComputedStyle {
                 return pairs;
             }
         }
-        let is_ja = self
-            .lang
-            .as_deref()
-            .is_some_and(|l| l.len() >= 2 && l[..2].eq_ignore_ascii_case("ja"));
+        let is_ja = self.lang.as_deref().is_some_and(|l| {
+            l.split('-')
+                .next()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("ja"))
+        });
         if is_ja {
             vec![
                 ("「".to_owned(), "」".to_owned()),
@@ -1788,6 +1789,16 @@ impl ComputedStyle {
         combined.extend_from_slice(&self.font_variant_features);
         combined.extend_from_slice(&self.font_feature_settings);
         canonicalize_features(&combined)
+    }
+
+    /// Inherit style for leaf text boxes, skipping user `--*` custom properties that text nodes
+    /// never evaluate so large `:root` custom property sets are not duplicated onto every text box.
+    pub(crate) fn inherit_for_text(parent: &Self) -> Self {
+        let mut style = Self::inherit_from(parent);
+        style
+            .custom_properties
+            .retain(|k, _| k.starts_with("--sorane-"));
+        style
     }
 
     pub(crate) fn inherit_from(parent: &Self) -> Self {

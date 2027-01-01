@@ -911,6 +911,9 @@ impl Paginator<'_> {
         let orphans = usize::from(b.style.orphans.max(1));
         let widows = usize::from(b.style.widows.max(1));
         while !rest.is_empty() {
+            if self.completed.len() >= super::MAX_PAGES {
+                break;
+            }
             let mut space = self.current.remaining_block_w() + 0.001;
             let fit = rest
                 .iter()
@@ -981,6 +984,20 @@ impl Paginator<'_> {
         item_langs: &mut Vec<Option<String>>,
         ctx: &VerticalStyleCtx,
     ) {
+        self.collect_vertical_items_depth(box_id, out, item_langs, ctx, 0);
+    }
+
+    fn collect_vertical_items_depth(
+        &mut self,
+        box_id: BoxId,
+        out: &mut Vec<VerticalInlineItem>,
+        item_langs: &mut Vec<Option<String>>,
+        ctx: &VerticalStyleCtx,
+        depth: usize,
+    ) {
+        if depth >= super::MAX_LAYOUT_DEPTH {
+            return;
+        }
         let tree = self.tree;
         let b = tree.get(box_id);
         let tag = b.tag.as_deref().unwrap_or("");
@@ -1450,7 +1467,7 @@ impl Paginator<'_> {
             return;
         }
         for &cid in &b.children {
-            self.collect_vertical_items(cid, out, item_langs, &next_ctx);
+            self.collect_vertical_items_depth(cid, out, item_langs, &next_ctx, depth + 1);
         }
     }
 
@@ -2004,6 +2021,9 @@ impl Paginator<'_> {
         let cur_y = self.current.island_y;
         match kind {
             ReplacedKind::Svg { xml } => {
+                if xml.len() > crate::svg_compat::MAX_SVG_BYTES {
+                    return;
+                }
                 let bytes = xml.as_bytes();
                 let (iw, ih) = measure_svg_intrinsic_size(bytes, &self.usvg_fontdb, (180.0, 60.0));
                 let scale = (band_w / iw).min(1.0);
@@ -2116,6 +2136,17 @@ impl Paginator<'_> {
 }
 
 fn is_warichu_inline_subtree(tree: &crate::box_tree::LogicalBoxTree, box_id: BoxId) -> bool {
+    is_warichu_inline_subtree_depth(tree, box_id, 0)
+}
+
+fn is_warichu_inline_subtree_depth(
+    tree: &crate::box_tree::LogicalBoxTree,
+    box_id: BoxId,
+    depth: usize,
+) -> bool {
+    if depth >= super::MAX_LAYOUT_DEPTH {
+        return false;
+    }
     let b = tree.get(box_id);
     if matches!(
         b.kind,
@@ -2148,7 +2179,7 @@ fn is_warichu_inline_subtree(tree: &crate::box_tree::LogicalBoxTree, box_id: Box
     }
     b.children
         .iter()
-        .all(|&cid| is_warichu_inline_subtree(tree, cid))
+        .all(|&cid| is_warichu_inline_subtree_depth(tree, cid, depth + 1))
 }
 
 fn collect_warichu_inline_meta(
@@ -2156,6 +2187,18 @@ fn collect_warichu_inline_meta(
     tree: &crate::box_tree::LogicalBoxTree,
     box_id: BoxId,
 ) -> (bool, Option<String>) {
+    collect_warichu_inline_meta_depth(dom, tree, box_id, 0)
+}
+
+fn collect_warichu_inline_meta_depth(
+    dom: &crate::dom::Dom,
+    tree: &crate::box_tree::LogicalBoxTree,
+    box_id: BoxId,
+    depth: usize,
+) -> (bool, Option<String>) {
+    if depth >= super::MAX_LAYOUT_DEPTH {
+        return (false, None);
+    }
     let b = tree.get(box_id);
     let tag = b.tag.as_deref().unwrap_or("");
     let mut has_bold = b.style.font_weight >= 600 || matches!(tag, "b" | "strong");
@@ -2167,7 +2210,7 @@ fn collect_warichu_inline_meta(
         None
     };
     for &cid in &b.children {
-        let (cb, ch) = collect_warichu_inline_meta(dom, tree, cid);
+        let (cb, ch) = collect_warichu_inline_meta_depth(dom, tree, cid, depth + 1);
         has_bold |= cb;
         if href.is_none() {
             href = ch;

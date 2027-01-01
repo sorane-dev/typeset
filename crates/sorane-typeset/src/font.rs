@@ -3,7 +3,7 @@
 //! Explicit, deterministic font bundle and `harfrust` text shaping (zero system font scanning).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     str::FromStr,
     sync::{Arc, Mutex},
 };
@@ -53,18 +53,27 @@ impl OpenTypeFeature {
 
 /// Canonicalize a slice of OpenType features into deterministic sorted order (last tag wins).
 pub fn canonicalize_features(features: &[OpenTypeFeature]) -> Vec<OpenTypeFeature> {
+    const MAX_CANONICAL_FEATURES: usize = 64;
     if features.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<OpenTypeFeature> = Vec::with_capacity(features.len());
-    for &f in features {
-        if let Some(existing) = out.iter_mut().find(|e| e.tag == f.tag) {
-            existing.value = f.value;
-        } else {
-            out.push(f);
+    let mut indexed: Vec<([u8; 4], usize, u32)> = features
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.tag, idx, f.value))
+        .collect();
+    indexed.sort_unstable_by_key(|&(tag, idx, _)| (tag, idx));
+    let mut out: Vec<OpenTypeFeature> =
+        Vec::with_capacity(indexed.len().min(MAX_CANONICAL_FEATURES));
+    for (tag, _, value) in indexed {
+        if let Some(last) = out.last_mut()
+            && last.tag == tag
+        {
+            last.value = value;
+        } else if out.len() < MAX_CANONICAL_FEATURES {
+            out.push(OpenTypeFeature { tag, value });
         }
     }
-    out.sort_unstable_by_key(|f| f.tag);
     out
 }
 
@@ -156,21 +165,28 @@ pub struct FontAxisInfo {
 /// Canonicalize a slice of OpenType variation settings into deterministic tag-sorted order
 /// (last value wins for duplicate tags).
 pub fn canonicalize_variations(variations: &[FontVariation]) -> Vec<FontVariation> {
+    const MAX_CANONICAL_VARIATIONS: usize = 64;
     if variations.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<FontVariation> = Vec::with_capacity(variations.len());
-    for &v in variations {
-        if !v.value.is_finite() {
-            continue;
-        }
-        if let Some(existing) = out.iter_mut().find(|e| e.tag == v.tag) {
-            existing.value = v.value;
-        } else {
-            out.push(v);
+    let mut indexed: Vec<([u8; 4], usize, f32)> = variations
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.value.is_finite())
+        .map(|(idx, v)| (v.tag, idx, v.value))
+        .collect();
+    indexed.sort_unstable_by_key(|&(tag, idx, _)| (tag, idx));
+    let mut out: Vec<FontVariation> =
+        Vec::with_capacity(indexed.len().min(MAX_CANONICAL_VARIATIONS));
+    for (tag, _, value) in indexed {
+        if let Some(last) = out.last_mut()
+            && last.tag == tag
+        {
+            last.value = value;
+        } else if out.len() < MAX_CANONICAL_VARIATIONS {
+            out.push(FontVariation { tag, value });
         }
     }
-    out.sort_unstable_by_key(|v| v.tag);
     out
 }
 
@@ -208,8 +224,9 @@ pub fn parse_font_variation_settings(raw: &str) -> Vec<FontVariation> {
 
 /// Parse a CSS `@font-face` `unicode-range` descriptor (e.g., `U+0025-00FF, U+4??, U+26`).
 pub fn parse_unicode_range(raw: &str) -> Vec<(u32, u32)> {
+    const MAX_UNICODE_RANGES: usize = 1024;
     let mut out = Vec::new();
-    for part in raw.split(',') {
+    for part in raw.split(',').take(MAX_UNICODE_RANGES) {
         let token = part.trim();
         let Some(hex) = token
             .strip_prefix("U+")
@@ -264,7 +281,28 @@ pub fn parse_unicode_range(raw: &str) -> Vec<(u32, u32)> {
             out.push((cp, cp));
         }
     }
-    out
+    normalize_unicode_ranges(out)
+}
+
+fn normalize_unicode_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    const MAX_UNICODE_RANGES: usize = 1024;
+    ranges.retain(|&(lo, hi)| lo <= hi && lo <= 0x10_FFFF);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len().min(MAX_UNICODE_RANGES));
+    for (lo, hi) in ranges {
+        let hi = hi.min(0x10_FFFF);
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else if merged.len() < MAX_UNICODE_RANGES {
+            merged.push((lo, hi));
+        }
+    }
+    merged
 }
 
 /// Typographic role for font selection within a [`FontBundle`].
@@ -362,9 +400,8 @@ impl FontFaceEntry {
             return true;
         }
         let cp = ch as u32;
-        self.unicode_ranges
-            .iter()
-            .any(|&(lo, hi)| cp >= lo && cp <= hi)
+        let idx = self.unicode_ranges.partition_point(|&(lo, _)| lo <= cp);
+        idx > 0 && cp <= self.unicode_ranges[idx - 1].1
     }
 
     /// Return whether this face natively supports the requested `bold` style, accounting for
@@ -407,7 +444,10 @@ struct CachedRawGlyph {
 }
 
 type SimpleShapeMap = HashMap<String, Arc<[CachedRawGlyph]>>;
-type SimpleShapeLangBuckets = Vec<(Option<String>, SimpleShapeMap)>;
+type SimpleShapeLangBuckets = HashMap<Option<String>, SimpleShapeMap>;
+
+/// Maximum text byte length eligible for memoization in `FontCache` to bound memory.
+const MAX_CACHED_SHAPE_TEXT_BYTES: usize = 4096;
 
 #[derive(Default)]
 struct FontCache {
@@ -416,6 +456,7 @@ struct FontCache {
     vert_sub: HashMap<(usize, char), bool>,
     shapes: HashMap<ShapeCacheKey, Arc<[CachedRawGlyph]>>,
     simple_shapes: HashMap<(FontId, u8), SimpleShapeLangBuckets>,
+    math_tables: HashMap<usize, Option<Arc<crate::math::OpenTypeMathTable>>>,
     simple_shape_count: usize,
     shape_hits: usize,
     shape_misses: usize,
@@ -428,6 +469,7 @@ impl FontCache {
         self.vert_sub.clear();
         self.shapes.clear();
         self.simple_shapes.clear();
+        self.math_tables.clear();
         self.simple_shape_count = 0;
     }
 }
@@ -657,12 +699,17 @@ fn is_generic_family_keyword(name: &str) -> bool {
 }
 
 fn extract_opentype_families(font_ref: &FontRef<'_>) -> Vec<String> {
+    const MAX_OPENTYPE_FAMILIES: usize = 64;
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for id in [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME] {
-        for s in font_ref.localized_strings(id) {
+        for s in font_ref.localized_strings(id).take(256) {
             let norm = normalize_font_family_name(&s.to_string());
-            if !norm.is_empty() && !out.contains(&norm) {
+            if !norm.is_empty() && seen.insert(norm.clone()) {
                 out.push(norm);
+                if out.len() >= MAX_OPENTYPE_FAMILIES {
+                    return out;
+                }
             }
         }
     }
@@ -821,27 +868,138 @@ fn styled_role_priority(bold: bool, italic: bool, mono: bool) -> &'static [FontR
     }
 }
 
+/// Maximum faces permitted in a single TTC/OTC font collection.
+const MAX_COLLECTION_FACES: u32 = 256;
+/// Maximum OpenType tables permitted in a WOFF1 container.
+const MAX_WOFF1_TABLES: usize = 512;
+
 fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, TypesetError> {
-    if bytes.len() > MAX_FONT_DATA_BYTES {
+    decode_font_container_bounded(bytes, MAX_FONT_DATA_BYTES)
+}
+
+fn validate_woff1_directory(bytes: &[u8], max_output_bytes: usize) -> Result<usize, TypesetError> {
+    // WOFF1 header is 44 bytes:
+    // [0..4] signature "wOFF", [12..14] numTables, [16..20] totalSfntSize.
+    if bytes.len() < 44 {
+        return Err(TypesetError::FontLoad("truncated WOFF header".to_owned()));
+    }
+    let total_sfnt_size = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if total_sfnt_size == 0 || total_sfnt_size > max_output_bytes {
         return Err(TypesetError::FontLoad(format!(
-            "font payload exceeds {MAX_FONT_DATA_BYTES} byte limit"
+            "WOFF declared totalSfntSize ({total_sfnt_size}) exceeds limit"
+        )));
+    }
+    let num_tables = usize::from(u16::from_be_bytes([bytes[12], bytes[13]]));
+    if num_tables == 0 || num_tables > MAX_WOFF1_TABLES {
+        return Err(TypesetError::FontLoad(format!(
+            "invalid WOFF table count ({num_tables})"
+        )));
+    }
+    let dir_end = 44usize
+        .checked_add(num_tables.saturating_mul(20))
+        .ok_or_else(|| TypesetError::FontLoad("WOFF table directory overflow".to_owned()))?;
+    if dir_end > bytes.len() {
+        return Err(TypesetError::FontLoad(
+            "truncated WOFF table directory".to_owned(),
+        ));
+    }
+    let mut sum_sfnt = 12usize
+        .checked_add(num_tables.saturating_mul(16))
+        .ok_or_else(|| TypesetError::FontLoad("WOFF SFNT size overflow".to_owned()))?;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_tables);
+    for idx in 0..num_tables {
+        let base = 44 + idx * 20;
+        let offset = u32::from_be_bytes([
+            bytes[base + 4],
+            bytes[base + 5],
+            bytes[base + 6],
+            bytes[base + 7],
+        ]) as usize;
+        let comp_len = u32::from_be_bytes([
+            bytes[base + 8],
+            bytes[base + 9],
+            bytes[base + 10],
+            bytes[base + 11],
+        ]) as usize;
+        let orig_len = u32::from_be_bytes([
+            bytes[base + 12],
+            bytes[base + 13],
+            bytes[base + 14],
+            bytes[base + 15],
+        ]) as usize;
+        if comp_len > orig_len || orig_len > max_output_bytes {
+            return Err(TypesetError::FontLoad(
+                "invalid WOFF table lengths (exceeds limit)".to_owned(),
+            ));
+        }
+        let end = offset
+            .checked_add(comp_len)
+            .ok_or_else(|| TypesetError::FontLoad("WOFF table offset overflow".to_owned()))?;
+        if offset < dir_end || end > bytes.len() {
+            return Err(TypesetError::FontLoad(
+                "WOFF table slice out of bounds".to_owned(),
+            ));
+        }
+        let padded_orig = orig_len
+            .checked_add((4 - (orig_len % 4)) % 4)
+            .ok_or_else(|| TypesetError::FontLoad("WOFF table origLength overflow".to_owned()))?;
+        sum_sfnt = sum_sfnt
+            .checked_add(padded_orig)
+            .ok_or_else(|| TypesetError::FontLoad("WOFF total SFNT size overflow".to_owned()))?;
+        if sum_sfnt > max_output_bytes {
+            return Err(TypesetError::FontLoad(format!(
+                "WOFF table directory uncompressed size ({sum_sfnt}) exceeds limit"
+            )));
+        }
+        if comp_len > 0 {
+            ranges.push((offset, end));
+        }
+    }
+    if sum_sfnt != total_sfnt_size {
+        return Err(TypesetError::FontLoad(format!(
+            "WOFF totalSfntSize mismatch (header={total_sfnt_size}, directory={sum_sfnt})"
+        )));
+    }
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    for win in ranges.windows(2) {
+        if win[0].1 > win[1].0 {
+            return Err(TypesetError::FontLoad(
+                "WOFF table directory contains overlapping table ranges".to_owned(),
+            ));
+        }
+    }
+    Ok(sum_sfnt)
+}
+
+fn decode_font_container_bounded(
+    bytes: Vec<u8>,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, TypesetError> {
+    if bytes.len() > max_output_bytes {
+        return Err(TypesetError::FontLoad(format!(
+            "font payload exceeds {max_output_bytes} byte limit"
         )));
     }
     if bytes.starts_with(b"wOFF") {
-        // WOFF1 header is 44 bytes; bytes[16..20] holds big-endian u32 totalSfntSize.
-        if bytes.len() < 44 {
-            return Err(TypesetError::FontLoad("truncated WOFF header".to_owned()));
-        }
-        let total_sfnt_size =
-            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-        if total_sfnt_size == 0 || total_sfnt_size > MAX_FONT_DATA_BYTES {
-            return Err(TypesetError::FontLoad(format!(
-                "WOFF declared totalSfntSize ({total_sfnt_size}) exceeds limit"
-            )));
-        }
-        let decoded = wuff::decompress_woff1(&bytes)
-            .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF font: {e:?}")))?;
-        if decoded.len() > MAX_FONT_DATA_BYTES {
+        let expected_sfnt = validate_woff1_directory(&bytes, max_output_bytes)?;
+        let mut remaining_budget = max_output_bytes;
+        let decoded = wuff::decompress_woff1_with_custom_z(&bytes, &mut |compressed: &[u8],
+                                                                         size_hint: usize|
+         -> Result<
+            Vec<u8>,
+            Box<dyn std::error::Error>,
+        > {
+            let limit = size_hint.min(remaining_budget);
+            let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, limit)
+                .map_err(|e| format!("WOFF1 zlib decompression error: {e:?}"))?;
+            if out.len() > remaining_budget {
+                return Err("WOFF1 decompressed table exceeds budget".into());
+            }
+            remaining_budget -= out.len();
+            Ok(out)
+        })
+        .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF font: {e:?}")))?;
+        if decoded.len() > max_output_bytes || decoded.len() > expected_sfnt.saturating_add(64) {
             return Err(TypesetError::FontLoad(
                 "decompressed WOFF font exceeds limit".to_owned(),
             ));
@@ -854,14 +1012,14 @@ fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, TypesetError> {
         }
         let total_sfnt_size =
             u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-        if total_sfnt_size == 0 || total_sfnt_size > MAX_FONT_DATA_BYTES {
+        if total_sfnt_size == 0 || total_sfnt_size > max_output_bytes {
             return Err(TypesetError::FontLoad(format!(
                 "WOFF2 declared totalSfntSize ({total_sfnt_size}) exceeds limit"
             )));
         }
         let decoded = wuff::decompress_woff2(&bytes)
             .map_err(|e| TypesetError::FontLoad(format!("invalid WOFF2 font: {e:?}")))?;
-        if decoded.len() > MAX_FONT_DATA_BYTES {
+        if decoded.len() > max_output_bytes {
             return Err(TypesetError::FontLoad(
                 "decompressed WOFF2 font exceeds limit".to_owned(),
             ));
@@ -869,6 +1027,65 @@ fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, TypesetError> {
         Ok(decoded)
     } else {
         Ok(bytes)
+    }
+}
+
+fn validate_ttc_header_bounds(bytes: &[u8]) -> Result<u32, TypesetError> {
+    if !bytes.starts_with(b"ttcf") {
+        return Ok(1);
+    }
+    if bytes.len() < 12 {
+        return Err(TypesetError::FontLoad(
+            "truncated font collection header".to_owned(),
+        ));
+    }
+    let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if count == 0 || count > MAX_COLLECTION_FACES {
+        return Err(TypesetError::FontLoad(format!(
+            "font collection face count ({count}) exceeds limit ({MAX_COLLECTION_FACES})"
+        )));
+    }
+    let table_end = 12usize
+        .checked_add((count as usize).saturating_mul(4))
+        .ok_or_else(|| {
+            TypesetError::FontLoad("font collection offset table overflow".to_owned())
+        })?;
+    if table_end > bytes.len() {
+        return Err(TypesetError::FontLoad(
+            "truncated font collection offset table".to_owned(),
+        ));
+    }
+    let mut seen_offsets: HashSet<u32> = HashSet::with_capacity(count as usize);
+    for idx in 0..(count as usize) {
+        let base = 12 + idx * 4;
+        let off = u32::from_be_bytes([
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]);
+        if (off as usize) >= bytes.len() || !seen_offsets.insert(off) {
+            return Err(TypesetError::FontLoad(
+                "font collection contains invalid or aliased face offsets".to_owned(),
+            ));
+        }
+    }
+    Ok(count)
+}
+
+fn container_has_opentype_table(bytes: &[u8], tag: [u8; 4]) -> bool {
+    let tag = skrifa::Tag::new(&tag);
+    match FileRef::new(bytes) {
+        Ok(FileRef::Font(f)) => f.data_for_tag(tag).is_some(),
+        Ok(FileRef::Collection(ttc)) => {
+            let count = ttc.len().min(MAX_COLLECTION_FACES);
+            (0..count).any(|idx| {
+                ttc.get(idx)
+                    .ok()
+                    .is_some_and(|f| f.data_for_tag(tag).is_some())
+            })
+        }
+        Err(_) => false,
     }
 }
 
@@ -887,16 +1104,17 @@ fn infer_role_for_named_font(norm: &str, eff_weight: u16, italic: bool) -> FontR
 }
 
 fn collection_face_count(bytes: &[u8]) -> Result<u32, TypesetError> {
+    let _ = validate_ttc_header_bounds(bytes)?;
     match FileRef::new(bytes)
         .map_err(|e| TypesetError::FontLoad(format!("invalid font file: {e}")))?
     {
         FileRef::Font(_) => Ok(1),
         FileRef::Collection(ttc) => {
             let count = ttc.len();
-            if count == 0 {
-                return Err(TypesetError::FontLoad(
-                    "font collection contains zero faces".to_owned(),
-                ));
+            if count == 0 || count > MAX_COLLECTION_FACES {
+                return Err(TypesetError::FontLoad(format!(
+                    "font collection face count ({count}) out of allowed range"
+                )));
             }
             Ok(count)
         }
@@ -941,6 +1159,7 @@ impl FontBundle {
     /// Restrict an already-registered face to explicit inclusive Unicode codepoint intervals
     /// (matching CSS `@font-face` `unicode-range`). Passing an empty slice restores full coverage.
     pub fn set_unicode_ranges(&mut self, id: FontId, ranges: Vec<(u32, u32)>) {
+        let ranges = normalize_unicode_ranges(ranges);
         if let Some(entry) = self.faces.get_mut(id.0) {
             let mask = FontRef::from_index(&entry.data, entry.face_index)
                 .ok()
@@ -1137,18 +1356,32 @@ impl FontBundle {
             };
 
             let (data_bytes, locals) = parse_font_face_src(src);
-            if let Some(bytes) = data_bytes
-                && total_font_bytes.saturating_add(bytes.len()) <= MAX_FONT_FACE_TOTAL_BYTES
-                && let Ok(fid) = out.add_named_font(norm_family.clone(), weight, italic, bytes, 0)
-            {
-                if let Some(face) = out.faces.get(fid.0) {
-                    total_font_bytes = total_font_bytes.saturating_add(face.data.len());
+            if let Some(bytes) = data_bytes {
+                let remaining = MAX_FONT_FACE_DATA_BYTES
+                    .min(MAX_FONT_FACE_TOTAL_BYTES.saturating_sub(total_font_bytes));
+                if remaining > 0
+                    && let Ok(decoded) = decode_font_container_bounded(bytes, remaining)
+                {
+                    total_font_bytes = total_font_bytes.saturating_add(decoded.len());
+                    if !container_has_opentype_table(&decoded, *b"SVG ")
+                        && !container_has_opentype_table(&decoded, *b"sbix")
+                        && !container_has_opentype_table(&decoded, *b"CBDT")
+                        && let Ok(fid) = out.push_font_entry_arc(
+                            infer_role_for_named_font(&norm_family, weight, italic),
+                            Some(norm_family.clone()),
+                            weight,
+                            italic,
+                            Arc::new(decoded),
+                            0,
+                        )
+                    {
+                        if !unicode_ranges.is_empty() {
+                            out.set_unicode_ranges(fid, unicode_ranges);
+                        }
+                        out.set_face_metrics_override(fid, metrics_override);
+                        continue;
+                    }
                 }
-                if !unicode_ranges.is_empty() {
-                    out.set_unicode_ranges(fid, unicode_ranges);
-                }
-                out.set_face_metrics_override(fid, metrics_override);
-                continue;
             }
 
             // Try matching `local(...)` strictly against faces already registered in this bundle.
@@ -1225,6 +1458,7 @@ impl FontBundle {
         data: Arc<Vec<u8>>,
         face_index: u32,
     ) -> Result<FontId, TypesetError> {
+        let _ = validate_ttc_header_bounds(&data)?;
         let font_ref = FontRef::from_index(&data, face_index)
             .map_err(|e| TypesetError::FontLoad(format!("invalid font face {face_index}: {e}")))?;
         let hr_blob =
@@ -1249,9 +1483,11 @@ impl FontBundle {
         let has_colr_table = font_ref.colr().is_ok() && font_ref.cpal().is_ok();
         let open_type_families = extract_opentype_families(&font_ref);
         let ascii_mask = compute_ascii_coverage(&font_ref, &[]);
+        const MAX_FVAR_AXES: usize = 64;
         let axes: Vec<FontAxisInfo> = font_ref
             .axes()
             .iter()
+            .take(MAX_FVAR_AXES)
             .filter_map(|a| {
                 let min_v = a.min_value();
                 let def_v = a.default_value();
@@ -1514,7 +1750,7 @@ impl FontBundle {
         glyphs: &[ShapedGlyph],
         font_size_pt: f32,
     ) -> Option<(f32, f32)> {
-        if glyphs.is_empty() || font_size_pt <= 0.0 {
+        if glyphs.is_empty() || !font_size_pt.is_finite() || font_size_pt <= 0.0 {
             return None;
         }
         let entry = self.faces.get(id.0)?;
@@ -1987,31 +2223,29 @@ impl FontBundle {
             return None;
         }
         let is_simple = features.is_empty() && variations.is_empty();
+        let can_cache_text = text.len() <= MAX_CACHED_SHAPE_TEXT_BYTES;
         if is_simple {
             let flags = u8::from(vertical) | (u8::from(rtl) << 1);
-            let lang_trimmed = lang.map(str::trim).filter(|s| !s.is_empty());
-            let matches_lang = |bucket_lang: Option<&str>| match (bucket_lang, lang_trimmed) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => false,
-            };
-            if let Ok(mut cache) = self.cache.lock()
+            let lang_key = lang
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            if can_cache_text
+                && let Ok(mut cache) = self.cache.lock()
                 && let Some(raw) = cache
                     .simple_shapes
                     .get(&(id, flags))
-                    .and_then(|buckets| {
-                        buckets
-                            .iter()
-                            .find(|(b_lang, _)| matches_lang(b_lang.as_deref()))
-                    })
-                    .and_then(|(_, m)| m.get(text))
+                    .and_then(|buckets| buckets.get(&lang_key))
+                    .and_then(|m| m.get(text))
                     .cloned()
             {
                 cache.shape_hits += 1;
                 return Some(raw);
             }
             let raw = match preparsed_shaper {
-                Some(s) => Self::shape_raw_with_shaper(s, text, vertical, rtl, lang_trimmed, &[]),
+                Some(s) => {
+                    Self::shape_raw_with_shaper(s, text, vertical, rtl, lang_key.as_deref(), &[])
+                }
                 None => {
                     let owned_shaper = harfrust::ShaperFont::new(hr_font);
                     Self::shape_raw_with_shaper(
@@ -2019,32 +2253,23 @@ impl FontBundle {
                         text,
                         vertical,
                         rtl,
-                        lang_trimmed,
+                        lang_key.as_deref(),
                         &[],
                     )
                 }
             };
             if let Ok(mut cache) = self.cache.lock() {
                 cache.shape_misses += 1;
-                if cache.simple_shape_count >= MAX_SHAPE_CACHE_ENTRIES {
-                    cache.simple_shapes.clear();
-                    cache.simple_shape_count = 0;
-                }
-                let buckets = cache.simple_shapes.entry((id, flags)).or_default();
-                let map = if let Some((_, existing)) = buckets
-                    .iter_mut()
-                    .find(|(b_lang, _)| matches_lang(b_lang.as_deref()))
-                {
-                    existing
-                } else {
-                    buckets.push((lang_trimmed.map(str::to_ascii_lowercase), HashMap::new()));
-                    let Some((_, map)) = buckets.last_mut() else {
-                        return Some(raw);
-                    };
-                    map
-                };
-                if map.insert(text.to_owned(), Arc::clone(&raw)).is_none() {
-                    cache.simple_shape_count += 1;
+                if can_cache_text {
+                    if cache.simple_shape_count >= MAX_SHAPE_CACHE_ENTRIES {
+                        cache.simple_shapes.clear();
+                        cache.simple_shape_count = 0;
+                    }
+                    let buckets = cache.simple_shapes.entry((id, flags)).or_default();
+                    let map = buckets.entry(lang_key).or_default();
+                    if map.insert(text.to_owned(), Arc::clone(&raw)).is_none() {
+                        cache.simple_shape_count += 1;
+                    }
                 }
             }
             return Some(raw);
@@ -2067,9 +2292,14 @@ impl FontBundle {
             lang: norm_lang,
             features: canonical,
             variations: var_keys,
-            text: text.to_owned(),
+            text: if can_cache_text {
+                text.to_owned()
+            } else {
+                String::new()
+            },
         };
-        if let Ok(mut cache) = self.cache.lock()
+        if can_cache_text
+            && let Ok(mut cache) = self.cache.lock()
             && let Some(raw) = cache.shapes.get(&key).cloned()
         {
             cache.shape_hits += 1;
@@ -2114,10 +2344,12 @@ impl FontBundle {
         };
         if let Ok(mut cache) = self.cache.lock() {
             cache.shape_misses += 1;
-            if cache.shapes.len() >= MAX_SHAPE_CACHE_ENTRIES {
-                cache.shapes.clear();
+            if can_cache_text {
+                if cache.shapes.len() >= MAX_SHAPE_CACHE_ENTRIES {
+                    cache.shapes.clear();
+                }
+                cache.shapes.insert(key, Arc::clone(&raw));
             }
-            cache.shapes.insert(key, Arc::clone(&raw));
         }
         Some(raw)
     }
@@ -2356,6 +2588,34 @@ impl FontBundle {
             variations,
             None,
         )
+    }
+
+    /// Return whether a registered font face contains the specified OpenType table (zero-copy).
+    pub(crate) fn has_table(&self, id: FontId, tag: [u8; 4]) -> bool {
+        let Some(entry) = self.faces.get(id.0) else {
+            return false;
+        };
+        FontRef::from_index(&entry.data, entry.face_index)
+            .ok()
+            .is_some_and(|fr| fr.data_for_tag(skrifa::Tag::new(&tag)).is_some())
+    }
+
+    /// Return a lazily cached parsed OpenType `MATH` table for `id`, avoiding repeated full-table
+    /// copies and parses during recursive MathML layout.
+    pub(crate) fn cached_math_table(
+        &self,
+        id: FontId,
+    ) -> Option<Arc<crate::math::OpenTypeMathTable>> {
+        if let Ok(cache) = self.cache.lock()
+            && let Some(cached) = cache.math_tables.get(&id.0)
+        {
+            return cached.clone();
+        }
+        let parsed = crate::math::OpenTypeMathTable::from_font(self, id).map(Arc::new);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.math_tables.insert(id.0, parsed.clone());
+        }
+        parsed
     }
 
     /// Read raw bytes of an OpenType table (e.g. `*b"MATH"`) together with the face's `units_per_em`.
@@ -2730,6 +2990,9 @@ impl FontBundle {
         glyph_id: u16,
         font_size_pt: f32,
     ) -> Option<(f32, f32, f32)> {
+        if !font_size_pt.is_finite() || font_size_pt <= 0.0 {
+            return None;
+        }
         let entry = self.faces.get(id.0)?;
         let font_ref = FontRef::from_index(&entry.data, entry.face_index).ok()?;
         let gm = font_ref.glyph_metrics(Size::new(font_size_pt), LocationRef::default());
@@ -2761,21 +3024,24 @@ impl FontBundle {
                 let matches = f.family.as_deref() == Some(fam.as_str())
                     || f.aliases.iter().any(|a| a == fam)
                     || f.open_type_families.iter().any(|a| a == fam);
-                if matches && self.raw_table_data(FontId(idx), *b"MATH").is_some() {
+                if matches && self.has_table(FontId(idx), *b"MATH") {
                     return Some(FontId(idx));
                 }
             }
         }
-        if let Some((idx, _)) = self.faces.iter().enumerate().find(|(i, f)| {
-            f.role == FontRole::Regular && self.raw_table_data(FontId(*i), *b"MATH").is_some()
-        }) {
+        if let Some((idx, _)) = self
+            .faces
+            .iter()
+            .enumerate()
+            .find(|(i, f)| f.role == FontRole::Regular && self.has_table(FontId(*i), *b"MATH"))
+        {
             return Some(FontId(idx));
         }
         if let Some((idx, _)) = self
             .faces
             .iter()
             .enumerate()
-            .find(|(i, _)| self.raw_table_data(FontId(*i), *b"MATH").is_some())
+            .find(|(i, _)| self.has_table(FontId(*i), *b"MATH"))
         {
             return Some(FontId(idx));
         }
@@ -2789,6 +3055,8 @@ impl FontBundle {
     /// Build a deterministic `usvg::fontdb::Database` containing ONLY fonts from this bundle.
     ///
     /// Never calls `load_system_fonts()`, guaranteeing cross-machine SVG/PDF determinism.
+    /// Skips any font container carrying an OpenType `SVG ` table so `usvg` cannot fall back
+    /// to `Options::default()` and perform local filesystem reads while flattening SVG glyphs.
     #[cfg(feature = "svg")]
     pub fn build_usvg_fontdb(&self) -> Arc<usvg::fontdb::Database> {
         let mut db = usvg::fontdb::Database::new();
@@ -2796,6 +3064,11 @@ impl FontBundle {
         let mut mono = None;
         let mut loaded_by_ptr: HashMap<usize, Vec<usvg::fontdb::ID>> = HashMap::new();
         for entry in &self.faces {
+            if container_has_opentype_table(&entry.data, *b"SVG ")
+                || validate_ttc_header_bounds(&entry.data).is_err()
+            {
+                continue;
+            }
             let ptr = Arc::as_ptr(&entry.data) as usize;
             let loaded = loaded_by_ptr.entry(ptr).or_insert_with(|| {
                 db.load_font_source(usvg::fontdb::Source::Binary(entry.data.clone()))

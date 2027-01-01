@@ -16,10 +16,33 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const repoRoot = resolve(new URL("..", import.meta.url).pathname);
+const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+
+function requireValue(argv, idx, flag) {
+  const val = argv[idx] ?? "";
+  if (!val || val.startsWith("-")) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return val;
+}
+
+function parseCargoLockChecksums(lockText) {
+  const map = new Map();
+  const blocks = lockText.split(/^\[\[package\]\]\s*$/m).slice(1);
+  for (const block of blocks) {
+    const nameMatch = block.match(/^name\s*=\s*"([^"]+)"/m);
+    const verMatch = block.match(/^version\s*=\s*"([^"]+)"/m);
+    const sumMatch = block.match(/^checksum\s*=\s*"([0-9a-fA-F]{64})"/m);
+    if (nameMatch && verMatch && sumMatch) {
+      map.set(`${nameMatch[1]}@${verMatch[1]}`, sumMatch[1].toLowerCase());
+    }
+  }
+  return map;
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -37,20 +60,17 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--package" || arg === "-p") {
-      opts.packageName = argv[++i] ?? "";
-      if (!opts.packageName) throw new Error(`${arg} requires a package name`);
+      opts.packageName = requireValue(argv, ++i, arg);
     } else if (arg === "--workspace") {
       opts.workspaceMode = true;
     } else if (arg === "--features") {
-      opts.features = argv[++i] ?? "";
-      if (!opts.features) throw new Error("--features requires a value");
+      opts.features = requireValue(argv, ++i, arg);
     } else if (arg === "--no-default-features") {
       opts.noDefaultFeatures = true;
     } else if (arg === "--all-features") {
       opts.allFeatures = true;
     } else if (arg === "--target") {
-      opts.target = argv[++i] ?? "";
-      if (!opts.target) throw new Error("--target requires a target triple");
+      opts.target = requireValue(argv, ++i, arg);
     } else if (arg === "--include-dev") {
       opts.includeDev = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -92,7 +112,7 @@ function licensesFor(pkg) {
   return [{ expression: pkg.license }];
 }
 
-function componentFor(pkg) {
+function componentFor(pkg, lockChecksums) {
   const purl = purlFor(pkg);
   const comp = {
     type: "library",
@@ -104,6 +124,10 @@ function componentFor(pkg) {
   if (pkg.description) comp.description = pkg.description;
   const licenses = licensesFor(pkg);
   if (licenses) comp.licenses = licenses;
+  const sha256 = lockChecksums.get(`${pkg.name}@${pkg.version}`);
+  if (sha256) {
+    comp.hashes = [{ alg: "SHA-256", content: sha256 }];
+  }
   if (pkg.repository) {
     comp.externalReferences = [{ type: "vcs", url: pkg.repository }];
   }
@@ -169,6 +193,10 @@ if (!rootPkg) {
   throw new Error(`Resolved metadata does not contain root package '${opts.packageName}'`);
 }
 
+const lockChecksums = parseCargoLockChecksums(
+  await readFile(resolve(repoRoot, "Cargo.lock"), "utf8"),
+);
+
 const includedIds = opts.workspaceMode
   ? new Set(pkgById.keys())
   : collectReachableIds(rootPkg.id, nodeById, opts.includeDev);
@@ -178,7 +206,7 @@ const components = Array.from(includedIds)
   .map((id) => pkgById.get(id))
   .filter(Boolean)
   .map((pkg) => ({
-    ...componentFor(pkg),
+    ...componentFor(pkg, lockChecksums),
     scope: "required",
   }))
   .sort((a, b) => a["bom-ref"].localeCompare(b["bom-ref"]));
@@ -242,7 +270,7 @@ const sbom = {
       ],
     },
     component: {
-      ...componentFor(rootPkg),
+      ...componentFor(rootPkg, lockChecksums),
       type: "application",
     },
     properties,

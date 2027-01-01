@@ -114,17 +114,7 @@ impl Paginator<'_> {
         if depth >= 3 {
             return 28.0_f32.min(cap);
         }
-        let next_id = self.tree.boxes.iter().find_map(|parent| {
-            let pos = parent.children.iter().position(|&cid| cid == box_id)?;
-            parent.children[pos + 1..].iter().copied().find(|&cid| {
-                let c = self.tree.get(cid);
-                match &c.kind {
-                    BoxKind::Text(t) => !t.trim().is_empty(),
-                    BoxKind::Footnote | BoxKind::Sidenote => false,
-                    _ => true,
-                }
-            })
-        });
+        let next_id = self.next_visible_sibling.get(box_id.0).copied().flatten();
         let Some(next_id) = next_id else {
             return 28.0_f32.min(cap);
         };
@@ -1069,6 +1059,9 @@ impl Paginator<'_> {
             }
         }
         for line in lines {
+            if self.completed.len() >= MAX_PAGES {
+                break;
+            }
             if line.footnote_calls.is_empty() {
                 if line.line_height_pt > self.current.remaining_h() && self.current.has_content {
                     self.advance_column_or_page();
@@ -1276,6 +1269,13 @@ impl Paginator<'_> {
 
     /// Emit non-MathML replaced descendants (`img`, `svg`) nested inside a paragraph or anonymous block.
     fn emit_nested_visual_replaced(&mut self, box_id: BoxId, indent_pt: f32) {
+        self.emit_nested_visual_replaced_depth(box_id, indent_pt, 0);
+    }
+
+    fn emit_nested_visual_replaced_depth(&mut self, box_id: BoxId, indent_pt: f32, depth: usize) {
+        if depth >= super::MAX_LAYOUT_DEPTH || self.completed.len() >= MAX_PAGES {
+            return;
+        }
         let children = self.tree.get(box_id).children.clone();
         for cid in children {
             let child = self.tree.get(cid).clone();
@@ -1287,7 +1287,7 @@ impl Paginator<'_> {
                 }
                 BoxKind::Replaced(ReplacedKind::MathMl { .. }) => {}
                 k if !k.is_block_level() => {
-                    self.emit_nested_visual_replaced(cid, indent_pt);
+                    self.emit_nested_visual_replaced_depth(cid, indent_pt, depth + 1);
                 }
                 _ => {}
             }

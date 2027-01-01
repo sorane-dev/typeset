@@ -337,6 +337,10 @@ impl CounterStyleRegistry {
         let Some(mut repr) = raw else {
             return self.format_inner(value, &def.fallback, depth + 1);
         };
+        const MAX_FORMATTED_COUNTER_BYTES: usize = 512;
+        if repr.len() > MAX_FORMATTED_COUNTER_BYTES {
+            return value.to_string();
+        }
 
         if let Some((min_len, ref pad_sym)) = def.pad
             && !pad_sym.is_empty()
@@ -349,16 +353,28 @@ impl CounterStyleRegistry {
             let cur_len = repr.chars().count() + sign_len;
             if cur_len < min_len {
                 let needed = min_len - cur_len;
+                if needed
+                    .saturating_mul(pad_sym.len())
+                    .saturating_add(repr.len())
+                    > MAX_FORMATTED_COUNTER_BYTES
+                {
+                    return value.to_string();
+                }
                 let mut padded = pad_sym.repeat(needed);
                 padded.push_str(&repr);
                 repr = padded;
             }
         }
 
-        if use_negative {
+        let formatted = if use_negative {
             format!("{}{repr}{}", def.negative.0, def.negative.1)
         } else {
             repr
+        };
+        if formatted.len() > MAX_FORMATTED_COUNTER_BYTES {
+            value.to_string()
+        } else {
+            formatted
         }
     }
 }
@@ -406,6 +422,7 @@ fn encode_numeric(mut x: u32, symbols: &[String]) -> String {
 }
 
 fn encode_additive(value: u32, pairs: &[(i32, String)]) -> Option<String> {
+    const MAX_ADDITIVE_BYTES: usize = 512;
     if value == 0 {
         return pairs.iter().find(|(w, _)| *w == 0).map(|(_, s)| s.clone());
     }
@@ -418,6 +435,9 @@ fn encode_additive(value: u32, pairs: &[(i32, String)]) -> Option<String> {
         }
         let wi = i64::from(*w);
         while rem >= wi {
+            if out.len().saturating_add(sym.len()) > MAX_ADDITIVE_BYTES {
+                return None;
+            }
             out.push_str(sym);
             rem -= wi;
             steps += 1;
@@ -653,13 +673,30 @@ fn parse_system(raw: &str) -> Option<CounterSystem> {
     }
 }
 
+const MAX_COUNTER_SYMBOLS: usize = 256;
+const MAX_COUNTER_SYMBOL_BYTES: usize = 128;
+
+fn truncate_symbol_utf8(s: &str) -> String {
+    if s.len() <= MAX_COUNTER_SYMBOL_BYTES {
+        return s.to_owned();
+    }
+    let mut end = MAX_COUNTER_SYMBOL_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 fn parse_symbols_list(raw: &str) -> Vec<String> {
     let mut parser = Parser::new(raw);
     let mut out = Vec::new();
     while let Ok(tok) = parser.next() {
+        if out.len() >= MAX_COUNTER_SYMBOLS {
+            break;
+        }
         match tok {
-            Token::QuotedString(s) => out.push(s.to_string()),
-            Token::Ident(s) => out.push(s.to_string()),
+            Token::QuotedString(s) => out.push(truncate_symbol_utf8(s)),
+            Token::Ident(s) => out.push(truncate_symbol_utf8(s)),
             _ => {}
         }
     }
@@ -672,7 +709,7 @@ fn parse_single_symbol(raw: &str) -> Option<String> {
 
 fn parse_additive_symbols(raw: &str) -> Vec<(i32, String)> {
     let mut pairs = Vec::new();
-    for segment in raw.split(',') {
+    for segment in raw.split(',').take(MAX_COUNTER_SYMBOLS) {
         let mut parser = Parser::new(segment.trim());
         let mut weight: Option<i32> = None;
         let mut symbol: Option<String> = None;
@@ -685,8 +722,8 @@ fn parse_additive_symbols(raw: &str) -> Vec<(i32, String)> {
                         weight = Some(*n);
                     }
                 }
-                Token::QuotedString(s) => symbol = Some(s.to_string()),
-                Token::Ident(s) => symbol = Some(s.to_string()),
+                Token::QuotedString(s) => symbol = Some(truncate_symbol_utf8(s)),
+                Token::Ident(s) => symbol = Some(truncate_symbol_utf8(s)),
                 _ => {}
             }
         }
@@ -710,8 +747,8 @@ fn parse_pad(raw: &str) -> Option<(usize, String)> {
                     min_len = Some((*n as usize).min(32));
                 }
             }
-            Token::QuotedString(s) => sym = Some(s.to_string()),
-            Token::Ident(s) => sym = Some(s.to_string()),
+            Token::QuotedString(s) => sym = Some(truncate_symbol_utf8(s)),
+            Token::Ident(s) => sym = Some(truncate_symbol_utf8(s)),
             _ => {}
         }
     }

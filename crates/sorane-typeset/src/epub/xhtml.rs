@@ -45,7 +45,7 @@ impl ExtractedImagePool {
     }
 
     fn insert_data_uri(&mut self, uri: &str) -> Option<String> {
-        let rest = uri.strip_prefix("data:")?;
+        let rest = strip_ascii_prefix_ci(uri, "data:")?;
         let (header, payload) = rest.split_once(',')?;
         let mut parts = header.split(';');
         let raw_mime = parts.next()?.trim().to_ascii_lowercase();
@@ -65,28 +65,33 @@ impl ExtractedImagePool {
         let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
 
         let decoded = if is_base64 {
-            let clean: String = payload
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
             let max_b64 = (MAX_LOCAL_IMAGE_BYTES / 3 + 2) * 4;
-            if clean.len() > max_b64 {
+            if payload.len() > max_b64.saturating_add(max_b64 / 4).saturating_add(64) {
                 return None;
+            }
+            let mut clean = String::with_capacity(payload.len().min(max_b64));
+            for ch in payload.chars() {
+                if !ch.is_ascii_whitespace() {
+                    if clean.len() >= max_b64 {
+                        return None;
+                    }
+                    clean.push(ch);
+                }
             }
             base64::engine::general_purpose::STANDARD
                 .decode(&clean)
                 .ok()?
         } else if mime == "image/svg+xml" {
-            if payload.len() > MAX_LOCAL_IMAGE_BYTES {
+            if payload.len() > crate::svg_compat::MAX_SVG_BYTES.saturating_mul(3) {
                 return None;
             }
-            percent_decode_bytes(payload)
+            percent_decode_bytes_bounded(payload, crate::svg_compat::MAX_SVG_BYTES)?
         } else {
             return None;
         };
 
         let decoded = if mime == "image/svg+xml" {
-            crate::svg_compat::preprocess_svg_foreign_objects(&decoded).into_owned()
+            crate::svg_compat::sanitize_svg_for_epub(&decoded)?
         } else {
             decoded
         };
@@ -96,21 +101,38 @@ impl ExtractedImagePool {
         }
 
         let hash = fnv1a_64(&decoded);
-        let href = format!("images/img-{hash:016x}-{}.{ext}", decoded.len());
-        if !self.by_href.contains_key(&href) {
-            if self.total_bytes.saturating_add(decoded.len()) > MAX_TOTAL_LOCAL_IMAGE_BYTES {
-                return None;
+        let base_href = format!("images/img-{hash:016x}-{}.{ext}", decoded.len());
+        let mut href = base_href;
+        let mut collision_idx = 1usize;
+        loop {
+            if let Some(existing) = self.by_href.get(&href) {
+                if existing.bytes == decoded && existing.media_type == mime {
+                    break;
+                }
+                href = format!(
+                    "images/img-{hash:016x}-{}-c{collision_idx}.{ext}",
+                    decoded.len()
+                );
+                collision_idx += 1;
+                if collision_idx > 1024 {
+                    return None;
+                }
+            } else {
+                if self.total_bytes.saturating_add(decoded.len()) > MAX_TOTAL_LOCAL_IMAGE_BYTES {
+                    return None;
+                }
+                self.total_bytes += decoded.len();
+                self.by_href.insert(
+                    href.clone(),
+                    EpubAsset {
+                        href: href.clone(),
+                        media_type: mime.to_owned(),
+                        bytes: decoded,
+                        properties: Vec::new(),
+                    },
+                );
+                break;
             }
-            self.total_bytes += decoded.len();
-            self.by_href.insert(
-                href.clone(),
-                EpubAsset {
-                    href: href.clone(),
-                    media_type: mime.to_owned(),
-                    bytes: decoded,
-                    properties: Vec::new(),
-                },
-            );
         }
         Some(format!("../{href}"))
     }
@@ -250,7 +272,7 @@ impl SerializeCtx<'_> {
         match &node.kind {
             NodeKind::Text(t) => push_xml_escaped(t, out),
             NodeKind::Comment(c) => {
-                let sanitized = sanitize_xml_comment(c);
+                let sanitized = crate::svg_compat::sanitize_xml_comment_str(c);
                 out.push_str("<!--");
                 out.push_str(&sanitized);
                 out.push_str("-->");
@@ -273,8 +295,13 @@ impl SerializeCtx<'_> {
         depth: usize,
         parent_ns: NamespaceKind,
     ) {
-        // Strip executable scripts and inline `<style>` blocks (extracted into shared CSS).
-        if el.namespace == NamespaceKind::Html && matches!(el.tag.as_str(), "script" | "style") {
+        // Strip executable, active, and unsafe elements across all namespaces (HTML, SVG, MathML).
+        if is_forbidden_epub_element(el) {
+            return;
+        }
+
+        let tag_name = canonical_tag_name(el);
+        if !is_valid_xml_ncname(tag_name) {
             return;
         }
 
@@ -284,8 +311,6 @@ impl SerializeCtx<'_> {
         if el.namespace == NamespaceKind::MathMl || el.tag == "math" {
             self.has_mathml = true;
         }
-
-        let tag_name = canonical_tag_name(el);
         let is_void_html = el.namespace == NamespaceKind::Html && is_html_void_tag(&el.tag);
 
         // Assign or capture heading IDs for h1..h3 TOC generation.
@@ -331,14 +356,14 @@ impl SerializeCtx<'_> {
         out.push_str(tag_name);
 
         // Add XML namespaces when crossing into SVG or MathML subtrees.
-        let needs_svg_ns = el.namespace == NamespaceKind::Svg
-            && parent_ns != NamespaceKind::Svg
-            && el.attr("xmlns").is_none();
-        let needs_math_ns = el.namespace == NamespaceKind::MathMl
-            && parent_ns != NamespaceKind::MathMl
-            && el.attr("xmlns").is_none();
+        let needs_svg_ns = el.namespace == NamespaceKind::Svg && parent_ns != NamespaceKind::Svg;
+        let needs_math_ns =
+            el.namespace == NamespaceKind::MathMl && parent_ns != NamespaceKind::MathMl;
         if needs_svg_ns {
             out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+            if self.subtree_uses_xlink_href(id, 0) {
+                out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+            }
         } else if needs_math_ns {
             out.push_str(" xmlns=\"http://www.w3.org/1998/Math/MathML\"");
         }
@@ -360,62 +385,102 @@ impl SerializeCtx<'_> {
 
         for (raw_k, raw_v) in &el.attrs {
             let key = raw_k.trim();
-            if !is_valid_xml_attr_name(key) {
+            if !is_valid_epub_attr_name(key, el.namespace) {
                 continue;
             }
-            // Skip `xmlns` on HTML descendants to avoid invalid re-declarations.
-            if el.namespace == NamespaceKind::Html && key == "xmlns" {
+            let key_lower = key.to_ascii_lowercase();
+            // Strip event handlers (`on*`), `srcdoc`, `formaction`, and namespace overrides.
+            if key_lower.starts_with("on")
+                || key_lower == "xmlns"
+                || key_lower.starts_with("xmlns:")
+                || matches!(
+                    key_lower.as_str(),
+                    "srcdoc" | "formaction" | "xlink:actuate"
+                )
+            {
                 continue;
             }
             // Replace obsolete HTML4 `align` attributes on table elements with inline CSS.
-            if is_table_align_el && key.eq_ignore_ascii_case("align") {
+            if is_table_align_el && key_lower == "align" {
                 continue;
             }
             let dedup_key = if el.namespace == NamespaceKind::Html {
-                key.to_ascii_lowercase()
+                key_lower.clone()
             } else {
                 key.to_owned()
             };
             if !seen_attrs.insert(dedup_key) {
                 continue;
             }
-            if key.eq_ignore_ascii_case("epub:type") {
+            if key_lower == "epub:type" {
                 has_epub_type = true;
             }
-            if key.eq_ignore_ascii_case("role") {
+            if key_lower == "role" {
                 has_role = true;
             }
 
             let val_owned: String;
             let val: &str = if el.namespace == NamespaceKind::Html
                 && el.tag == "img"
-                && key.eq_ignore_ascii_case("src")
-                && raw_v.trim().starts_with("data:")
+                && key_lower == "src"
+                && strip_ascii_prefix_ci(raw_v.trim(), "data:").is_some()
             {
                 if let Some(rewritten) = self.images.insert_data_uri(raw_v.trim()) {
                     val_owned = rewritten;
                     &val_owned
                 } else {
-                    raw_v
+                    continue;
                 }
-            } else if el.namespace == NamespaceKind::Html
-                && el.tag == "a"
-                && key.eq_ignore_ascii_case("href")
+            } else if el.namespace == NamespaceKind::Svg
+                && matches!(key_lower.as_str(), "href" | "xlink:href")
             {
-                val_owned =
-                    rewrite_epub_href(raw_v.trim(), self.source_chapter_url, self.chapter_url_map);
-                &val_owned
-            } else if el.namespace == NamespaceKind::Html
-                && key.eq_ignore_ascii_case("style")
-                && let Some(decl) = migrated_align_css
-            {
-                merged_align_into_style = true;
-                val_owned = if raw_v.trim().is_empty() {
-                    decl.to_owned()
+                let trimmed = raw_v.trim();
+                if strip_ascii_prefix_ci(trimmed, "data:").is_some() {
+                    if let Some(rewritten) = self.images.insert_data_uri(trimmed) {
+                        val_owned = rewritten;
+                        &val_owned
+                    } else {
+                        continue;
+                    }
+                } else if is_safe_svg_epub_uri(trimmed) {
+                    trimmed
                 } else {
-                    format!("{decl}; {}", raw_v.trim())
-                };
-                &val_owned
+                    continue;
+                }
+            } else if matches!(
+                key_lower.as_str(),
+                "href" | "src" | "xlink:href" | "poster" | "action" | "data" | "cite" | "longdesc"
+            ) {
+                let trimmed = raw_v.trim();
+                if !is_safe_epub_uri(trimmed) {
+                    continue;
+                }
+                if el.namespace == NamespaceKind::Html && el.tag == "a" && key_lower == "href" {
+                    val_owned =
+                        rewrite_epub_href(trimmed, self.source_chapter_url, self.chapter_url_map);
+                    &val_owned
+                } else {
+                    trimmed
+                }
+            } else if key_lower == "style" {
+                let sanitized = super::css::sanitize_inline_style_for_epub(raw_v);
+                if el.namespace == NamespaceKind::Html
+                    && let Some(decl) = migrated_align_css
+                {
+                    merged_align_into_style = true;
+                    val_owned = if sanitized.is_empty() {
+                        decl.to_owned()
+                    } else {
+                        format!("{decl}; {sanitized}")
+                    };
+                    &val_owned
+                } else {
+                    if sanitized.is_empty() {
+                        continue;
+                    }
+                    val_owned = sanitized;
+                    &val_owned
+                }
             } else {
                 raw_v
             };
@@ -477,6 +542,138 @@ impl SerializeCtx<'_> {
 
         self.in_footnotes = prev_in_footnotes;
     }
+
+    fn subtree_uses_xlink_href(&self, id: NodeId, depth: usize) -> bool {
+        if depth >= 64 {
+            return false;
+        }
+        let node = self.dom.node(id);
+        if let NodeKind::Element(el) = &node.kind {
+            if is_forbidden_epub_element(el) {
+                return false;
+            }
+            if el.namespace == NamespaceKind::Svg
+                && el
+                    .attrs
+                    .iter()
+                    .any(|(k, _)| k.trim().eq_ignore_ascii_case("xlink:href"))
+            {
+                return true;
+            }
+        }
+        node.children
+            .iter()
+            .any(|&cid| self.subtree_uses_xlink_href(cid, depth + 1))
+    }
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn is_forbidden_epub_element(el: &ElementData) -> bool {
+    let tag = el.tag.to_ascii_lowercase();
+    if matches!(
+        tag.as_str(),
+        "script"
+            | "style"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "applet"
+            | "frame"
+            | "frameset"
+            | "base"
+            | "meta"
+            | "link"
+            | "form"
+            | "input"
+            | "button"
+            | "textarea"
+            | "select"
+            | "noscript"
+    ) {
+        return true;
+    }
+    if el.namespace == NamespaceKind::Svg
+        && matches!(
+            tag.as_str(),
+            "foreignobject"
+                | "handler"
+                | "animate"
+                | "animatemotion"
+                | "animatetransform"
+                | "animatecolor"
+                | "set"
+                | "feimage"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn is_valid_xml_ncname(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn is_valid_epub_attr_name(name: &str, ns: NamespaceKind) -> bool {
+    if name.contains(':') {
+        let lower = name.to_ascii_lowercase();
+        return matches!(lower.as_str(), "xml:lang" | "xml:space" | "epub:type")
+            || (ns == NamespaceKind::Svg && lower == "xlink:href");
+    }
+    is_valid_xml_ncname(name)
+}
+
+fn is_safe_epub_uri(raw: &str) -> bool {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.is_empty() || compact.starts_with('#') {
+        return true;
+    }
+    if compact.starts_with("//") {
+        return false;
+    }
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return true;
+    }
+    // Disallow any other URI scheme (javascript:, vbscript:, data:, file:, blob:, etc.).
+    let scheme_end = lower.find([':', '/', '?', '#']);
+    !matches!(scheme_end, Some(idx) if lower.as_bytes()[idx] == b':')
+}
+
+fn is_safe_svg_epub_uri(raw: &str) -> bool {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.is_empty() || compact.starts_with('#') {
+        return true;
+    }
+    if compact.starts_with("//") {
+        return false;
+    }
+    // Allow only internal fragment or relative package paths (no schemes).
+    !compact.contains(':')
 }
 
 fn is_footnote_ref_anchor(el: &ElementData) -> bool {
@@ -580,42 +777,10 @@ fn canonical_tag_name(el: &ElementData) -> &str {
     }
 }
 
-fn is_valid_xml_attr_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-}
-
-fn sanitize_xml_comment(raw: &str) -> String {
-    let filtered = strip_invalid_xml_chars(raw);
-    let mut out = filtered.replace("--", "- -");
-    while out.ends_with('-') {
-        out.pop();
-        out.push(' ');
-    }
-    out
-}
-
-fn strip_invalid_xml_chars(raw: &str) -> String {
-    raw.chars().filter(|&c| is_valid_xml_char(c)).collect()
-}
-
-fn is_valid_xml_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
-    )
-}
-
 /// Escape text or attribute values for strict XML 1.0 output, stripping disallowed control chars.
 pub(crate) fn push_xml_escaped(raw: &str, out: &mut String) {
     for ch in raw.chars() {
-        if !is_valid_xml_char(ch) {
+        if !crate::svg_compat::is_valid_xml_char(ch) {
             continue;
         }
         match ch {
@@ -683,11 +848,14 @@ fn resolve_relative_url(base_file: &str, rel_target: &str) -> String {
     parts.join("/")
 }
 
-fn percent_decode_bytes(raw: &str) -> Vec<u8> {
+fn percent_decode_bytes_bounded(raw: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() >= max_bytes {
+            return None;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
@@ -699,7 +867,7 @@ fn percent_decode_bytes(raw: &str) -> Vec<u8> {
         out.push(bytes[i]);
         i += 1;
     }
-    out
+    Some(out)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

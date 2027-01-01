@@ -87,7 +87,9 @@ def ink_boxes(path, pages, numbers=None):
             raise ValueError("invalid graymap")
         for _, x, _, _ in lines:
             # 24pt strip around each reference axis, within the 34pt pitch.
-            lo, hi = round(2*x)-24, round(2*x)+24
+            lo, hi = max(0, round(2*x)-24), min(width, round(2*x)+24)
+            if hi <= lo:
+                raise ValueError(f"axis out of page bounds on page {number} at {x}pt")
             rows = [y for y in range(height) if min(pixels[y*width+lo:y*width+hi]) < 160]
             if not rows:
                 raise ValueError(f"no ink on page {number} at {x}pt")

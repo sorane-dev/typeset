@@ -144,7 +144,12 @@ impl MathKernTable {
         }
         for (i, &h) in self.correction_heights_em.iter().enumerate() {
             if correction_height_em < h {
-                return self.kern_values_em[i];
+                return self
+                    .kern_values_em
+                    .get(i)
+                    .copied()
+                    .or_else(|| self.kern_values_em.last().copied())
+                    .unwrap_or(0.0);
             }
         }
         *self.kern_values_em.last().unwrap_or(&0.0)
@@ -198,7 +203,7 @@ pub struct OpenTypeMathTable {
 impl OpenTypeMathTable {
     /// Parse a raw OpenType `MATH` v1.0 table buffer using the font's `units_per_em`.
     pub fn parse(data: &[u8], units_per_em: f32) -> Option<Self> {
-        if units_per_em <= 0.0 || data.len() < 10 {
+        if !units_per_em.is_finite() || units_per_em <= 0.0 || data.len() < 10 {
             return None;
         }
         let major = read_u16(data, 0)?;
@@ -341,6 +346,7 @@ impl ResolvedMathMetrics {
         display_style: bool,
         cramped: bool,
     ) -> Self {
+        let fs = if fs.is_finite() { fs.max(1.0) } else { 10.5 };
         let default_rule = (fs * 0.055).clamp(0.45, 1.1);
         let default_gap = if display_style { fs * 0.22 } else { fs * 0.14 };
         let Some(tbl) = table else {
@@ -374,10 +380,11 @@ impl ResolvedMathMetrics {
 
         let c = &tbl.constants;
         let em = |val: f32, fallback: f32, lo: f32, hi: f32| -> f32 {
-            if val > 0.0 {
+            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            if val.is_finite() && val > 0.0 {
                 (val * fs).clamp(lo, hi)
             } else {
-                fallback
+                fallback.clamp(lo, hi)
             }
         };
 
@@ -498,7 +505,9 @@ impl ResolvedMathMetrics {
             sup_shift_up_pt: sup_shift,
             sub_shift_down_pt: em(c.subscript_shift_down_em, fs * 0.24, fs * 0.12, fs * 0.9),
             sub_sup_gap_min_pt: em(c.sub_superscript_gap_min_em, fs * 0.14, fs * 0.06, fs * 0.5),
-            space_after_script_pt: if c.space_after_script_em >= 0.0 {
+            space_after_script_pt: if c.space_after_script_em.is_finite()
+                && c.space_after_script_em >= 0.0
+            {
                 (c.space_after_script_em * fs).clamp(0.0, fs * 0.25)
             } else {
                 fs * 0.03
@@ -588,7 +597,9 @@ fn parse_constants(data: &[u8], base: usize, upem: f32) -> Option<MathConstantsT
 
 const MAX_MATH_COVERAGE_GLYPHS: usize = 4096;
 const MAX_MATH_KERN_HEIGHTS: usize = 256;
+const MAX_TOTAL_MATH_KERN_ENTRIES: usize = 8192;
 const MAX_MATH_VARIANTS_PER_GLYPH: usize = 256;
+const MAX_TOTAL_MATH_VARIANTS: usize = 8192;
 
 fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
     let Some(format) = read_u16(data, off) else {
@@ -617,6 +628,8 @@ fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
             let n_ranges = usize::from(range_count)
                 .min(avail_ranges)
                 .min(MAX_MATH_COVERAGE_GLYPHS);
+            let mut prev_end: Option<u16> = None;
+            let mut next_cov = 0usize;
             for i in 0..n_ranges {
                 let rec = off + 4 + i * 6;
                 let (Some(start), Some(end), Some(start_cov)) = (
@@ -629,8 +642,11 @@ fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
                 if end < start {
                     continue;
                 }
+                if prev_end.is_some_and(|pe| start <= pe) {
+                    continue;
+                }
                 let base_idx = usize::from(start_cov);
-                if base_idx >= MAX_MATH_COVERAGE_GLYPHS {
+                if base_idx < next_cov || base_idx >= MAX_MATH_COVERAGE_GLYPHS {
                     continue;
                 }
                 let span = (usize::from(end - start) + 1).min(MAX_MATH_COVERAGE_GLYPHS - base_idx);
@@ -639,6 +655,11 @@ fn parse_coverage_glyphs(data: &[u8], off: usize) -> Vec<u16> {
                 }
                 for d in 0..span {
                     out[base_idx + d] = start.saturating_add(d as u16);
+                }
+                prev_end = Some(end);
+                next_cov = base_idx + span;
+                if next_cov >= MAX_MATH_COVERAGE_GLYPHS {
+                    break;
                 }
             }
         }
@@ -707,14 +728,24 @@ fn parse_math_kern_info(data: &[u8], table_off: usize, upem: f32) -> HashMap<u16
     let lim = usize::from(count)
         .min(glyphs.len())
         .min(MAX_MATH_COVERAGE_GLYPHS);
+    let mut remaining_entries = MAX_TOTAL_MATH_KERN_ENTRIES;
     for (i, &gid) in glyphs.iter().take(lim).enumerate() {
+        if remaining_entries == 0 {
+            break;
+        }
         let rec_off = table_off + 4 + i * 8;
-        let read_corner = |delta: usize| -> Option<MathKernTable> {
+        let mut read_corner = |delta: usize| -> Option<MathKernTable> {
             let rel = read_u16(data, rec_off + delta)? as usize;
-            if rel == 0 {
+            if rel == 0 || remaining_entries == 0 {
                 return None;
             }
-            parse_math_kern_table(data, table_off + rel, upem)
+            let tbl = parse_math_kern_table(data, table_off + rel, upem)?;
+            let cost = tbl.kern_values_em.len();
+            if cost > remaining_entries {
+                return None;
+            }
+            remaining_entries -= cost;
+            Some(tbl)
         };
         let entry = MathGlyphKern {
             top_right: read_corner(0),
@@ -770,14 +801,18 @@ fn parse_variants(data: &[u8], base: usize, upem: f32) -> Option<(f32, VariantsM
     let v_cnt = read_u16(data, base + 6)? as usize;
     let h_cnt = read_u16(data, base + 8)? as usize;
 
-    let read_axis = |cov_rel: usize, count: usize, offs_start: usize| -> VariantsMap {
+    let mut remaining_variants = MAX_TOTAL_MATH_VARIANTS;
+    let mut read_axis = |cov_rel: usize, count: usize, offs_start: usize| -> VariantsMap {
         let mut map = HashMap::new();
-        if cov_rel == 0 || count == 0 {
+        if cov_rel == 0 || count == 0 || remaining_variants == 0 {
             return map;
         }
         let glyphs = parse_coverage_glyphs(data, base + cov_rel);
         let lim = count.min(glyphs.len()).min(MAX_MATH_COVERAGE_GLYPHS);
         for (i, &gid) in glyphs.iter().take(lim).enumerate() {
+            if remaining_variants == 0 {
+                break;
+            }
             let Some(constr_rel) = read_u16(data, offs_start + i * 2) else {
                 continue;
             };
@@ -791,7 +826,8 @@ fn parse_variants(data: &[u8], base: usize, upem: f32) -> Option<(f32, VariantsM
             let avail_vars = data.len().saturating_sub(c_off + 4) / 4;
             let n_vars = usize::from(var_count)
                 .min(avail_vars)
-                .min(MAX_MATH_VARIANTS_PER_GLYPH);
+                .min(MAX_MATH_VARIANTS_PER_GLYPH)
+                .min(remaining_variants);
             let mut vars = Vec::with_capacity(n_vars);
             for v in 0..n_vars {
                 let rec = c_off + 4 + v * 4;
@@ -803,6 +839,7 @@ fn parse_variants(data: &[u8], base: usize, upem: f32) -> Option<(f32, VariantsM
                 }
             }
             if !vars.is_empty() {
+                remaining_variants = remaining_variants.saturating_sub(vars.len());
                 map.insert(gid, vars);
             }
         }

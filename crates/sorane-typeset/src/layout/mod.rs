@@ -595,6 +595,7 @@ const MAX_PAGES: usize = 10_000;
 struct Paginator<'a> {
     doc: &'a TypesetDocument,
     tree: &'a LogicalBoxTree,
+    next_visible_sibling: Vec<Option<BoxId>>,
     masters: &'a PageMasterSet,
     fonts: &'a FontBundle,
     counter_styles: CounterStyleRegistry,
@@ -727,9 +728,28 @@ impl<'a> Paginator<'a> {
                 crate::style::LineSnap::None
             }
         });
+        let mut next_visible_sibling = vec![None; doc.box_tree.boxes.len()];
+        for parent in &doc.box_tree.boxes {
+            let mut next_vis: Option<BoxId> = None;
+            for &cid in parent.children.iter().rev() {
+                if let Some(slot) = next_visible_sibling.get_mut(cid.0) {
+                    *slot = next_vis;
+                }
+                let c = doc.box_tree.get(cid);
+                let visible = match &c.kind {
+                    BoxKind::Text(t) => !t.trim().is_empty(),
+                    BoxKind::Footnote | BoxKind::Sidenote => false,
+                    _ => true,
+                };
+                if visible {
+                    next_vis = Some(cid);
+                }
+            }
+        }
         Self {
             doc,
             tree: &doc.box_tree,
+            next_visible_sibling,
             masters: &doc.page_masters,
             fonts,
             counter_styles,
@@ -3930,8 +3950,11 @@ impl<'a> Paginator<'a> {
                     .max_inline_size
                     .and_then(|m| m.to_pt(fs, 12.0, Some(cb_w)))
             })
-            .unwrap_or_else(|| (cb_w * 0.45).clamp(48.0, cb_w))
-            .clamp(16.0, cb_w);
+            .unwrap_or_else(|| {
+                let max_w = cb_w.max(0.0);
+                (max_w * 0.45).clamp(48.0_f32.min(max_w), max_w)
+            })
+            .clamp(16.0_f32.min(cb_w.max(0.0)), cb_w.max(0.0));
 
         let inset_h = match (top_inset, bottom_inset) {
             (Some(t), Some(bt)) => Some((cb_h - t - bt).max(12.0)),

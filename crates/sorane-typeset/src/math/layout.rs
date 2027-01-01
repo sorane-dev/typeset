@@ -2,10 +2,16 @@
 
 //! 2D Presentation MathML box layout engine with OpenType `MATH` table support.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::{
     font::{FontBundle, FontId},
     inline::PaintColor,
 };
+
+const MAX_MATHML_LAYOUT_DEPTH: usize = 128;
+const MAX_DISPLAY_BREAK_EXACT_CHUNKS: usize = 512;
 
 use super::{
     MathAttrs, MathBox, MathEnv, MathNode, MathPathCmd, MathPrimitive,
@@ -21,9 +27,9 @@ use super::{
 fn active_math_table(
     env: &MathEnv,
     fonts: &FontBundle,
-) -> (Option<FontId>, Option<OpenTypeMathTable>) {
+) -> (Option<FontId>, Option<Arc<OpenTypeMathTable>>) {
     let fid = fonts.preferred_math_font_id(env.font_family.as_deref());
-    let table = fid.and_then(|id| OpenTypeMathTable::from_font(fonts, id));
+    let table = fid.and_then(|id| fonts.cached_math_table(id));
     (fid, table)
 }
 
@@ -32,12 +38,12 @@ fn resolved_metrics(
     fonts: &FontBundle,
 ) -> (
     Option<FontId>,
-    Option<OpenTypeMathTable>,
+    Option<Arc<OpenTypeMathTable>>,
     ResolvedMathMetrics,
 ) {
     let (fid, table) = active_math_table(env, fonts);
     let metrics = ResolvedMathMetrics::resolve(
-        table.as_ref(),
+        table.as_deref(),
         env.eff_font_size(),
         env.display_style,
         env.cramped,
@@ -183,6 +189,9 @@ fn script_math_kern_pt(
         (Some(k), None) | (None, Some(k)) => k,
         (None, None) => return 0.0,
     };
+    if !base.width_pt.is_finite() || base.width_pt <= 0.0 || !raw.is_finite() {
+        return 0.0;
+    }
     let clamp_min = -(base.width_pt * 0.45);
     let clamp_max = base.width_pt * 0.5;
     raw.clamp(clamp_min, clamp_max)
@@ -217,13 +226,17 @@ fn base_top_accent_x_pt(
 
 /// Lay out a parsed [`MathNode`] tree into a positioned 2D [`MathBox`].
 pub fn layout_math(node: &MathNode, env: &MathEnv, fonts: &FontBundle) -> MathBox {
-    if fonts.is_empty() {
+    layout_math_depth(node, env, fonts, 0)
+}
+
+fn layout_math_depth(node: &MathNode, env: &MathEnv, fonts: &FontBundle, depth: usize) -> MathBox {
+    if fonts.is_empty() || depth > MAX_MATHML_LAYOUT_DEPTH {
         return MathBox::empty();
     }
     let eff_env = node
         .attrs()
         .map_or_else(|| env.clone(), |a| env.apply_attrs(a));
-    let mut b = layout_node_inner(node, &eff_env, fonts);
+    let mut b = layout_node_inner(node, &eff_env, fonts, depth);
     if let Some(ref bg) = eff_env.background
         && b.width_pt > 0.0
         && (b.ascent_pt > 0.0 || b.descent_pt > 0.0)
@@ -263,18 +276,25 @@ pub fn layout_math_display(
         .map_or_else(|| env.clone(), |a| env.apply_attrs(a));
 
     // Unwrap `<math>` / single-child `<mrow>` / `<mstyle>` wrappers to detect `<mtable>`.
-    if let Some((tbl_attrs, tbl_rows, tbl_env)) = unwrap_top_level_table(node, &eff_env) {
-        return layout_table_with_width(tbl_attrs, tbl_rows, Some(max_width_pt), &tbl_env, fonts);
+    if let Some((tbl_attrs, tbl_rows, tbl_env)) = unwrap_top_level_table(node, &eff_env, 0) {
+        return layout_table_with_width(
+            tbl_attrs,
+            tbl_rows,
+            Some(max_width_pt),
+            &tbl_env,
+            fonts,
+            1,
+        );
     }
 
-    let single = layout_math(node, env, fonts);
-    let has_forced_break = unwrap_top_level_row(node, &eff_env)
+    let single = layout_math_depth(node, env, fonts, 0);
+    let has_forced_break = unwrap_top_level_row(node, &eff_env, 0)
         .is_some_and(|(children, _)| children.iter().any(is_forced_linebreak_node));
     if !has_forced_break && single.width_pt <= max_width_pt + 0.01 {
         return single;
     }
 
-    if let Some((children, row_env)) = unwrap_top_level_row(node, &eff_env)
+    if let Some((children, row_env)) = unwrap_top_level_row(node, &eff_env, 0)
         && let Some(multi) =
             try_break_display_math_row(children, &row_env, max_width_pt.max(48.0), fonts)
     {
@@ -286,7 +306,11 @@ pub fn layout_math_display(
 fn unwrap_top_level_table<'a>(
     node: &'a MathNode,
     env: &MathEnv,
+    depth: usize,
 ) -> Option<(&'a MathAttrs, &'a [MathNode], MathEnv)> {
+    if depth > MAX_MATHML_LAYOUT_DEPTH {
+        return None;
+    }
     match node {
         MathNode::Mtable { attrs, rows } => Some((attrs, rows.as_slice(), env.apply_attrs(attrs))),
         MathNode::Math { attrs, children }
@@ -294,7 +318,7 @@ fn unwrap_top_level_table<'a>(
         | MathNode::Style { attrs, children }
             if children.len() == 1 =>
         {
-            unwrap_top_level_table(&children[0], &env.apply_attrs(attrs))
+            unwrap_top_level_table(&children[0], &env.apply_attrs(attrs), depth + 1)
         }
         _ => None,
     }
@@ -303,7 +327,11 @@ fn unwrap_top_level_table<'a>(
 fn unwrap_top_level_row<'a>(
     node: &'a MathNode,
     env: &MathEnv,
+    depth: usize,
 ) -> Option<(&'a [MathNode], MathEnv)> {
+    if depth > MAX_MATHML_LAYOUT_DEPTH {
+        return None;
+    }
     match node {
         MathNode::Math { attrs, children }
         | MathNode::Row { attrs, children }
@@ -312,7 +340,7 @@ fn unwrap_top_level_row<'a>(
             if children.len() == 1
                 && matches!(children[0], MathNode::Row { .. } | MathNode::Style { .. })
             {
-                unwrap_top_level_row(&children[0], &next_env)
+                unwrap_top_level_row(&children[0], &next_env, depth + 1)
             } else {
                 Some((children.as_slice(), next_env))
             }
@@ -400,27 +428,89 @@ fn try_break_display_math_row(
     // Greedily pack contiguous chunks into lines within `max_width_pt`.
     let mut line_slices: Vec<(usize, usize)> = Vec::new();
     let mut line_start_chunk = 0usize;
-    while line_start_chunk < chunks.len() {
-        let is_cont = !line_slices.is_empty();
-        let avail = (max_width_pt - if is_cont { indent_pt } else { 0.0 }).max(32.0);
-        let slice_start = chunks[line_start_chunk].0;
-        let mut best_end_chunk = line_start_chunk;
-        let mut c = line_start_chunk + 1;
-        while c < chunks.len() {
-            if chunks[c].2 {
-                break;
+    if chunks.len() > MAX_DISPLAY_BREAK_EXACT_CHUNKS {
+        // Linear-time packing for huge display expressions to avoid quadratic row re-layout.
+        let chunk_widths: Vec<f32> = chunks
+            .iter()
+            .map(|&(s, e, _)| layout_row_depth(&children[s..e], env, fonts, 1).width_pt)
+            .collect();
+        while line_start_chunk < chunks.len() {
+            let is_cont = !line_slices.is_empty();
+            let avail = (max_width_pt - if is_cont { indent_pt } else { 0.0 }).max(32.0);
+            let slice_start = chunks[line_start_chunk].0;
+            let mut best_end_chunk = line_start_chunk;
+            let mut acc_w = chunk_widths[line_start_chunk];
+            let mut c = line_start_chunk + 1;
+            while c < chunks.len() && !chunks[c].2 {
+                if acc_w + chunk_widths[c] <= avail + 0.01 {
+                    acc_w += chunk_widths[c];
+                    best_end_chunk = c;
+                    c += 1;
+                } else {
+                    break;
+                }
             }
-            let cand_end = chunks[c].1;
-            let cand_box = layout_row(&children[slice_start..cand_end], env, fonts);
-            if cand_box.width_pt <= avail + 0.01 {
-                best_end_chunk = c;
-                c += 1;
-            } else {
-                break;
-            }
+            line_slices.push((slice_start, chunks[best_end_chunk].1));
+            line_start_chunk = best_end_chunk + 1;
         }
-        line_slices.push((slice_start, chunks[best_end_chunk].1));
-        line_start_chunk = best_end_chunk + 1;
+    } else {
+        while line_start_chunk < chunks.len() {
+            let is_cont = !line_slices.is_empty();
+            let avail = (max_width_pt - if is_cont { indent_pt } else { 0.0 }).max(32.0);
+            let slice_start = chunks[line_start_chunk].0;
+            let mut run_end = line_start_chunk + 1;
+            while run_end < chunks.len() && !chunks[run_end].2 {
+                run_end += 1;
+            }
+            let max_c = run_end - 1;
+            let mut lo = line_start_chunk;
+            if max_c > lo {
+                // Galloping + binary search preserves exact greedy breaks in O(L log L).
+                let mut step = 1usize;
+                let mut hi = max_c;
+                let mut overflowed = false;
+                while lo + step <= max_c {
+                    let probe = lo + step;
+                    let w =
+                        layout_row_depth(&children[slice_start..chunks[probe].1], env, fonts, 1)
+                            .width_pt;
+                    if w <= avail + 0.01 {
+                        lo = probe;
+                        step = step.saturating_mul(2);
+                    } else {
+                        hi = probe;
+                        overflowed = true;
+                        break;
+                    }
+                }
+                if !overflowed && lo < max_c {
+                    let w =
+                        layout_row_depth(&children[slice_start..chunks[max_c].1], env, fonts, 1)
+                            .width_pt;
+                    if w <= avail + 0.01 {
+                        lo = max_c;
+                    } else {
+                        hi = max_c;
+                        overflowed = true;
+                    }
+                }
+                if overflowed {
+                    while lo + 1 < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let w =
+                            layout_row_depth(&children[slice_start..chunks[mid].1], env, fonts, 1)
+                                .width_pt;
+                        if w <= avail + 0.01 {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+            }
+            line_slices.push((slice_start, chunks[lo].1));
+            line_start_chunk = lo + 1;
+        }
     }
     if line_slices.len() < 2 {
         return None;
@@ -428,7 +518,7 @@ fn try_break_display_math_row(
 
     let line_boxes: Vec<MathBox> = line_slices
         .into_iter()
-        .map(|(s, e)| layout_row(&children[s..e], env, fonts))
+        .map(|(s, e)| layout_row_depth(&children[s..e], env, fonts, 1))
         .collect();
     let row_gap = fs * 0.45;
     let total_h: f32 = line_boxes
@@ -452,21 +542,28 @@ fn try_break_display_math_row(
     Some(out)
 }
 
-fn layout_node_inner(node: &MathNode, env: &MathEnv, fonts: &FontBundle) -> MathBox {
+fn layout_node_inner(node: &MathNode, env: &MathEnv, fonts: &FontBundle, depth: usize) -> MathBox {
+    if depth > MAX_MATHML_LAYOUT_DEPTH {
+        return MathBox::empty();
+    }
     match node {
         MathNode::NoneSlot => MathBox::empty(),
         MathNode::Math { children, .. }
         | MathNode::Row { children, .. }
         | MathNode::Style { children, .. }
-        | MathNode::Padded { children, .. } => layout_row(children, env, fonts),
+        | MathNode::Padded { children, .. } => layout_row_depth(children, env, fonts, depth + 1),
         MathNode::Phantom { children, .. } => {
-            let mut b = layout_row(children, env, fonts);
+            let mut b = layout_row_depth(children, env, fonts, depth + 1);
             b.primitives.clear();
             b
         }
-        MathNode::Error { children, .. } => layout_error(children, env, fonts),
-        MathNode::Enclose { attrs, children } => layout_enclose(attrs, children, env, fonts),
-        MathNode::Mfenced { attrs, children } => layout_mfenced(attrs, children, env, fonts),
+        MathNode::Error { children, .. } => layout_error(children, env, fonts, depth + 1),
+        MathNode::Enclose { attrs, children } => {
+            layout_enclose(attrs, children, env, fonts, depth + 1)
+        }
+        MathNode::Mfenced { attrs, children } => {
+            layout_mfenced(attrs, children, env, fonts, depth + 1)
+        }
         MathNode::Mi { text, .. } => layout_mi(text, env, fonts),
         MathNode::Mn { text, .. } => layout_token(text, false, false, false, true, env, fonts),
         MathNode::Mtext { text, .. } => layout_token(text, false, false, false, false, env, fonts),
@@ -476,43 +573,45 @@ fn layout_node_inner(node: &MathNode, env: &MathEnv, fonts: &FontBundle) -> Math
         }
         MathNode::Mo { attrs, text } => layout_standalone_mo(attrs, text, env, fonts),
         MathNode::Mspace { attrs } => layout_mspace(attrs, env),
-        MathNode::Mfrac { attrs, num, den } => layout_frac(attrs, num, den, env, fonts),
-        MathNode::Msup { base, sup, .. } => layout_sup(base, sup, env, fonts),
-        MathNode::Msub { base, sub, .. } => layout_sub(base, sub, env, fonts),
-        MathNode::Msubsup { base, sub, sup, .. } => layout_subsup(base, sub, sup, env, fonts),
+        MathNode::Mfrac { attrs, num, den } => layout_frac(attrs, num, den, env, fonts, depth + 1),
+        MathNode::Msup { base, sup, .. } => layout_sup(base, sup, env, fonts, depth + 1),
+        MathNode::Msub { base, sub, .. } => layout_sub(base, sub, env, fonts, depth + 1),
+        MathNode::Msubsup { base, sub, sup, .. } => {
+            layout_subsup(base, sub, sup, env, fonts, depth + 1)
+        }
         MathNode::Mmultiscripts {
             base, post, pre, ..
-        } => layout_multiscripts(base, post, pre, env, fonts),
+        } => layout_multiscripts(base, post, pre, env, fonts, depth + 1),
         MathNode::Msqrt { children, .. } => {
-            let rad = layout_row(children, &with_cramped(env, true), fonts);
+            let rad = layout_row_depth(children, &with_cramped(env, true), fonts, depth + 1);
             let (_, _, metrics) = resolved_metrics(env, fonts);
             layout_radical(rad, None, env, &metrics)
         }
         MathNode::Mroot { base, index, .. } => {
-            let rad = layout_math(base, &with_cramped(env, true), fonts);
+            let rad = layout_math_depth(base, &with_cramped(env, true), fonts, depth + 1);
             let mut idx_env = env.clone();
             idx_env.script_level = 2;
             idx_env.display_style = false;
             idx_env.cramped = false;
-            let idx = layout_math(index, &idx_env, fonts);
+            let idx = layout_math_depth(index, &idx_env, fonts, depth + 1);
             let (_, _, metrics) = resolved_metrics(env, fonts);
             layout_radical(rad, Some(idx), env, &metrics)
         }
         MathNode::Munder { attrs, base, under } => {
-            layout_under_over(attrs, base, Some(under), None, env, fonts)
+            layout_under_over(attrs, base, Some(under), None, env, fonts, depth + 1)
         }
         MathNode::Mover { attrs, base, over } => {
-            layout_under_over(attrs, base, None, Some(over), env, fonts)
+            layout_under_over(attrs, base, None, Some(over), env, fonts, depth + 1)
         }
         MathNode::Munderover {
             attrs,
             base,
             under,
             over,
-        } => layout_under_over(attrs, base, Some(under), Some(over), env, fonts),
-        MathNode::Mtable { attrs, rows } => layout_table(attrs, rows, env, fonts),
-        MathNode::Mtr { cells, .. } => layout_row(cells, env, fonts),
-        MathNode::Mtd { children, .. } => layout_row(children, env, fonts),
+        } => layout_under_over(attrs, base, Some(under), Some(over), env, fonts, depth + 1),
+        MathNode::Mtable { attrs, rows } => layout_table(attrs, rows, env, fonts, depth + 1),
+        MathNode::Mtr { cells, .. } => layout_row_depth(cells, env, fonts, depth + 1),
+        MathNode::Mtd { children, .. } => layout_row_depth(children, env, fonts, depth + 1),
     }
 }
 
@@ -673,7 +772,7 @@ fn layout_op_glyph(op_text: &str, class: OpClass, env: &MathEnv, fonts: &FontBun
             &env.color,
             fonts,
             math_fid,
-            math_tbl.as_ref(),
+            math_tbl.as_deref(),
             true,
         )
     {
@@ -731,14 +830,38 @@ fn layout_standalone_mo(
     out
 }
 
-fn layout_row(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathBox {
-    if children.is_empty() {
+enum RowChild<'a> {
+    Node(&'a MathNode),
+    SyntheticMo(&'a str),
+    SyntheticChar(char),
+}
+
+fn layout_row_depth(
+    children: &[MathNode],
+    env: &MathEnv,
+    fonts: &FontBundle,
+    depth: usize,
+) -> MathBox {
+    if children.is_empty() || depth > MAX_MATHML_LAYOUT_DEPTH {
+        return MathBox::empty();
+    }
+    let borrowed: Vec<RowChild<'_>> = children.iter().map(RowChild::Node).collect();
+    layout_row_items(&borrowed, env, fonts, depth)
+}
+
+fn layout_row_items(
+    children: &[RowChild<'_>],
+    env: &MathEnv,
+    fonts: &FontBundle,
+    depth: usize,
+) -> MathBox {
+    if children.is_empty() || depth > MAX_MATHML_LAYOUT_DEPTH {
         return MathBox::empty();
     }
     let fs = env.eff_font_size();
     let axis = env.axis_pt();
 
-    enum RowItem {
+    enum RowItem<'a> {
         Placed {
             b: MathBox,
             lspace: f32,
@@ -746,62 +869,68 @@ fn layout_row(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathB
         },
         Fence {
             op: String,
-            attrs: MathAttrs,
+            attrs: Option<&'a MathAttrs>,
             lspace: f32,
             rspace: f32,
             env: MathEnv,
         },
     }
 
+    let empty_attrs = MathAttrs::default();
     let mut items = Vec::with_capacity(children.len());
     let mut prev_is_prefix_ctx = true;
     let mut row_asc = 0.0_f32;
     let mut row_desc = 0.0_f32;
+    let mut char_buf = [0u8; 4];
 
     for child in children {
-        match child {
-            MathNode::Mo { attrs, text } => {
-                let op_env = env.apply_attrs(attrs);
-                let op_text = normalize_op_text(text, fonts);
-                if op_text.is_empty() {
-                    continue;
-                }
-                let class = classify_op(&op_text, attrs);
-                let is_prefix = attrs
-                    .get("form")
-                    .map(|v| v.trim().eq_ignore_ascii_case("prefix"))
-                    .unwrap_or(prev_is_prefix_ctx);
-                let (lspace, rspace) = op_spacing(class, is_prefix, attrs, op_env.eff_font_size());
-                let stretchy = attrs
-                    .get("stretchy")
-                    .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
-                if stretchy && is_stretchy_fence_str(&op_text) {
-                    items.push(RowItem::Fence {
-                        op: op_text,
-                        attrs: attrs.clone(),
-                        lspace,
-                        rspace,
-                        env: op_env,
-                    });
-                } else {
-                    let b = layout_op_glyph(&op_text, class, &op_env, fonts);
-                    row_asc = row_asc.max(b.ascent_pt);
-                    row_desc = row_desc.max(b.descent_pt);
-                    items.push(RowItem::Placed { b, lspace, rspace });
-                }
-                prev_is_prefix_ctx = is_prefix_context(Some(class));
+        let mo_parts: Option<(Option<&MathAttrs>, &str)> = match *child {
+            RowChild::Node(MathNode::Mo { attrs, text }) => Some((Some(attrs), text.as_str())),
+            RowChild::SyntheticMo(text) => Some((None, text)),
+            RowChild::SyntheticChar(ch) => Some((None, ch.encode_utf8(&mut char_buf))),
+            RowChild::Node(_) => None,
+        };
+        if let Some((attrs_opt, raw_text)) = mo_parts {
+            let attrs = attrs_opt.unwrap_or(&empty_attrs);
+            let op_env = attrs_opt.map_or_else(|| env.clone(), |a| env.apply_attrs(a));
+            let op_text = normalize_op_text(raw_text, fonts);
+            if op_text.is_empty() {
+                continue;
             }
-            _ => {
-                let b = layout_math(child, env, fonts);
+            let class = classify_op(&op_text, attrs);
+            let is_prefix = attrs
+                .get("form")
+                .map(|v| v.trim().eq_ignore_ascii_case("prefix"))
+                .unwrap_or(prev_is_prefix_ctx);
+            let (lspace, rspace) = op_spacing(class, is_prefix, attrs, op_env.eff_font_size());
+            let stretchy = attrs
+                .get("stretchy")
+                .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
+            if stretchy && is_stretchy_fence_str(&op_text) {
+                items.push(RowItem::Fence {
+                    op: op_text,
+                    attrs: attrs_opt,
+                    lspace,
+                    rspace,
+                    env: op_env,
+                });
+            } else {
+                let b = layout_op_glyph(&op_text, class, &op_env, fonts);
                 row_asc = row_asc.max(b.ascent_pt);
                 row_desc = row_desc.max(b.descent_pt);
-                items.push(RowItem::Placed {
-                    b,
-                    lspace: 0.0,
-                    rspace: 0.0,
-                });
-                prev_is_prefix_ctx = false;
+                items.push(RowItem::Placed { b, lspace, rspace });
             }
+            prev_is_prefix_ctx = is_prefix_context(Some(class));
+        } else if let RowChild::Node(node) = *child {
+            let b = layout_math_depth(node, env, fonts, depth);
+            row_asc = row_asc.max(b.ascent_pt);
+            row_desc = row_desc.max(b.descent_pt);
+            items.push(RowItem::Placed {
+                b,
+                lspace: 0.0,
+                rspace: 0.0,
+            });
+            prev_is_prefix_ctx = false;
         }
     }
 
@@ -817,11 +946,12 @@ fn layout_row(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathB
             }
             RowItem::Fence {
                 op,
-                attrs,
+                attrs: attrs_opt,
                 lspace,
                 rspace,
                 env: op_env,
             } => {
+                let attrs = attrs_opt.unwrap_or(&empty_attrs);
                 cur_x += lspace;
                 let symmetric = attrs
                     .get("symmetric")
@@ -858,7 +988,7 @@ fn layout_row(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathB
                         &op_env.color,
                         fonts,
                         math_fid,
-                        math_tbl.as_ref(),
+                        math_tbl.as_deref(),
                         false,
                     )
                     .unwrap_or_else(|| {
@@ -871,7 +1001,7 @@ fn layout_row(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathB
                         )
                     })
                 } else {
-                    layout_op_glyph(&op, classify_op(&op, &attrs), &op_env, fonts)
+                    layout_op_glyph(&op, classify_op(&op, attrs), &op_env, fonts)
                 };
                 let w = fence_box.width_pt;
                 out.place(fence_box, cur_x, 0.0);
@@ -879,7 +1009,7 @@ fn layout_row(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathB
             }
         }
     }
-    out.width_pt = cur_x;
+    out.width_pt = cur_x.max(0.0);
     out
 }
 
@@ -888,7 +1018,11 @@ fn layout_mfenced(
     children: &[MathNode],
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
+    if depth > MAX_MATHML_LAYOUT_DEPTH {
+        return MathBox::empty();
+    }
     let open = attrs.get("open").unwrap_or("(");
     let close = attrs.get("close").unwrap_or(")");
     let seps: Vec<char> = attrs
@@ -897,30 +1031,21 @@ fn layout_mfenced(
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    let mut seq = Vec::new();
+    let mut seq = Vec::with_capacity(children.len().saturating_mul(2).saturating_add(2));
     if !open.is_empty() {
-        seq.push(MathNode::Mo {
-            attrs: MathAttrs::default(),
-            text: open.to_owned(),
-        });
+        seq.push(RowChild::SyntheticMo(open));
     }
     for (i, ch) in children.iter().enumerate() {
         if i > 0 && !seps.is_empty() {
             let sep = seps[(i - 1).min(seps.len() - 1)];
-            seq.push(MathNode::Mo {
-                attrs: MathAttrs::default(),
-                text: sep.to_string(),
-            });
+            seq.push(RowChild::SyntheticChar(sep));
         }
-        seq.push(ch.clone());
+        seq.push(RowChild::Node(ch));
     }
     if !close.is_empty() {
-        seq.push(MathNode::Mo {
-            attrs: MathAttrs::default(),
-            text: close.to_owned(),
-        });
+        seq.push(RowChild::SyntheticMo(close));
     }
-    layout_row(&seq, env, fonts)
+    layout_row_items(&seq, env, fonts, depth)
 }
 
 // ---------------------------------------------------------------------------
@@ -933,12 +1058,13 @@ fn layout_frac(
     den_node: &MathNode,
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
     let fs = env.eff_font_size();
     let (_, _, metrics) = resolved_metrics(env, fonts);
     let axis = metrics.axis_pt;
-    let num = layout_math(num_node, &env.fraction_child_env(false), fonts);
-    let den = layout_math(den_node, &env.fraction_child_env(true), fonts);
+    let num = layout_math_depth(num_node, &env.fraction_child_env(false), fonts, depth);
+    let den = layout_math_depth(den_node, &env.fraction_child_env(true), fonts, depth);
 
     let default_rule = metrics.fraction_rule_pt;
     let rule_h = match attrs.get("linethickness") {
@@ -949,7 +1075,9 @@ fn layout_frac(
                 "thin" => (default_rule * 0.6).max(0.35),
                 "medium" => default_rule,
                 "thick" => (default_rule * 1.8).min(2.4),
-                _ => parse_math_len(v, fs).unwrap_or(default_rule).max(0.0),
+                _ => parse_math_len(v, fs)
+                    .unwrap_or(default_rule)
+                    .clamp(0.0, (fs * 4.0).max(2.0)),
             }
         }
         None => default_rule,
@@ -992,16 +1120,17 @@ fn layout_sup(
     sup_node: &MathNode,
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
-    let base = layout_math(base_node, env, fonts);
-    let sup = layout_math(sup_node, &env.child_script_env(env.cramped), fonts);
+    let base = layout_math_depth(base_node, env, fonts, depth);
+    let sup = layout_math_depth(sup_node, &env.child_script_env(env.cramped), fonts, depth);
     let (fid, tbl, metrics) = resolved_metrics(env, fonts);
-    let ic = base_rightmost_italic_correction_pt(&base, tbl.as_ref(), fid);
-    layout_sup_boxes(base, sup, env, &metrics, ic, tbl.as_ref(), fid)
+    let ic = base_rightmost_italic_correction_pt(&base, tbl.as_deref(), fid);
+    layout_sup_boxes(base, sup, env, &metrics, ic, tbl.as_deref(), fid)
 }
 
 fn layout_sup_boxes(
-    base: MathBox,
+    mut base: MathBox,
     sup: MathBox,
     env: &MathEnv,
     metrics: &ResolvedMathMetrics,
@@ -1015,11 +1144,12 @@ fn layout_sup_boxes(
         .max(base.ascent_pt - fs * 0.28 + sup.descent_pt);
     let kern = metrics.space_after_script_pt.max(fs * 0.03);
     let math_kern = script_math_kern_pt(&base, &sup, shift_up, true, table, math_font_id);
-    let mut out = MathBox::empty();
     let sup_x = (base.width_pt + italic_corr_pt + kern + math_kern).max(base.width_pt * 0.25);
-    out.place(base, 0.0, 0.0);
-    out.place(sup, sup_x, -shift_up);
-    out
+    base.width_pt = base.width_pt.max(0.0);
+    base.ascent_pt = base.ascent_pt.max(0.0);
+    base.descent_pt = base.descent_pt.max(0.0);
+    base.place(sup, sup_x, -shift_up);
+    base
 }
 
 fn layout_sub(
@@ -1027,15 +1157,16 @@ fn layout_sub(
     sub_node: &MathNode,
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
-    let base = layout_math(base_node, env, fonts);
-    let sub = layout_math(sub_node, &env.child_script_env(true), fonts);
+    let base = layout_math_depth(base_node, env, fonts, depth);
+    let sub = layout_math_depth(sub_node, &env.child_script_env(true), fonts, depth);
     let (fid, tbl, metrics) = resolved_metrics(env, fonts);
-    layout_sub_boxes(base, sub, env, &metrics, tbl.as_ref(), fid)
+    layout_sub_boxes(base, sub, env, &metrics, tbl.as_deref(), fid)
 }
 
 fn layout_sub_boxes(
-    base: MathBox,
+    mut base: MathBox,
     sub: MathBox,
     env: &MathEnv,
     metrics: &ResolvedMathMetrics,
@@ -1049,11 +1180,12 @@ fn layout_sub_boxes(
         .max(sub.ascent_pt - fs * 0.32);
     let kern = (metrics.space_after_script_pt * 0.67).max(fs * 0.02);
     let math_kern = script_math_kern_pt(&base, &sub, shift_down, false, table, math_font_id);
-    let mut out = MathBox::empty();
     let sub_x = (base.width_pt + kern + math_kern).max(base.width_pt * 0.25);
-    out.place(base, 0.0, 0.0);
-    out.place(sub, sub_x, shift_down);
-    out
+    base.width_pt = base.width_pt.max(0.0);
+    base.ascent_pt = base.ascent_pt.max(0.0);
+    base.descent_pt = base.descent_pt.max(0.0);
+    base.place(sub, sub_x, shift_down);
+    base
 }
 
 fn layout_subsup(
@@ -1062,12 +1194,13 @@ fn layout_subsup(
     sup_node: &MathNode,
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
-    let base = layout_math(base_node, env, fonts);
-    let sub = layout_math(sub_node, &env.child_script_env(true), fonts);
-    let sup = layout_math(sup_node, &env.child_script_env(env.cramped), fonts);
+    let base = layout_math_depth(base_node, env, fonts, depth);
+    let sub = layout_math_depth(sub_node, &env.child_script_env(true), fonts, depth);
+    let sup = layout_math_depth(sup_node, &env.child_script_env(env.cramped), fonts, depth);
     let (fid, tbl, metrics) = resolved_metrics(env, fonts);
-    let ic = base_rightmost_italic_correction_pt(&base, tbl.as_ref(), fid);
+    let ic = base_rightmost_italic_correction_pt(&base, tbl.as_deref(), fid);
     layout_subsup_boxes(
         base,
         Some(sub),
@@ -1075,14 +1208,14 @@ fn layout_subsup(
         env,
         &metrics,
         ic,
-        tbl.as_ref(),
+        tbl.as_deref(),
         fid,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn layout_subsup_boxes(
-    base: MathBox,
+    mut base: MathBox,
     sub_opt: Option<MathBox>,
     sup_opt: Option<MathBox>,
     env: &MathEnv,
@@ -1119,11 +1252,12 @@ fn layout_subsup_boxes(
             let x_sub = (base.width_pt + fs * 0.03 + sub_kern).max(base.width_pt * 0.25);
             let x_sup =
                 (base.width_pt + fs * 0.03 + italic_corr_pt + sup_kern).max(base.width_pt * 0.25);
-            let mut out = MathBox::empty();
-            out.place(base, 0.0, 0.0);
-            out.place(sub, x_sub, shift_down);
-            out.place(sup, x_sup, -shift_up);
-            out
+            base.width_pt = base.width_pt.max(0.0);
+            base.ascent_pt = base.ascent_pt.max(0.0);
+            base.descent_pt = base.descent_pt.max(0.0);
+            base.place(sub, x_sub, shift_down);
+            base.place(sup, x_sup, -shift_up);
+            base
         }
     }
 }
@@ -1134,15 +1268,16 @@ fn layout_multiscripts(
     pre: &[(MathNode, MathNode)],
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
     let (fid, tbl, metrics) = resolved_metrics(env, fonts);
     let mut cur = MathBox::empty();
     let mut x = 0.0_f32;
     for (sub_n, sup_n) in pre {
         let sub = (!matches!(sub_n, MathNode::NoneSlot))
-            .then(|| layout_math(sub_n, &env.child_script_env(true), fonts));
+            .then(|| layout_math_depth(sub_n, &env.child_script_env(true), fonts, depth));
         let sup = (!matches!(sup_n, MathNode::NoneSlot))
-            .then(|| layout_math(sup_n, &env.child_script_env(env.cramped), fonts));
+            .then(|| layout_math_depth(sup_n, &env.child_script_env(env.cramped), fonts, depth));
         let pair_w = sub
             .as_ref()
             .map_or(0.0, |b| b.width_pt)
@@ -1157,19 +1292,17 @@ fn layout_multiscripts(
         }
         x += pair_w + env.eff_font_size() * 0.04;
     }
-    let base = layout_math(base_node, env, fonts);
-    let mut combined = MathBox::empty();
-    combined.place(cur, 0.0, 0.0);
-    combined.place(base, x, 0.0);
+    let base = layout_math_depth(base_node, env, fonts, depth);
+    cur.place(base, x, 0.0);
     for (sub_n, sup_n) in post {
         let sub = (!matches!(sub_n, MathNode::NoneSlot))
-            .then(|| layout_math(sub_n, &env.child_script_env(true), fonts));
+            .then(|| layout_math_depth(sub_n, &env.child_script_env(true), fonts, depth));
         let sup = (!matches!(sup_n, MathNode::NoneSlot))
-            .then(|| layout_math(sup_n, &env.child_script_env(env.cramped), fonts));
-        let ic = base_rightmost_italic_correction_pt(&combined, tbl.as_ref(), fid);
-        combined = layout_subsup_boxes(combined, sub, sup, env, &metrics, ic, tbl.as_ref(), fid);
+            .then(|| layout_math_depth(sup_n, &env.child_script_env(env.cramped), fonts, depth));
+        let ic = base_rightmost_italic_correction_pt(&cur, tbl.as_deref(), fid);
+        cur = layout_subsup_boxes(cur, sub, sup, env, &metrics, ic, tbl.as_deref(), fid);
     }
-    combined
+    cur
 }
 
 fn layout_radical(
@@ -1248,6 +1381,7 @@ fn layout_under_over(
     over_node: Option<&MathNode>,
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
     let (fid, tbl, metrics) = resolved_metrics(env, fonts);
     let is_accent_over = attrs
@@ -1269,15 +1403,17 @@ fn layout_under_over(
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
 
     if !env.display_style && movable && !is_accent_over && !is_accent_under {
-        let base = layout_math(base_node, env, fonts);
-        let sub = under_node.map(|n| layout_math(n, &env.child_script_env(true), fonts));
-        let sup = over_node.map(|n| layout_math(n, &env.child_script_env(env.cramped), fonts));
-        let ic = base_rightmost_italic_correction_pt(&base, tbl.as_ref(), fid);
-        return layout_subsup_boxes(base, sub, sup, env, &metrics, ic, tbl.as_ref(), fid);
+        let base = layout_math_depth(base_node, env, fonts, depth);
+        let sub =
+            under_node.map(|n| layout_math_depth(n, &env.child_script_env(true), fonts, depth));
+        let sup = over_node
+            .map(|n| layout_math_depth(n, &env.child_script_env(env.cramped), fonts, depth));
+        let ic = base_rightmost_italic_correction_pt(&base, tbl.as_deref(), fid);
+        return layout_subsup_boxes(base, sub, sup, env, &metrics, ic, tbl.as_deref(), fid);
     }
 
     let fs = env.eff_font_size();
-    let base = layout_math(base_node, env, fonts);
+    let base = layout_math_depth(base_node, env, fonts, depth);
     let is_overbar = over_node.is_some_and(|n| node_plain_text(n).is_some_and(is_accent_bar));
     let is_underbar = under_node.is_some_and(|n| node_plain_text(n).is_some_and(is_accent_bar));
 
@@ -1308,7 +1444,7 @@ fn layout_under_over(
         } else {
             env.child_script_env(true)
         };
-        layout_math(n, &s_env, fonts)
+        layout_math_depth(n, &s_env, fonts, depth)
     });
 
     let over_box = over_node.map(|n| {
@@ -1338,13 +1474,13 @@ fn layout_under_over(
         } else {
             env.child_script_env(false)
         };
-        layout_math(n, &s_env, fonts)
+        layout_math_depth(n, &s_env, fonts, depth)
     });
 
     let base_asc = base.ascent_pt;
     let base_desc = base.descent_pt;
     let top_accent_x = if is_accent_over && !is_overbar {
-        base_top_accent_x_pt(&base, tbl.as_ref(), fid)
+        base_top_accent_x_pt(&base, tbl.as_deref(), fid)
     } else {
         None
     };
@@ -1430,8 +1566,9 @@ fn layout_table(
     row_nodes: &[MathNode],
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
-    layout_table_with_width(attrs, row_nodes, None, env, fonts)
+    layout_table_with_width(attrs, row_nodes, None, env, fonts, depth)
 }
 
 fn layout_table_with_width(
@@ -1440,7 +1577,11 @@ fn layout_table_with_width(
     max_width_pt: Option<f32>,
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
+    if depth > MAX_MATHML_LAYOUT_DEPTH {
+        return MathBox::empty();
+    }
     let fs = env.eff_font_size();
     let axis = env.axis_pt();
     let col_aligns = parse_table_align_list(attrs.get("columnalign"));
@@ -1448,12 +1589,14 @@ fn layout_table_with_width(
         .get("columnspacing")
         .and_then(|v| v.split_whitespace().next())
         .and_then(|v| parse_math_len(v, fs))
-        .unwrap_or(fs * 0.65);
+        .unwrap_or(fs * 0.65)
+        .clamp(0.0, fs * 20.0);
     let row_gap = attrs
         .get("rowspacing")
         .and_then(|v| v.split_whitespace().next())
         .and_then(|v| parse_math_len(v, fs))
-        .unwrap_or(fs * 0.35);
+        .unwrap_or(fs * 0.35)
+        .clamp(0.0, fs * 20.0);
     let col_lines = parse_line_style_list(attrs.get("columnlines"));
     let row_lines = parse_line_style_list(attrs.get("rowlines"));
     let has_frame = attrs
@@ -1480,7 +1623,7 @@ fn layout_table_with_width(
         };
         let (label_box, cells) = if is_labeled {
             (
-                Some(layout_math(&all_cells[0], env, fonts)),
+                Some(layout_math_depth(&all_cells[0], env, fonts, depth)),
                 &all_cells[1..],
             )
         } else {
@@ -1500,7 +1643,7 @@ fn layout_table_with_width(
                     })
                 })
             });
-            let cb = layout_math(cn, env, fonts);
+            let cb = layout_math_depth(cn, env, fonts, depth);
             row_out.push((cb, cell_align));
         }
         num_cols = num_cols.max(row_out.len());
@@ -1647,7 +1790,7 @@ fn layout_table_with_width(
         });
     }
 
-    out.width_pt = total_w;
+    out.width_pt = total_w.max(0.0);
     out.ascent_pt = out.ascent_pt.max((-top_y).max(0.0));
     out.descent_pt = out.descent_pt.max((top_y + total_h).max(0.0));
     out
@@ -1677,12 +1820,12 @@ fn layout_mspace(attrs: &MathAttrs, env: &MathEnv) -> MathBox {
     MathBox::spacer(w, h, d)
 }
 
-fn layout_error(children: &[MathNode], env: &MathEnv, fonts: &FontBundle) -> MathBox {
+fn layout_error(children: &[MathNode], env: &MathEnv, fonts: &FontBundle, depth: usize) -> MathBox {
     let fs = env.eff_font_size();
     let pad = fs * 0.16;
     let mut err_env = env.clone();
     err_env.color = PaintColor::rgb(185, 28, 28);
-    let inner = layout_row(children, &err_env, fonts);
+    let inner = layout_row_depth(children, &err_env, fonts, depth);
     let w = inner.width_pt + pad * 2.0;
     let asc = inner.ascent_pt + pad;
     let desc = inner.descent_pt + pad;
@@ -1707,15 +1850,18 @@ fn layout_enclose(
     children: &[MathNode],
     env: &MathEnv,
     fonts: &FontBundle,
+    depth: usize,
 ) -> MathBox {
     let fs = env.eff_font_size();
     let sw = (fs * 0.055).clamp(0.45, 0.95);
-    let inner = layout_row(children, env, fonts);
+    let inner = layout_row_depth(children, env, fonts, depth);
+    let mut seen_notations: HashSet<String> = HashSet::new();
     let notations: Vec<String> = attrs
         .get("notation")
         .unwrap_or("longdiv")
         .split_whitespace()
         .map(|s| s.to_ascii_lowercase())
+        .filter(|s| seen_notations.insert(s.clone()))
         .collect();
     if notations.iter().any(|n| n == "radical") {
         let (_, _, metrics) = resolved_metrics(env, fonts);

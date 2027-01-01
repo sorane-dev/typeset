@@ -302,6 +302,9 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
 fn parse_css_rgba_color(raw: &str) -> Option<ColorRgba> {
     let lower = raw.trim().to_ascii_lowercase();
     if let Some(hex) = lower.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
