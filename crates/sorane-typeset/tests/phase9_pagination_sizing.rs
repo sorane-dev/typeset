@@ -487,6 +487,88 @@ table.centered {{
 }
 
 #[test]
+fn oversized_avoid_blocks_use_the_space_below_the_heading() {
+    let fonts = load_test_fonts();
+    let rows: Vec<_> = (0..34).map(|i| format!("ROW{i:02}")).collect();
+    let cells: String = rows
+        .iter()
+        .map(|s| format!("<tr><td>{s}</td></tr>"))
+        .collect();
+    let paragraphs: String = rows
+        .iter()
+        .map(|s| format!("<p id='{s}'>{s}</p>"))
+        .collect();
+    let pre = format!("<pre>{}</pre>", rows.join("\n"));
+    let table =
+        format!("<table><thead><tr><th>Header</th></tr></thead><tbody>{cells}</tbody></table>");
+    for (name, body) in [
+        ("table", table),
+        ("figure", format!("<figure>{pre}</figure>")),
+        ("code", pre),
+        ("container", format!("<div>{paragraphs}</div>")),
+    ] {
+        let render = |rule: &str| {
+            let html = format!(
+                r#"<!doctype html><style>
+                @page {{ size:320pt 300pt; margin:20pt }}
+                body {{ margin:0; font-size:10pt; line-height:1.5 }}
+                h2 {{ font-size:13pt; margin:0 0 4pt; break-after:avoid }}
+                table,figure,pre,div {{ break-inside:{rule}; margin:0 }}
+                table {{ width:100%; border-collapse:collapse }}
+                th,td {{ border:0.5pt solid #333; padding:2pt }}
+                p {{ margin:0; counter-increment:para }}
+                p::before {{ content:counter(para) ". " }}
+                </style><h2 id="title">Heading</h2>{body}"#
+            );
+            let doc = sorane_typeset::prepare_document(&html, &[]);
+            sorane_typeset::layout::paginate_document(&doc, &fonts).unwrap()
+        };
+        let tree = render("avoid");
+        assert!(tree.pages.len() >= 2, "{name} must span multiple pages");
+        assert!(
+            tree.pages[0].items.iter().any(|t| matches!(&t.item,
+                DrawItem::TextRun { text, .. } if text.contains("ROW00")
+            )),
+            "{name} stranded the heading on its own page"
+        );
+        let reference = render("auto");
+        assert_eq!(tree.pages.len(), reference.pages.len(), "{name}");
+        assert_eq!(tree.anchors, reference.anchors, "{name}");
+        assert!(
+            tree == reference,
+            "{name} left a trace of a discarded layout"
+        );
+    }
+}
+
+#[test]
+fn oversized_parent_preserves_nested_keeps_forced_breaks_and_targets() {
+    let fonts = load_test_fonts();
+    let html = r#"<!doctype html><style>
+        @page { size:320pt 300pt; margin:20pt }
+        body { margin:0; font-size:10pt; line-height:1.5 }
+        p { margin:0 } div { break-inside:avoid }
+        </style>
+        <h1>Start</h1>
+        <div>
+          <section><p id="intro">Intro</p><p>one</p><p>two</p><p>three</p>
+            <p>four</p><p>five</p><p>six</p></section>
+          <div><p id="a">CardStart</p><p>CardTwo</p><p>CardThree</p>
+            <p>CardFour</p><p>CardFive</p><p id="b">CardEnd</p></div>
+          <h2 id="forced" style="break-before:page">Forced</h2><p>BodyEnd</p>
+        </div>"#;
+    let doc = sorane_typeset::prepare_document(html, &[]);
+    let tree = sorane_typeset::layout::paginate_document(&doc, &fonts).unwrap();
+    assert_eq!(tree.pages.len(), 3);
+    assert_eq!(tree.anchors["intro"].page_index, 0);
+    assert_eq!(tree.anchors["a"].page_index, 1);
+    assert_eq!(tree.anchors["b"].page_index, 1);
+    assert_eq!(tree.anchors["forced"].page_index, 2);
+    assert_eq!(tree.outlines.len(), 2);
+    assert_eq!(tree.outlines[1].page_index, 2);
+}
+
+#[test]
 fn break_inside_avoid_pushes_whole_card_and_figure_to_next_page() {
     let fonts = load_test_fonts();
     let png_b64 = BASE64_STANDARD.encode(make_solid_rgb_png(240, 120, [16, 185, 129]));
