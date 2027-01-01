@@ -5,6 +5,7 @@ All notable changes to `sorane-typeset` and `@sorane/typeset` are documented her
 ## [1.7.1] - 2027-01-01
 
 ### Fixed
+- EPUB export preserves label text while removing references to discarded form controls, including missing IDs in `output` lists. (#57)
 - Print preflight now checks ink coverage and small black text using the colors emitted to PDF. It applies the selected PDF/X profile limits. The Wasm JSON and HTML reports now fail if the PDF cannot be generated. (#46, #55)
 - Tagged PDF headings follow the preceding heading level, including generated Japanese index groups. Vertical links and highlights follow the text advance direction. (#47, #53, #55)
 - The full and compact Wasm loaders now expose the documented `preflightHtmlToHtmlReport`, `diffHtmlToJson`, and `analyzeBookStructureToJson` functions. (#48, #55)
