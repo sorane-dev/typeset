@@ -10,7 +10,7 @@ mod taffy_bridge;
 mod types;
 mod vertical;
 
-pub(crate) use diagnostics::find_page_overflow_rects;
+pub(crate) use diagnostics::{find_page_overflow_rects, vertical_advance};
 
 use std::collections::{BTreeMap, BTreeSet};
 

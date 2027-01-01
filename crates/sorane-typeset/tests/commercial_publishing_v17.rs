@@ -1022,6 +1022,52 @@ fn p4_japanese_index_gojuon_sorting_and_auto_group_headings() {
 // ============================================================================
 
 #[test]
+fn p5_diff_detects_visual_revisions_without_reclassifying_small_movements() {
+    let fonts = load_test_fonts();
+    let layout = |style: &str| {
+        let html = format!(
+            "<html lang='ja'><style>@page {{size:A5; margin:15mm}}p {{font-size:11pt;color:#243448}}{style}</style><p>確認期限は三十日以内とする。</p></html>"
+        );
+        paginate_document(&prepare_document(&html, &[]), &fonts).unwrap()
+    };
+    let base = layout("");
+    for css in [
+        "p{color:#dd2519}",
+        "p{text-decoration:underline}",
+        "p{letter-spacing:1.5pt}",
+        "@page{size:A4}",
+        "p{background-color:#eeeeee}",
+    ] {
+        let revised = layout(css);
+        for (before, after) in [(&base, &revised), (&revised, &base)] {
+            let report = diff_fragment_trees(before, after);
+            assert!(!report.identical, "{css}");
+            assert_eq!(report.changed_pages, [1], "{css}");
+            assert!(report.pages[0].modified > 0, "{css}");
+            assert!(
+                report
+                    .changes
+                    .iter()
+                    .all(|c| c.rect.w > 0.0 && c.rect.h > 0.0),
+                "{css}"
+            );
+        }
+    }
+    for (distance, expected) in [(0.0, 0), (1.0, 0), (2.0, 0), (3.0, 1)] {
+        let mut revised = base.clone();
+        for tagged in &mut revised.pages[0].items {
+            if let DrawItem::TextRun { x, .. } = &mut tagged.item {
+                *x += distance;
+            }
+        }
+        let report = diff_fragment_trees(&base, &revised);
+        assert_eq!(report.pages[0].moved, expected, "{distance}pt");
+        assert_eq!(report.identical, expected == 0, "{distance}pt");
+        assert_eq!(report.pages[0].modified, 0);
+    }
+}
+
+#[test]
 fn p5_visual_revision_diff_and_redline_proof_pdf() {
     let fonts = load_test_fonts();
     let html_v1 = r#"<!doctype html><html lang="en"><head><style>

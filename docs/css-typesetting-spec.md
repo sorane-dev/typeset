@@ -185,6 +185,12 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 
 ※ 本仕様では、組版エンジンの入力 HTML としては `<br>`, `<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<del>`/`<s>`, `<ins>`, `<sup>`, `<sub>`, `<mark>`, `<kbd>`, `<ruby>`/`<rt>`/`<rp>`, `<nobr>`, `<a>`, `<img>`, `<span>`, `<div>`, `<center>`, `<details>`/`<summary>`, `<figure>`/`<figcaption>`, `<table>`, `<dl>`/`<dt>`/`<dd>`, `<section>`/`<article>`/`<aside>`/`<header>`/`<footer>`/`<nav>`/`<main>` を受け入れ対象とする。一方、現在の `sorane-mark` は生 HTML を原則エスケープするため、Markdown 入力では `sorane-mark` 固有記法（`{漢字|かんじ}`, `[25]{.tcy}`, `==...==`, `++...++`, `^...^`, `~...~`, `:::details` 等）の使用を基本とする。
 
+### 校正差分の判定範囲
+
+`--diff-against` は組版後の `FragmentTree` をページ単位で比較する。本文は行の文字列で対応付け、文字色、フォントID、サイズ、字形・送り、回転、可変軸の変更も報告する。対応する行・画像の位置だけが変わった場合は、2pt を超える移動を `Moved` とする。罫線、下線、背景、柱などの描画命令の変更はページごとにまとめ、用紙寸法、裁ち落とし、トンボの変更も `Modified` に含める。文字列のない変更では `old_text` と `new_text` を省略する。
+
+`identical` はこの比較で検出した差分がないことを示す。フォントファイルの実体、出力時の色変換やメタデータなど、組版後の描画命令に含まれない要素の検証には、最終成果物の比較を併用する。
+
 ## Phase 0 Conformance テスト体系と検証ゲート
 
 Phase 0 の検証資産は `tests/fixtures/typesetting/` と `tests/typesetting_conformance.rs` で構成する。
