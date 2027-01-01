@@ -255,7 +255,11 @@ pub(in crate::layout) fn parse_gradient_stop_offset(tok: &str, grad_len: f32) ->
     None
 }
 
-pub(in crate::layout) fn parse_gradient_stops(parts: &[&str], grad_len: f32, repeating: bool) -> Vec<GradientStop> {
+pub(in crate::layout) fn parse_gradient_stops(
+    parts: &[&str],
+    grad_len: f32,
+    repeating: bool,
+) -> Vec<GradientStop> {
     let mut raw_stops: Vec<(PaintColor, Option<f32>)> = Vec::new();
     for p in parts {
         let p = p.trim();
@@ -434,7 +438,12 @@ pub(in crate::layout) fn emit_linear_gradient(
     });
 }
 
-pub(in crate::layout) fn parse_pos_coord(tok: &str, origin: f32, extent: f32, is_x: bool) -> Option<f32> {
+pub(in crate::layout) fn parse_pos_coord(
+    tok: &str,
+    origin: f32,
+    extent: f32,
+    is_x: bool,
+) -> Option<f32> {
     let low = tok.trim().to_ascii_lowercase();
     match (is_x, low.as_str()) {
         (true, "left") | (false, "top") => Some(origin),
@@ -955,7 +964,13 @@ pub(in crate::layout) fn parse_css_transform_matrix(
     Some(shifted)
 }
 
-pub(in crate::layout) fn push_ellipse_path_commands(out: &mut Vec<PathCommand>, cx: f32, cy: f32, rx: f32, ry: f32) {
+pub(in crate::layout) fn push_ellipse_path_commands(
+    out: &mut Vec<PathCommand>,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+) {
     const KAPPA: f32 = 0.552_284_8;
     let kx = rx * KAPPA;
     let ky = ry * KAPPA;
@@ -995,7 +1010,11 @@ pub(in crate::layout) fn push_ellipse_path_commands(out: &mut Vec<PathCommand>, 
     out.push(PathCommand::Close);
 }
 
-pub(in crate::layout) fn push_rounded_rect_path_commands(out: &mut Vec<PathCommand>, rect: RectPt, radius_pt: f32) {
+pub(in crate::layout) fn push_rounded_rect_path_commands(
+    out: &mut Vec<PathCommand>,
+    rect: RectPt,
+    radius_pt: f32,
+) {
     let r = radius_pt.clamp(0.0, (rect.w * 0.5).min(rect.h * 0.5));
     let x0 = rect.x;
     let y0 = rect.y;
@@ -1244,7 +1263,11 @@ pub(in crate::layout) struct ParsedTextShadow {
     color: PaintColor,
 }
 
-pub(in crate::layout) fn parse_text_shadows(raw: &str, fs: f32, default_color: &PaintColor) -> Vec<ParsedTextShadow> {
+pub(in crate::layout) fn parse_text_shadows(
+    raw: &str,
+    fs: f32,
+    default_color: &PaintColor,
+) -> Vec<ParsedTextShadow> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return Vec::new();
@@ -2014,7 +2037,10 @@ pub(in crate::layout) fn push_decorated_run_inner(
 }
 
 /// Extract intrinsic pixel `(width, height)` from PNG, JPEG, or WebP headers without extra crates.
-pub(in crate::layout) fn detect_raster_dimensions(data: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
+pub(in crate::layout) fn detect_raster_dimensions(
+    data: &[u8],
+    format: ImageFormat,
+) -> Option<(u32, u32)> {
     match format {
         ImageFormat::Png => {
             const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";

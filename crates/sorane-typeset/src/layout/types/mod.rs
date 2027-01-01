@@ -16,11 +16,10 @@ use crate::{
     style::{ComputedStyle, FootnoteDisplay, FootnotePolicy, MarkStyle, PageMarks, PhysicalEdges},
 };
 
-
 mod css_helpers;
 
-pub(crate) use css_helpers::{DecodedImageData, decode_image_data_uri};
 pub(in crate::layout) use css_helpers::*;
+pub(crate) use css_helpers::{DecodedImageData, decode_image_data_uri};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RectPt {
@@ -1589,7 +1588,12 @@ pub(super) fn collect_plain_text(tree: &LogicalBoxTree, box_id: BoxId) -> String
     out
 }
 
-pub(super) fn append_plain_text_depth(tree: &LogicalBoxTree, box_id: BoxId, out: &mut String, depth: usize) {
+pub(super) fn append_plain_text_depth(
+    tree: &LogicalBoxTree,
+    box_id: BoxId,
+    out: &mut String,
+    depth: usize,
+) {
     if depth >= 256 {
         return;
     }
@@ -2180,4 +2184,3 @@ pub(super) fn compute_cover_or_contain_rect(
         h: draw_h,
     }
 }
-
