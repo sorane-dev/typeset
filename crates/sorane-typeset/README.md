@@ -77,6 +77,10 @@ cargo run --locked -p sorane-typeset --features cli -- --webpub --auto-fonts -o 
 # Render a sorane-mark project directly from sorane-mark.toml ([publication] + Mermaid SVGs)
 cargo run --locked -p sorane-typeset --features cli -- --auto-fonts --allow-safe-html -o book.pdf path/to/sorane-mark.toml
 
+# Compare two editions and keep the clean book, proof, review and page changes separate
+sorane-typeset --auto-fonts --diff-against previous/ --diff-html review.html \
+  --diff-pdf redline.pdf --diff-json changes.json -o current.pdf revised/
+
 # Publish a general technical book (Markdown, WebPub, or sorane-mark.toml) to EPUB 3.3 (no fonts needed)
 sorane-typeset book/ --highlight --cover cover.png --publisher "Sorane Press" -o tech-book.epub
 
@@ -96,6 +100,24 @@ sorane-typeset --auto-fonts \
   --preflight --strict-preflight \
   -o prepress.pdf doc.html
 ```
+
+### Reviewing a revision
+
+Open `review.html` locally. The body view matches unchanged lines across page
+boundaries. It groups changes under level-one headings and separates recognized
+contents and index headings. Check the page view for changes to art, style and
+position. A line wrap can still produce a text candidate. Use the layout tab
+to see findings in the revised book. Page numbers are physical and start at one.
+
+Both editions use the same CLI options and fonts. Each resolves chapters, styles
+and assets from its own WebPub manifest or Sorane Mark project. Keep any linked
+PDFs next to the review. The HTML includes text from both editions. Treat the
+file and exported notes as manuscript material.
+
+Export decisions, notes and optional active time as JSON before closing the tab.
+Importing checks that the saved file belongs to this comparison. Nothing is
+uploaded. The timer pauses when the tab is hidden. Record time in external
+editing tools separately.
 
 Run `scripts/verify-pdf-standards.sh` to validate generated `PDF/A-2b`, `PDF/A-4`, `PDF/UA-1` (via `veraPDF`), and `PDF/X-4` (ISO 15930-7 structural audit) outputs, `scripts/verify-epub-standards.sh` to validate generated technical and Japanese vertical EPUB 3.3 outputs (via W3C `EPUBCheck`), and `cargo run --release -p sorane-typeset --example bench_corpus -- --json` to record release benchmark timings.
 

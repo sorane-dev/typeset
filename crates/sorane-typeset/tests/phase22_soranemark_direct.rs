@@ -137,6 +137,139 @@ mod cli_tests {
     }
 
     #[test]
+    fn cli_book_revisions_resolve_each_editions_chapters_and_preserve_the_final_pdf() {
+        for (manifest, contents) in [
+            (
+                "publication.json",
+                r#"{"name":"Pilot","readingOrder":[{"url":"a.md"},{"url":"b.md"}]}"#,
+            ),
+            (
+                "sorane-mark.toml",
+                "[publication]\ntitle = \"Pilot\"\nentries = [\"a.md\", \"b.md\"]\n",
+            ),
+        ] {
+            let dir = temp_dir("book-diff");
+            let old = dir.join("old");
+            let new = dir.join("new");
+            for (edition, body) in [(&old, "Initial"), (&new, "Revised")] {
+                fs::create_dir(edition).unwrap();
+                fs::write(edition.join(manifest), contents).unwrap();
+                fs::write(edition.join("a.md"), "# One\n\nUnchanged.\n").unwrap();
+                fs::write(edition.join("b.md"), format!("# Two\n\n{body}.\n")).unwrap();
+            }
+
+            let report = dir.join("changes.json");
+            let proof = dir.join("proof.pdf");
+            let review = dir.join("review.html");
+            let pdf = dir.join("out.pdf");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"));
+            cmd.arg("--auto-fonts").arg("-o").arg(&pdf);
+            let single = cmd.arg(&new).output().unwrap();
+            assert!(
+                single.status.success(),
+                "{}",
+                String::from_utf8_lossy(&single.stderr)
+            );
+            let clean = fs::read(&pdf).unwrap();
+            let changed = cmd
+                .arg("--webpub")
+                .arg("--diff-against")
+                .arg(old.join(manifest))
+                .arg("--diff-json")
+                .arg(&report)
+                .arg("--diff-pdf")
+                .arg(&proof)
+                .arg("--diff-html")
+                .arg(&review)
+                .output()
+                .unwrap();
+            assert!(
+                changed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&changed.stderr)
+            );
+            assert_eq!(clean, fs::read(&pdf).unwrap());
+            let bytes = fs::read(&proof).unwrap();
+            assert!(bytes.starts_with(b"%PDF-") && bytes != clean);
+            let diff: serde_json::Value =
+                serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            assert_eq!(diff["identical"], false);
+            let html = fs::read_to_string(&review).unwrap();
+            assert!(!html.contains(dir.to_str().unwrap()));
+            let block = html
+                .split_once(r#"id="review-data">"#)
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0;
+            let data: serde_json::Value = serde_json::from_str(block).unwrap();
+            assert_eq!(data["report"], diff);
+            assert_eq!(data["proof"], "proof.pdf");
+            assert_eq!(data["revised"], "out.pdf");
+            assert_eq!(data["revisions"].as_array().unwrap().len(), 1);
+            for (field, expected) in [("old_text", "Initial"), ("new_text", "Revised")] {
+                assert!(
+                    diff["changes"].as_array().unwrap().iter().any(|c| c[field]
+                        .as_str()
+                        .is_some_and(|text| text.contains(expected))),
+                    "{diff}"
+                );
+            }
+            fs::copy(new.join("b.md"), old.join("b.md")).unwrap();
+            let same = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"))
+                .args(["check", "--auto-fonts", "--diff-against"])
+                .arg(&old)
+                .arg("--diff-json")
+                .arg(&report)
+                .arg(new.join(manifest))
+                .output()
+                .unwrap();
+            assert!(
+                same.status.success(),
+                "{}",
+                String::from_utf8_lossy(&same.stderr)
+            );
+            let diff: serde_json::Value =
+                serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            assert_eq!(diff["identical"], true);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn cli_book_diff_checks_the_baseline_before_writing_outputs() {
+        let dir = temp_dir("invalid-baseline");
+        let old = dir.join("old");
+        fs::create_dir(&old).unwrap();
+        let manifest = old.join("publication.json");
+        let source = r#"{"readingOrder":[{"url":"../new.md"}]}"#;
+        fs::write(&manifest, source).unwrap();
+        let revised = dir.join("new.md");
+        fs::write(&revised, "# Title\n").unwrap();
+        for (report, reason) in [
+            (dir.join("out.json"), "traversal"),
+            (manifest.clone(), "own output file"),
+            (revised.clone(), "own output file"),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"))
+                .args(["check", "--auto-fonts", "--diff-against"])
+                .arg(&old)
+                .arg("--diff-json")
+                .arg(report)
+                .arg(&revised)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(reason), "{err}");
+        }
+        assert!(!dir.join("out.json").exists());
+        assert_eq!(fs::read_to_string(manifest).unwrap(), source);
+        assert_eq!(fs::read_to_string(revised).unwrap(), "# Title\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cli_webpub_markdown_chapters_end_to_end() {
         let dir = temp_dir("webpub-md");
         fs::create_dir_all(dir.join("figures")).unwrap();

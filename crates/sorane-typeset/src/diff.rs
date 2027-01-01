@@ -6,6 +6,9 @@
 //! to classify additions, deletions, modifications, and geometry shifts (`Moved`), and builds a
 //! proof [`FragmentTree`] annotated with translucent highlights and outer-margin change bars (`|`).
 
+mod review;
+
+pub use review::{RevisionLine, TextRevision, diff_text_across_pages};
 use serde::{Deserialize, Serialize};
 
 use crate::{

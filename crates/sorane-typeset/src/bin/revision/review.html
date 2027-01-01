@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-WttNgoyDDM82GshE97iNbHElL0pdnyF94pAtdPVo2zw='; script-src 'sha256-/5D5qs0Vk5/sE4i8kzFvnzvKCkm8N6v/tbtvMy4AT54='; base-uri 'none'; form-action 'none'">
+<title>Sorane Typeset · Revision review</title>
+<style>
+*{box-sizing:border-box}
+:root{--paper:#f6f6f1;--ink:#182e31;--muted:#52676b;--rule:#d6deda;--brand:#05665e;--focus:#f7b851;--old:#943d2e;--new:#036854;--mono:ui-monospace,'Liberation Mono',monospace}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.58 system-ui,"Noto Sans JP",sans-serif;overflow-wrap:anywhere}
+h1,h2,h3,p{margin:0} h1{font-size:clamp(19px,2vw,27px);line-height:1.4}h2{font-size:19px;line-height:1.5}h3{font-size:14px}
+button,input,textarea,select{font:inherit;color:inherit;border:1px solid #b6c6c3;border-radius:6px;background:#fff;padding:7px 11px;min-width:0}
+button,select{cursor:pointer}button:hover:not(:disabled),select:hover{border-color:var(--brand);background:#eff7f4}
+button:disabled{opacity:.48;cursor:default}button[aria-pressed=true],button[aria-pressed=true]:hover,button.primary,button.primary:hover{background:var(--brand);color:white;border-color:var(--brand)}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+a{color:var(--brand);text-underline-offset:3px}small,.muted{color:var(--muted);font-size:13px}
+.wrap{max-width:1490px;margin:auto;padding:0 clamp(14px,3vw,48px)}
+header{background:var(--ink);color:#fff;padding:13px 0}.flex{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.between{justify-content:space-between}
+.brand{letter-spacing:.12em;font-weight:600;font-size:13px;white-space:nowrap}.brand b{color:#81d9c2}
+header button{font-size:13px;color:#fff;background:#ffffff09;border-color:#738988}header button:hover:not(:disabled){background:#345556;color:white;border-color:#9ac4bb}
+#clock{font:14px var(--mono);letter-spacing:.04em;color:#c0f5e6}.meter{height:5px;accent-color:var(--brand);width:100%;display:block;border:0}
+.intro{padding:22px 0 15px;gap:18px}.title{flex:1 1 350px}.count{padding-left:18px;border-left:1px solid #becbc7;display:grid;gap:1px}.count b{font:600 23px/1.24 var(--mono);letter-spacing:-.05em}.count strong{color:var(--brand);font-size:27px}
+#tabs{display:flex;gap:4px;flex-wrap:wrap}#tabs button{font-size:14px;border:0;background:transparent;font-weight:600;padding:10px 14px;border-radius:5px 5px 0 0}
+#tabs button[aria-pressed=true]{background:var(--brand);color:white}
+#scope{padding:9px 13px;background:#e4efea;color:#254e48;font-size:13px}
+.workspace{display:grid;grid-template-columns:minmax(240px,27%) 1fr;gap:18px;align-items:start;margin:16px 0 32px}
+aside,article,.empty{background:white;border:1px solid var(--rule);border-radius:10px;min-width:0}
+aside{position:sticky;top:10px;overflow:hidden}#filters{display:grid;grid-template-columns:1fr;gap:8px;padding:12px;background:#fbfcfa}
+#filters select,#filters input{width:100%;font-size:14px}#results{margin-top:3px}
+#list{max-height:57vh;overflow:auto;overscroll-behavior:contain}
+.row{display:block;text-align:left;border:0;border-top:1px solid var(--rule);border-radius:0;width:100%;padding:12px 14px}
+.row:focus-visible{outline-offset:-3px}.row[aria-current=true]{box-shadow:inset 4px 0 var(--brand);background:#e8f3ef}
+.meta{font:600 12px/1.65 var(--mono);color:var(--muted)}.row .summary{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;line-height:1.5;margin-top:4px}
+.flag{font:600 12px/1.6 system-ui,sans-serif;color:var(--muted)}.flag.fix{color:var(--old)}.flag.ok{color:var(--new)}
+article{padding:clamp(15px,2vw,26px)}.nav{padding-bottom:14px;border-bottom:1px solid var(--rule)}.nav button{min-width:44px}
+#subject{margin:16px 0 12px}.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.edition{background:#fcfcfa;border:1px solid var(--rule);border-radius:7px;overflow:hidden;align-self:start}
+.edition h3{padding:10px 14px;background:#f2f4f2;color:var(--muted)}.edition.before h3{background:#f9eae4;color:var(--old)}.edition.after h3{background:#dff1eb;color:var(--new)}
+.text{padding:14px 16px;font:16px/1.9 Georgia,"Noto Serif CJK JP","Yu Mincho",serif;white-space:pre-wrap;overflow-wrap:anywhere}
+mark{background:#bde8d9;color:#094838;border-bottom:2px solid #589b83}.before mark{background:#ffded1;color:#752b23;border-color:#da9486}
+.page{color:var(--muted);font:12px/1.7 var(--mono);padding:6px 0;display:block}
+#links{font-size:13px;padding:12px 0 2px}.note{border-top:1px solid var(--rule);margin-top:17px;padding-top:14px}
+textarea{resize:vertical;display:block;width:100%;margin:12px 0;line-height:1.5}#feedback:empty{display:none}#feedback{color:#fff;background:#374f50;padding:7px 12px}
+details{border-top:1px solid var(--rule);padding:8px 0}summary{cursor:pointer;font-size:14px}details p{padding:6px 12px;white-space:pre-wrap}.empty{padding:30px}
+footer{padding-bottom:28px;font-size:13px;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:850px){.workspace{grid-template-columns:1fr;gap:12px}aside{position:static}#filters{grid-template-columns:1fr 1fr}#filters input{grid-column:1/-1}#results{grid-column:1/-1}#list{max-height:170px}.row{padding:8px 12px}.row .summary{-webkit-line-clamp:1}.title{flex-basis:100%}.intro{gap:12px}.count{padding-left:12px}.count b{font-size:19px}.count strong{font-size:22px}header .flex{gap:6px}#tabs button{padding:8px}}
+@media(max-width:600px){.cols{grid-template-columns:1fr}.count{padding-left:7px}.count small{font-size:11px}.intro{gap:10px}button{padding:7px 9px}.nav button{font-size:14px}.text{padding:10px 12px}.note button{font-size:14px}#tabs button{font-size:13px}.wrap{padding:0 12px}#timer{margin-left:0}}
+@media print{aside,#tabs,header,.note,.nav button,#links{display:none}.workspace{display:block}article{border:0}}
+</style>
+</head>
+<body>
+<header><div class="wrap flex between">
+<div class="brand"><b>◫</b> SORANE TYPESET <b> / </b> <span id="brand"></span></div>
+<div class="flex"><span id="clock">00:00:00</span><button id="timer"></button><button id="resume"></button><input id="file" hidden type="file" accept=".json,application/json"><button id="save"></button></div>
+</div></header>
+<div id="feedback" role="status"></div>
+<main class="wrap">
+<section class="flex intro">
+<div class="title"><h1 id="title"></h1><p id="editions" class="muted"></p></div>
+<div class="count"><small id="physical"></small><b id="pages"></b></div>
+<div class="count"><small id="candidate"></small><b id="priority"></b></div>
+<div class="count"><small id="progress-title"></small><b id="progress"></b></div>
+</section>
+<nav id="tabs"></nav><p id="scope"></p>
+<div class="workspace">
+<aside><div id="filters"><input type="search" id="search"><select id="section"></select><select id="status"></select><small id="results" role="status"></small><progress class="meter" id="meter"></progress></div><div id="list"></div></aside>
+<div class="empty" id="empty" hidden></div>
+<article id="detail">
+<div class="flex between nav"><div id="number" class="meta"></div><div class="flex"><button id="prev"></button><button id="next"></button></div></div>
+<h2 id="subject" tabindex="-1"></h2>
+<div id="content"></div><div id="links" class="flex"></div>
+<div class="note">
+<div class="flex between"><h3 id="decision"></h3><div class="flex" id="choices"></div></div>
+<textarea rows="2" maxlength="4000" id="memo"></textarea>
+<div class="flex between"><small id="tip"></small><button class="primary" id="advance"></button></div>
+</div>
+</article>
+</div>
+<footer id="foot"></footer>
+</main>
+<script type="application/json" id="review-data">__REVIEW_DATA__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const source = $("review-data").textContent;
+const data = JSON.parse(source);
+const ja = (data.lang || navigator.language).toLowerCase().startsWith("ja");
+const t = (jp, en) => ja ? jp : en;
+const { report, revisions, diagnostics } = data;
+const el = (tag, text, cls) => {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+};
+const label = (id, text) => { $(id).textContent = text; };
+const notify = text => label("feedback", text);
+const pageRange = (first, last = first) => first ? (first === last ? "p. " + first : "pp. " + first + "–" + last) : "—";
+const states = { open: t("未確認","Open"), fix: t("要修正","Needs work"), ok: t("確認済み","Checked") };
+const modes = {
+  text: t("本文","Body"),
+  refs: t("目次・索引","Contents & index"),
+  page: t("ページ差分","Page changes"),
+  issue: t("組版の指摘","Layout findings")
+};
+const explanations = {
+  text: t("改ページをまたいで一致する行を除き、本文の変更候補を表示します。折り返しの変化も含みます。図・色・配置は「ページ差分」で確認してください。","Matching lines can move across pages. Rewrapping can still appear here. Check page changes for graphics, color and positioning."),
+  refs: t("目次と索引の見出しで分類しました。ページ番号や見出しの変化を確認してください。","Grouped by contents and index headings. Review updated page references and titles."),
+  page: t("物理ページ番号で新旧を比較した全記録です。紙面の移動や色、図の変更も含みます。","All differences by physical page, including changes in position, color and graphics."),
+  issue: t("改訂版のレイアウト診断です。旧版から継続する指摘も含みます。","Layout diagnostics for the revised edition, including pre-existing findings.")
+};
+const kinds = { added:t("追加","Added"), removed:t("削除","Removed"), modified:t("変更","Modified"), moved:t("移動","Moved") };
+const groups = new Map();
+for (const change of report.changes) {
+  if (!groups.has(change.page)) groups.set(change.page, []);
+  groups.get(change.page).push(change);
+}
+function chapter(outline, page) {
+  let title = "";
+  for (const item of outline) {
+    if (item.level === 1 && item.page_index < page) title = item.title;
+  }
+  return title || t("その他","Other");
+}
+const lineText = lines => lines.map(line => line.text).join("\n").replace(/(?:\.\s*){4,}/g, " … ");
+const all = {
+  text: revisions.map((span, i) => {
+    const p = span.new[0]?.page, q = span.old[0]?.page;
+    const title = p ? chapter(data.new_outline, p) : chapter(data.old_outline, q);
+    return { id:"t"+i, title, span, pages:pageRange(q, span.old.at(-1)?.page) + " → " + pageRange(p, span.new.at(-1)?.page),
+      body:lineText(span.new) || lineText(span.old), other:lineText(span.old), page:p || span.new_context?.page };
+  }),
+  page: report.pages.filter(p => p.changed).map(p => ({
+    id:"p"+p.page, page:p.page, stats:p, pages:pageRange(p.page),
+    title:p.page <= report.new_page_count ? chapter(data.new_outline, p.page) : chapter(data.old_outline, p.page),
+    body:Object.keys(kinds).map(k => kinds[k]+" "+p[k]).join(" · "),
+    other:() => (groups.get(p.page) || []).map(c => (c.old_text || "")+" "+(c.new_text || "")).join("\n")
+  })),
+  issue:diagnostics.map((issue, i) => ({ id:"i"+i, page:issue.page, pages:pageRange(issue.page),
+    title:chapter(data.new_outline, issue.page), body:issue.code+" · "+issue.message, issue }))
+};
+const isReference = item => /^(目次|索引|Table of Contents|Contents|Index)$/i.test(item.title.trim());
+all.refs = all.text.filter(isReference);
+all.text = all.text.filter(item => !isReference(item));
+const total = [...all.text,...all.refs,...all.page,...all.issue];
+const decisions = new Map();
+const decision = item => decisions.get(item.id) || { state:"open", note:"" };
+let mode = all.text.length ? "text" : all.refs.length ? "refs" : all.page.length ? "page" : all.issue.length ? "issue" : "text";
+let selected, visible = [], dirty = false;
+document.documentElement.lang = ja ? "ja" : "en";
+label("brand", t("改訂校正","REVISION REVIEW"));
+label("title", data.title || t("改訂校正","Revision review"));
+document.title = $("title").textContent + " · Sorane Typeset";
+label("editions",t("旧版 ","Baseline ") + report.old_page_count + t(" ページ　→　改訂版 "," pages  →  Revised ") + report.new_page_count + t(" ページ"," pages"));
+label("physical",t("差分のあるページ","Changed pages"));
+label("pages",report.changed_pages.length);
+label("candidate",t("改訂版の文字変更ページ","Revised text pages"));
+const priority = new Set(revisions.flatMap(s => s.new.map(l => l.page)));
+$("priority").append(el("strong", priority.size));
+label("progress-title",t("一覧の判定済み","Reviewed in tab"));
+label("save",t("記録を保存","Export notes"));
+label("resume",t("記録を読込","Import notes"));
+label("next",t("次へ →","Next →"));
+label("prev",t("← 前へ","← Previous"));
+label("decision",t("この項目の判定","Decision"));
+label("advance",t("次の未確認へ →","Next open item →"));
+label("tip",t("判定とメモは「記録を保存」で書き出せます。","Use Export notes to keep decisions and comments."));
+label("foot",t("このファイルには改訂前の文章も含まれます。原稿と同じ管理区分で扱ってください。計測は手動開始で、画面を離れると停止します。","This file contains earlier text. Handle it like the manuscript. Start the timer manually. Hiding this tab pauses it."));
+$("search").placeholder = t("語句・ページを検索","Search text or page");
+$("memo").placeholder = t("修正指示や確認事項をメモ","Add an editorial note");
+for (const [id, name] of [["search",$("search").placeholder],["memo",$("memo").placeholder],["section",t("章","Chapter")],["status",t("判定","Status")]]) $(id).setAttribute("aria-label", name);
+for (const [key, name] of Object.entries(modes)) {
+  const button = el("button",name+"  "+all[key].length);
+  button.dataset.key = key;
+  button.addEventListener("click", () => changeMode(key));
+  $("tabs").append(button);
+}
+for (const [key,name] of Object.entries(states)) {
+  const button = el("button",name);
+  button.dataset.key = key;
+  button.addEventListener("click", () => {
+    const next = visible[visible.indexOf(selected)+1];
+    decisions.set(selected.id, { ...decision(selected), state:key });
+    dirty = true;
+    filter(selected, next);
+  });
+  $("choices").append(button);
+}
+$("status").add(new Option(t("すべての判定","All statuses"),""));
+for (const [k,v] of Object.entries(states)) $("status").add(new Option(v,k));
+function changeMode(key) {
+  mode = key;
+  $("section").replaceChildren(new Option(t("すべての章","All chapters"),""));
+  for (const title of new Set(all[key].map(i => i.title))) $("section").add(new Option(title,title));
+  $("search").value = $("status").value = "";
+  label("scope",explanations[key]);
+  for (const tab of $("tabs").children) tab.setAttribute("aria-pressed",String(tab.dataset.key === key));
+  filter();
+}
+function filter(preferred, next) {
+  const query = $("search").value.trim().toLowerCase();
+  const chapter = $("section").value, status = $("status").value;
+  visible = all[mode].filter(item => {
+    if ((chapter && item.title !== chapter) || (status && decision(item).state !== status)) return false;
+    const other = query && typeof item.other === "function" ? item.other() : item.other;
+    return !query || [item.title,item.pages,item.body,other,decision(item).note].join(" ").toLowerCase().includes(query);
+  });
+  const reviewed = all[mode].filter(item => decision(item).state !== "open").length;
+  label("progress",reviewed+" / "+all[mode].length);
+  $("meter").max = all[mode].length || 1;
+  $("meter").value = reviewed;
+  $("meter").setAttribute("aria-label",$("progress-title").textContent);
+  label("results",visible.length+t(" 件表示　未確認 "," shown · Open ")+visible.filter(i => decision(i).state === "open").length);
+  $("list").replaceChildren();
+  for (const item of visible) {
+    const row = el("button",null,"row");
+    const top = el("span",null,"flex between");
+    const flag = decision(item).state;
+    top.append(el("span",item.pages,"meta"),el("span",states[flag],"flag "+flag));
+    row.append(top,el("span",item.body.slice(0,140),"summary"));
+    row.addEventListener("click",() => select(item));
+    $("list").append(row);
+  }
+  select(visible.includes(preferred) ? preferred : visible.includes(next) ? next : visible[0]);
+}
+function addPdf(label, file, page) {
+  if (!file || !page || page > report.new_page_count) return;
+  const a = el("a", label+" · "+pageRange(page)+" ↗");
+  a.href = "./"+encodeURIComponent(file)+"#page="+page;
+  a.target = "_blank"; a.rel = "noopener noreferrer";
+  $("links").append(a);
+}
+// Align words within each candidate. Bound the matrix and fall back to equal
+// edges for long paragraphs. Keep the original line breaks in both columns.
+const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(ja ? "ja" : "en",{granularity:"word"}) : null;
+function highlights(span) {
+  function tokenize(lines) {
+    return lines.map(({ text }) => {
+      const parts = segmenter && text.length <= 8192 ? Array.from(segmenter.segment(text), s => s.segment) : [text];
+      return parts.map(value => ({value,changed:true}));
+    });
+  }
+  const old = tokenize(span.old), revised = tokenize(span.new);
+  const a = old.flat(), b = revised.flat();
+  const m = a.length, n = b.length;
+  function match(i,j) { a[i].changed = b[j].changed = false; }
+  if (m && n && (m+1)*(n+1) <= 400000) {
+    const w = n+1, table = new Uint32Array((m+1)*w);
+    for (let i=m-1; i>=0; i--) for (let j=n-1; j>=0; j--) {
+      const k = i*w+j;
+      table[k] = a[i].value === b[j].value ? 1+table[k+w+1] : Math.max(table[k+w],table[k+1]);
+    }
+    let i=0,j=0;
+    while(i<m && j<n) {
+      if (a[i].value===b[j].value) match(i++,j++);
+      else if (table[(i+1)*w+j] >= table[i*w+j+1]) i++;
+      else j++;
+    }
+  } else {
+    let p=0, q=0;
+    while (p < Math.min(m,n) && a[p].value===b[p].value) { match(p,p); p++; }
+    while (q < Math.min(m,n)-p && a[m-1-q].value===b[n-1-q].value) { match(m-1-q,n-1-q); q++; }
+  }
+  return {old,new:revised};
+}
+function edition(span, side, tokens) {
+  const before = side === "old";
+  const lines = span[side], context = span[side+"_context"];
+  const box = el("section",null,"edition "+(before ? "before":"after"));
+  const tag = before ? t("旧版","Baseline") : t("改訂版","Revised");
+  box.append(el("h3",tag+"  ·  "+(lines.length ? pageRange(lines[0].page,lines.at(-1).page) : before ? t("追記","Insertion") : t("削除","Deletion"))));
+  const text = el("div",null,"text");
+  if (!lines.length) {
+    text.append(el("small",context ? t("照合位置の参考行 · ","Nearby context · ")+pageRange(context.page) : t("対応する行なし","No matching line")));
+    if (context) text.append(el("p",context.text,"muted"));
+  } else {
+    let page;
+    for (const [index,line] of lines.entries()) {
+      if (page !== line.page && lines[0].page !== lines.at(-1).page) text.append(el("span",pageRange(line.page),"page"));
+      page = line.page;
+      const p = el("p");
+      let last, node;
+      for (const token of tokens[side][index]) {
+        if (last !== token.changed) {
+          last = token.changed;
+          node = el(last ? "mark" : "span");
+          p.append(node);
+        }
+        node.append(document.createTextNode(token.value));
+      }
+      text.append(p);
+    }
+  }
+  box.append(text);
+  return box;
+}
+function select(item) {
+  selected = item;
+  $("empty").hidden = Boolean(item);
+  $("detail").hidden = !item;
+  if (!item) {
+    label("empty",all[mode].length ? t("該当する項目はありません。","No matches.") :
+      (mode === "text" || mode === "refs") ? t("行テキストの変更候補はありません。","No text changes detected.") :
+      mode === "page" ? t("ページ差分はありません。","No page changes detected.") : t("組版の指摘はありません。","No layout findings."));
+    return;
+  }
+  const index = visible.indexOf(item);
+  for (const [i,row] of Array.from($("list").children).entries()) {
+    row.setAttribute("aria-current",String(i === index));
+    if (i === index) {
+      const root = $("list"), rect = row.getBoundingClientRect(), bounds = root.getBoundingClientRect();
+      if (rect.top < bounds.top) root.scrollTop += rect.top - bounds.top;
+      if (rect.bottom > bounds.bottom) root.scrollTop += rect.bottom - bounds.bottom;
+    }
+  }
+  label("number",(index+1)+" / "+visible.length+"   ·   "+item.pages);
+  $("prev").disabled = index === 0;
+  $("next").disabled = index === visible.length-1;
+  $("advance").disabled = !visible.some(i => i !== item && decision(i).state === "open");
+  label("subject",item.title);
+  const content = $("content");
+  content.replaceChildren();
+  if (item.span) {
+    const cols = el("div",null,"cols");
+    const tokens = highlights(item.span);
+    cols.append(edition(item.span,"old",tokens),edition(item.span,"new",tokens));
+    content.append(cols);
+  } else if (item.issue) {
+    content.append(el("p",item.body));
+  } else {
+    content.append(el("p",item.body));
+    for (const c of groups.get(item.page) || []) {
+      const d = el("details");
+      const xy = [c.rect.x,c.rect.y].map(n => n.toFixed(1)).join(", ");
+      d.append(el("summary",kinds[c.kind]+" · "+xy+" pt · "+(c.new_text || c.old_text || t("図形・背景・ページ設定","Graphic, background or page geometry"))));
+      if (c.old_text) d.append(el("p","− "+c.old_text));
+      if (c.new_text) d.append(el("p","+ "+c.new_text));
+      d.append(el("small",c.rect.w.toFixed(1)+" × "+c.rect.h.toFixed(1)+" pt"));
+      content.append(d);
+    }
+  }
+  $("links").replaceChildren();
+  addPdf(t("改訂版 PDF","Revised PDF"),data.revised,item.page);
+  addPdf(t("赤字 PDF","Redline PDF"),data.proof,item.page);
+  if (item.span && item.page) {
+    const page = all.page.find(p => p.page === item.page);
+    if (page) {
+      const button = el("button",t("このページの全差分","All changes on page"));
+      button.addEventListener("click", () => { changeMode("page"); select(page); });
+      $("links").append(button);
+    }
+  }
+  $("memo").value = decision(item).note;
+  for (const b of $("choices").children) b.setAttribute("aria-pressed",String(b.dataset.key === decision(item).state));
+}
+$("prev").onclick = () => select(visible[visible.indexOf(selected)-1]);
+$("next").onclick = () => select(visible[visible.indexOf(selected)+1]);
+$("advance").onclick = () => {
+  const n = visible.indexOf(selected);
+  select([...visible.slice(n+1),...visible.slice(0,n)].find(i => decision(i).state === "open"));
+};
+for (const id of ["search","section","status"]) $(id).addEventListener("input", () => filter(selected));
+$("memo").addEventListener("input", () => {
+  decisions.set(selected.id,{ ...decision(selected), note:$("memo").value });
+  dirty = true;
+});
+let elapsed = 0, started = null;
+const seconds = () => Math.floor((elapsed+(started === null ? 0 : performance.now()-started))/1000);
+function tick() {
+  const value = seconds();
+  label("clock",[Math.floor(value/3600),Math.floor(value/60)%60,value%60].map(x => String(x).padStart(2,"0")).join(":"));
+  label("timer",started === null ? t("計測開始","Start timer") : t("一時停止","Pause"));
+}
+function pause() {
+  if (started !== null) elapsed += performance.now()-started;
+  started = null;
+  tick();
+}
+$("timer").onclick = () => {
+  if (started !== null) pause();
+  else { started = performance.now(); dirty = true; tick(); }
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
+setInterval(tick,1000);
+async function signature() {
+  const buffer = new TextEncoder().encode(source);
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256",buffer));
+  return Array.from(bytes,x => x.toString(16).padStart(2,"0")).join("");
+}
+$("save").onclick = async () => {
+  pause();
+  try {
+    const reportId = await signature();
+    const entries = total.map(item => ({id:item.id, pages:item.pages, ...decision(item)}));
+    const result = {version:1,reportId,activeSeconds:seconds(),entries};
+    const link = el("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:"application/json"}));
+    link.download = "review-"+reportId.slice(0,10)+".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href),5000);
+    dirty = false;
+    notify(t("記録を書き出しました。内容には校正メモが含まれます。","Exported a record including your comments."));
+  } catch { notify(t("保存できません。ローカルファイルか HTTPS で開いてください。","Open from a local file or HTTPS to export.")); }
+};
+$("resume").onclick = () => $("file").click();
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  if (!file) return;
+  $("file").value = "";
+  try {
+    if (file.size > 32*1024*1024) throw Error();
+    const result = JSON.parse(await file.text());
+    if (result.version !== 1 || result.reportId !== await signature() ||
+        !Number.isSafeInteger(result.activeSeconds) || result.activeSeconds < 0 ||
+        !Array.isArray(result.entries) || result.entries.length !== total.length) throw Error();
+    const next = new Map();
+    result.entries.forEach(({id,note,state},index) => {
+      if (id !== total[index].id || typeof note !== "string" || note.length > 4000 ||
+          typeof state !== "string" || !Object.hasOwn(states,state)) throw Error();
+      next.set(id,{note,state});
+    });
+    if (dirty && !confirm(t("保存していない記録を置き換えますか？","Replace unsaved notes?"))) return;
+    pause(); elapsed = result.activeSeconds*1000; tick();
+    decisions.clear();
+    next.forEach((value,id) => decisions.set(id,value));
+    dirty = false;
+    filter(selected);
+    notify(t("記録を読み込みました。","Imported notes."));
+  } catch { notify(t("この校正用の記録ではないか、内容が不正です。","Invalid notes or a different revision.")); }
+};
+tick();
+changeMode(mode);
+</script>
+</body>
+</html>
