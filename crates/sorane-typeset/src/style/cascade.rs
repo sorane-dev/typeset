@@ -172,8 +172,9 @@ impl<'a> RuleBucket<'a> {
             visit(&self.universal);
         }
 
-        // Emit declarations in deterministic rule order, deduplicating identical property names
-        // within each rule (keeping the last normal and last `!important` declaration per name).
+        // Keep the last normal and last important declaration per name in each rule.
+        // The font shorthand needs earlier candidates until variable substitution
+        // and grammar validation. They count against the same per-element limit.
         let mut rules: Vec<IndexedSelector<'a>> = winning_rules.into_values().collect();
         rules.sort_by_key(|r| (r.is_ua, r.rule.source_order));
         for item in rules {
@@ -182,7 +183,9 @@ impl<'a> RuleBucket<'a> {
                 last_idx_by_key.insert((decl.name.as_str(), decl.important), idx);
             }
             for (idx, decl) in item.rule.declarations.iter().enumerate() {
-                if last_idx_by_key.get(&(decl.name.as_str(), decl.important)) != Some(&idx) {
+                if decl.name != "font"
+                    && last_idx_by_key.get(&(decl.name.as_str(), decl.important)) != Some(&idx)
+                {
                     continue;
                 }
                 if matched.len() >= MAX_MATCHED_DECLS_PER_ELEMENT {

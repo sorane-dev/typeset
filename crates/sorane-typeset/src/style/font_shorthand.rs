@@ -166,5 +166,14 @@ mod tests {
             assert_eq!(s.font_weight, 700, "{bad}");
             assert_eq!(s.font_family.as_deref(), Some("monospace"), "{bad}");
         }
+
+        let s = computed(
+            "font:8pt serif !important; font:italic 13pt !important; font:12pt sans-serif",
+        );
+        assert_eq!(s.font_size_pt, 8.);
+        assert_eq!(s.font_family.as_deref(), Some("serif"));
+        let s = computed("font:8pt serif; font:11pt monospace; font:italic 13pt");
+        assert_eq!(s.font_size_pt, 11.);
+        assert_eq!(s.font_family.as_deref(), Some("monospace"));
     }
 }
