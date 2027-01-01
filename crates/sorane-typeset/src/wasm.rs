@@ -552,6 +552,8 @@ mod bindings {
         let effective_fonts = fonts.inner.effective_for_stylesheet(&doc.stylesheet);
         let tree =
             paginate_document(&doc, &effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
+        let pdf_opts = pdf_opts.with_document_defaults(&doc);
+        let pdf_meta = pdf_meta.with_fallback(&crate::pdf::PdfMetadata::from_dom(&doc.dom));
         let mut non_strict = prepress.clone();
         non_strict.strict_preflight = false;
         let report = match crate::pdf::render_pdf_with_prepress(

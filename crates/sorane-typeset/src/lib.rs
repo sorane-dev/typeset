@@ -197,10 +197,7 @@ pub fn render_html_to_pdf_with_prepress(
     let doc = prepare_document(html, extra_css);
     let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
     let tree = paginate_document(&doc, &effective_fonts)?;
-    let mut effective_opts = pdf_options.clone();
-    if effective_opts.lang.is_none() {
-        effective_opts.lang = doc.lang.clone();
-    }
+    let effective_opts = pdf_options.clone().with_document_defaults(&doc);
     let dom_meta = PdfMetadata::from_dom(&doc.dom);
     let effective_meta = metadata.clone().with_fallback(&dom_meta);
     let pdf_bytes = crate::pdf::render_pdf_with_prepress(

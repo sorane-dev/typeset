@@ -225,6 +225,21 @@ pub struct PdfOptions {
     pub output_intent_name: Option<String>,
 }
 
+impl PdfOptions {
+    /// Fill missing title and language from a prepared HTML document. Explicit
+    /// values supplied by the caller always take precedence.
+    #[must_use]
+    pub fn with_document_defaults(mut self, doc: &crate::TypesetDocument) -> Self {
+        if self.title.is_none() {
+            self.title = doc.dom.title();
+        }
+        if self.lang.is_none() {
+            self.lang.clone_from(&doc.lang);
+        }
+        self
+    }
+}
+
 impl Default for PdfOptions {
     fn default() -> Self {
         Self {

@@ -223,6 +223,44 @@ mod cli_tests {
     }
 
     #[test]
+    fn cli_html_title_is_independent_of_strict_layout() {
+        let dir = temp_dir("title");
+        let input = dir.join("sample.html");
+        fs::write(
+            &input,
+            "<html lang='ja'><title>配布資料</title><p>本文</p></html>",
+        )
+        .unwrap();
+        let render = |name: &str, args: &[&str]| {
+            let pdf = dir.join(name);
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_sorane-typeset"));
+            push_test_font_args(&mut cmd);
+            let out = cmd
+                .args(["--pdf-standard", "pdf-a3b-ua1"])
+                .args(args)
+                .arg("-o")
+                .arg(&pdf)
+                .arg(&input)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            fs::read(pdf).unwrap()
+        };
+        let implicit = render("normal.pdf", &[]);
+        assert_eq!(implicit, render("strict.pdf", &["--strict-layout"]));
+        assert_eq!(implicit, render("same.pdf", &["--title", "配布資料"]));
+        assert_ne!(
+            implicit,
+            render("override.pdf", &["--strict-layout", "--title", "別の題名"])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cli_renders_markdown_to_deterministic_pdf_and_ir_json() {
         let out_dir = temp_dir("md");
         let pdf1 = out_dir.join("book1.pdf");
