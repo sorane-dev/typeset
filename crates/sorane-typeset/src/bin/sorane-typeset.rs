@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod revision;
+
 use std::{
     collections::BTreeSet,
     env,
@@ -29,7 +31,7 @@ use sorane_mark::{
 };
 use sorane_typeset::{
     catalog::{paginate_catalog, parse_catalog_json},
-    diff::build_revision_proof_tree,
+    diff::{build_revision_proof_tree, diff_fragment_trees},
     epub::{
         EpubAsset, EpubOptions, EpubWritingMode, render_html_to_epub,
         render_webpub_chapters_to_epub, render_webpub_manifest_file_to_epub_with_transform,
@@ -151,9 +153,10 @@ CSS, PDF & EPUB options:
       --debug-layout                Overlay DTP proofing guides (margins, baseline grid, overflows)
       --book-plan                   Print commercial book structure / signature plan (台割) to stderr
       --book-plan-json PATH         Write book structure / signature plan JSON diagnostics
-      --diff-against OLD_FILE       Compare paginated layout against a baseline HTML/Markdown edition
+      --diff-against OLD_INPUT      Compare paginated editions, including WebPub and sorane-mark.toml
       --diff-pdf PATH               Write redline visual revision proof PDF (highlights + outer-margin change bars)
       --diff-json PATH              Write structured JSON revision diff report
+      --diff-html PATH              Write an offline review with cross-page text and all page changes
       --cover PATH                  EPUB cover image file (PNG, JPEG, WebP, SVG; max 16 MiB)
       --publisher TEXT              EPUB dc:publisher metadata
       --rights TEXT                 EPUB dc:rights copyright/license statement
@@ -239,6 +242,7 @@ struct CliConfig {
     diff_against: Option<PathBuf>,
     diff_pdf: Option<PathBuf>,
     diff_json: Option<PathBuf>,
+    diff_html: Option<PathBuf>,
     epub_cover: Option<PathBuf>,
     epub_publisher: Option<String>,
     epub_rights: Option<String>,
@@ -293,6 +297,7 @@ impl Default for CliConfig {
             diff_against: None,
             diff_pdf: None,
             diff_json: None,
+            diff_html: None,
             epub_cover: None,
             epub_publisher: None,
             epub_rights: None,
@@ -862,6 +867,9 @@ where
             "--diff-pdf" => {
                 cfg.diff_pdf = Some(PathBuf::from(next_value(&mut args, "--diff-pdf")?));
             }
+            "--diff-html" => {
+                cfg.diff_html = Some(PathBuf::from(next_value(&mut args, "--diff-html")?));
+            }
             "--diff-json" => {
                 cfg.diff_json = Some(PathBuf::from(next_value(&mut args, "--diff-json")?));
             }
@@ -949,7 +957,66 @@ where
     {
         return Err("--layout-report requires its own output file".into());
     }
+    if cfg.diff_against.is_none()
+        && (cfg.diff_pdf.is_some() || cfg.diff_json.is_some() || cfg.diff_html.is_some())
+    {
+        return Err(
+            "--diff-pdf, --diff-json and --diff-html require --diff-against OLD_INPUT".into(),
+        );
+    }
+    if let Some(baseline) = &cfg.diff_against {
+        validate_revision_paths(&cfg, baseline)?;
+    }
     Ok(Some(cfg))
+}
+
+// A proof may be written alongside the book. Protect both entry points
+// (including the implicit manifest of a directory) and keep reports separate.
+fn validate_revision_paths(cfg: &CliConfig, baseline: &Path) -> Result<(), String> {
+    if detect_output_format(cfg) == OutputFormat::Epub {
+        return Err("--diff-against requires paginated output or check mode".into());
+    }
+    fn key(path: &Path) -> PathBuf {
+        if let Ok(resolved) = fs::canonicalize(path) {
+            return resolved;
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        match (fs::canonicalize(parent), path.file_name()) {
+            (Ok(dir), Some(file)) => dir.join(file),
+            _ => path.to_path_buf(),
+        }
+    }
+    let mut paths = BTreeSet::new();
+    for input in [Path::new(&cfg.input), baseline] {
+        paths.insert(key(input));
+        if input.is_dir() {
+            paths.insert(key(&input.join("publication.json")));
+            paths.insert(key(&input.join("sorane-mark.toml")));
+        }
+    }
+    let outputs = [
+        (cfg.out != "-").then(|| Path::new(&cfg.out)),
+        cfg.dump_ir.as_deref(),
+        cfg.layout_report.as_deref(),
+        cfg.book_plan_json.as_deref(),
+        cfg.preflight_json.as_deref(),
+        cfg.preflight_html.as_deref(),
+        cfg.diff_json.as_deref(),
+        cfg.diff_html.as_deref(),
+        cfg.diff_pdf.as_deref(),
+    ];
+    for path in outputs.into_iter().flatten() {
+        if path == Path::new("-") || !paths.insert(key(path)) {
+            return Err(format!(
+                "each revision report requires its own output file: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_font_spec(spec: &str) -> Result<(PathBuf, Option<u32>), String> {
@@ -1618,11 +1685,11 @@ fn has_explicit_print_cli_opts(cfg: &CliConfig) -> bool {
 }
 
 fn run_webpub_mode(
+    input_path: &Path,
     cfg: &CliConfig,
     css_refs: &[&str],
     fonts: &FontBundle,
 ) -> Result<(FragmentTree, Vec<u8>), String> {
-    let input_path = Path::new(&cfg.input);
     let (dir, manifest_path) = if input_path.is_dir() {
         (input_path, input_path.join("publication.json"))
     } else {
@@ -1721,11 +1788,11 @@ fn run_webpub_mode(
 }
 
 fn run_project_config_mode(
+    input_path: &Path,
     cfg: &CliConfig,
     css_refs: &[&str],
     fonts: &FontBundle,
 ) -> Result<(FragmentTree, Vec<u8>), String> {
-    let input_path = Path::new(&cfg.input);
     let (project_dir, toml_path) = if input_path.is_dir() {
         (input_path, input_path.join("sorane-mark.toml"))
     } else {
@@ -2606,8 +2673,10 @@ fn run() -> Result<(), String> {
             };
             (tree, pdf_bytes)
         }
-        InputMode::WebPub => run_webpub_mode(&cfg, &css_refs, &fonts)?,
-        InputMode::ProjectConfig => run_project_config_mode(&cfg, &css_refs, &fonts)?,
+        InputMode::WebPub => run_webpub_mode(Path::new(&cfg.input), &cfg, &css_refs, &fonts)?,
+        InputMode::ProjectConfig => {
+            run_project_config_mode(Path::new(&cfg.input), &cfg, &css_refs, &fonts)?
+        }
         InputMode::Html | InputMode::Legislation | InputMode::Markdown => {
             let source = read_input_text(&cfg.input)?;
             let html = match mode {
@@ -2816,7 +2885,16 @@ fn run() -> Result<(), String> {
     if let Some(ref old_path) = cfg.diff_against {
         let old_path_str = old_path.to_string_lossy();
         let old_tree = paginate_baseline_for_diff(&old_path_str, &cfg, &css_refs, &fonts)?;
-        let (proof_tree, diff_report) = build_revision_proof_tree(&old_tree, &tree);
+        let (proof_tree, diff_report) = if cfg.diff_pdf.is_some() {
+            let (proof, report) = build_revision_proof_tree(&old_tree, &tree);
+            (Some(proof), report)
+        } else {
+            (None, diff_fragment_trees(&old_tree, &tree))
+        };
+        if let Some(path) = &cfg.diff_html {
+            revision::write_review(path, &cfg, &old_tree, &tree, &diff_report)?;
+        }
+        drop(old_tree);
         if let Some(ref json_path) = cfg.diff_json {
             let json = serde_json::to_string_pretty(&diff_report)
                 .map_err(|e| format!("failed to serialize diff report JSON: {e}"))?;
@@ -2827,7 +2905,7 @@ fn run() -> Result<(), String> {
                 )
             })?;
         }
-        if let Some(ref diff_pdf_path) = cfg.diff_pdf {
+        if let (Some(diff_pdf_path), Some(proof_tree)) = (&cfg.diff_pdf, proof_tree) {
             let diff_pdf_bytes = render_pdf_with_prepress(
                 &proof_tree,
                 &fonts,
@@ -2860,8 +2938,6 @@ fn run() -> Result<(), String> {
             total_removed,
             total_modified,
         );
-    } else if cfg.diff_pdf.is_some() || cfg.diff_json.is_some() {
-        return Err("--diff-pdf and --diff-json require --diff-against OLD_FILE".to_owned());
     }
 
     if let Some(ir_path) = &cfg.dump_ir {
@@ -3023,9 +3099,13 @@ fn paginate_baseline_for_diff(
             let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
             paginate_document(&doc, &effective_fonts).map_err(|e| e.to_string())
         }
-        InputMode::WebPub | InputMode::ProjectConfig => Err(format!(
-            "--diff-against does not support manifest/project mode for {baseline_path:?}; pass an HTML or Markdown file"
-        )),
+        InputMode::WebPub => {
+            run_webpub_mode(Path::new(baseline_path), cfg, css_refs, fonts).map(|(tree, _)| tree)
+        }
+        InputMode::ProjectConfig => {
+            run_project_config_mode(Path::new(baseline_path), cfg, css_refs, fonts)
+                .map(|(tree, _)| tree)
+        }
     }
 }
 

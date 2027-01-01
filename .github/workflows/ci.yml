@@ -141,6 +141,7 @@ jobs:
       - name: Compare native CLI and Wasm PDF output (full and compact)
         run: |
           cargo build --locked -p sorane-typeset --features cli --bin sorane-typeset
+          node scripts/test-revision-review.mjs target/debug/sorane-typeset
           crates/sorane-typeset/wasm/build.sh "$RUNNER_TEMP/sorane-typeset-wasm"
           node scripts/test-typeset-wasm.mjs "$RUNNER_TEMP/sorane-typeset-wasm" target/debug/sorane-typeset --browser
           node scripts/test-typeset-wasm.mjs "$RUNNER_TEMP/sorane-typeset-wasm" target/debug/sorane-typeset --compact --browser
