@@ -212,6 +212,10 @@ fn build_math_kern_table(gid: u16, upem: i16) -> Vec<u8> {
     tbl
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn v07_border_styles_per_corner_radius_and_background_images() {
     let fonts = load_fonts();
@@ -661,6 +665,10 @@ fn v07_mathml_mlabeledtr_numbering_and_display_line_breaking() {
     assert_eq!(pdf1, pdf2, "WS3 MathML PDF must be byte-identical");
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn v07_vertical_comparison_with_image_nested_table_and_footnote() {
     let fonts = load_fonts();

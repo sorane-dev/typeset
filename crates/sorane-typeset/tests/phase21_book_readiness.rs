@@ -153,6 +153,10 @@ const PNG_1X1: &[u8] = &[
     0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn local_image_inlining_handles_relative_assets_and_blocks_escapes() {
     let base = temp_dir("local-img");
@@ -226,6 +230,10 @@ fn local_image_inlining_handles_relative_assets_and_blocks_escapes() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn mermaid_svg_foreign_object_renders_visible_text_labels() {
     let fonts = load_fonts();
@@ -267,6 +275,10 @@ fn mermaid_svg_foreign_object_renders_visible_text_labels() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn cover_flexbox_respects_height_nested_flex_object_fit_and_heading_size() {
     let fonts = load_fonts();

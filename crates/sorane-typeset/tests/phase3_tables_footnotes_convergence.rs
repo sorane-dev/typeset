@@ -338,6 +338,10 @@ p {{ margin: 0; font-size: 10pt; }}
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn phase3_multipass_convergence_toc_leaders_and_xref_target_counter() {
     let fonts = load_test_fonts();
@@ -490,6 +494,10 @@ fn find_contiguous_phrase_pos(page: &PageFragment, phrase: &str) -> Option<(f32,
     None
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn phase3_taffy_grid_and_flex_side_by_side_layout() {
     let fonts = load_test_fonts();

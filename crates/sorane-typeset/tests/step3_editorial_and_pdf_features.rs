@@ -526,6 +526,10 @@ fn list_style_position_inside_vs_outside_and_column_width() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn mix_blend_mode_clip_path_and_text_shadow_pdf_and_determinism() {
     let fonts = load_test_fonts();

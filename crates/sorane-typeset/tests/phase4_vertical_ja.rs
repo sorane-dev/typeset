@@ -172,6 +172,10 @@ fn phase4_ivs_format14_and_vert_gsub_shaping() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn phase4_vertical_ja_book_end_to_end_pdf_and_rtl_spread() {
     let fonts = load_ja_test_fonts();
@@ -332,6 +336,10 @@ fn phase4_vertical_ja_book_end_to_end_pdf_and_rtl_spread() {
     }
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn phase4_ruby_tate_chu_yoko_and_emphasis_geometry() {
     let fonts = load_ja_test_fonts();

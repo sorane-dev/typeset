@@ -56,6 +56,23 @@ fn wasm_parse_pdf_options_json_handles_defaults_standards_and_errors() {
     assert!(parse_pdf_options_json(Some("{not-json")).is_err());
 }
 
+#[cfg(not(feature = "svg"))]
+#[test]
+fn compact_renders_text_and_reports_unsupported_svg() {
+    use sorane_typeset::{TypesetError, font::FontBundle, pdf::PdfOptions, render_html_to_pdf};
+
+    let mut fonts = FontBundle::new();
+    let bytes = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap();
+    fonts.add_font(FontRole::Regular, bytes, 0).unwrap();
+    let render = |html| render_html_to_pdf(html, &[], &fonts, &PdfOptions::default());
+    let (_, pdf) = render("<p>Compact</p>").unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><circle cx="15" cy="15" r="5"/></svg>"#;
+    assert!(
+        matches!(render(svg), Err(TypesetError::SvgDecode(message)) if message.contains("requires the `svg` feature"))
+    );
+}
+
 #[cfg(feature = "cli")]
 mod cli_tests {
     use std::{

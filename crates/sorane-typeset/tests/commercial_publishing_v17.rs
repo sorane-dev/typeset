@@ -758,6 +758,10 @@ fn p2_rgb_to_cmyk_separation_clears_pf04_and_renders_plates_heatmap_and_html_cer
 // P3: Spread-spanning figures, Book structure plan & Running header fit
 // ============================================================================
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn p3_spread_spanning_figure_horizontal_ltr_and_vertical_rl() {
     let fonts = load_test_fonts();

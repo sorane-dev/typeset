@@ -610,6 +610,10 @@ fn assert_fragment_tree_invariants(label: &str, tree: &FragmentTree, allow_outer
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn v11_offline_pdf_standards_matrix_audit() {
     let fonts = load_fonts();
@@ -773,6 +777,10 @@ fn v11_offline_pdf_standards_matrix_audit() {
     }
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn v11_seven_archetype_corpus_visual_and_geometric_audit() {
     let fonts = load_fonts();

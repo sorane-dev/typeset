@@ -58,6 +58,10 @@ fn load_fonts() -> FontBundle {
     bundle
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn c1_booktabs_table_borders_padding_font_size_valign_and_rich_cells() {
     let fonts = load_fonts();
