@@ -182,6 +182,52 @@ fn baseline_grid_aligns_paragraphs_across_headings_and_columns() {
 }
 
 #[test]
+fn automatic_justification_preserves_natural_space_before_long_tokens() {
+    let fonts = load_test_fonts();
+    let render = |align: &str| {
+        let html = format!(
+            r#"<!doctype html><style>
+        @page {{ size:270pt 300pt; margin:20pt }}
+        body {{ margin:0; font-size:10pt; line-height:15pt }}
+        p {{ text-align:{align} }}
+        </style><p>Alpha Beta Gamma Supercalifragilisticexpialidociousword end.</p>"#
+        );
+        paginate_document(&prepare_document(&html, &[]), &fonts).unwrap()
+    };
+    let tree = render("justify");
+    let natural = render("left");
+    let first_line = |t: &sorane_typeset::layout::FragmentTree| {
+        let mut first = None;
+        let mut s = String::new();
+        let mut advances = Vec::new();
+        for ti in &t.pages[0].items {
+            if let DrawItem::TextRun {
+                text,
+                baseline_y,
+                glyphs,
+                ..
+            } = &ti.item
+            {
+                if (*first.get_or_insert(*baseline_y) - *baseline_y).abs() > 0.1 {
+                    break;
+                }
+                s.push_str(text);
+                advances.extend(glyphs.iter().map(|g| g.x_advance_pt));
+            }
+        }
+        (s, advances)
+    };
+    assert_eq!(first_line(&tree).0.trim(), "Alpha Beta Gamma");
+    assert_eq!(first_line(&tree), first_line(&natural));
+    assert!(
+        !tree
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "loose-justified-line")
+    );
+}
+
+#[test]
 fn layout_diagnostics_detects_overflows_and_loose_justified_lines_with_debug_overlay() {
     let fonts = load_test_fonts();
     let icc = make_minimal_cmyk_icc();
@@ -193,12 +239,12 @@ fn layout_diagnostics_detects_overflows_and_loose_justified_lines_with_debug_ove
   @page { size: 120mm 90mm; margin: 15mm; }
   body { font-size: 10pt; line-height: 15pt; --sorane-baseline-grid: 15pt; color: device-cmyk(0%, 0%, 0%, 100%); }
   .overflow-line { white-space: nowrap; }
-  .loose { text-align: justify; width: 70mm; }
+  .loose { text-align: justify; text-align-last: justify; width: 70mm; }
 </style>
 </head>
 <body>
   <p class="overflow-line">THIS_IS_AN_UNBREAKABLE_NOWRAP_LINE_THAT_INTENTIONALLY_OVERFLOWS_THE_RIGHT_CONTENT_MARGIN_BY_A_LARGE_AMOUNT</p>
-  <p class="loose">Alpha Beta Gamma Supercalifragilisticexpialidociouswordthatforcesahugegap end.</p>
+  <p class="loose">Alpha Beta Gamma</p>
 </body>
 </html>"#;
 

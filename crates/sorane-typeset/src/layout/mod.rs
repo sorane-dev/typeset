@@ -642,6 +642,8 @@ struct Paginator<'a> {
     active_vertical_grid: Option<VerticalGrid>,
     right_inset_pt: f32,
     probing_avoid: bool,
+    // A table or code block following a heading at the top of a fresh page.
+    fragment_after_heading: Option<BoxId>,
     layout_depth: usize,
     pub(in crate::layout) inline_collect_depth: usize,
     pub(in crate::layout) quote_depth: usize,
@@ -831,6 +833,7 @@ impl<'a> Paginator<'a> {
             active_vertical_grid: None,
             right_inset_pt: 0.0,
             probing_avoid: false,
+            fragment_after_heading: None,
             layout_depth: 0,
             inline_collect_depth: 0,
             quote_depth: 0,
@@ -2896,6 +2899,116 @@ impl<'a> Paginator<'a> {
         true
     }
 
+    fn is_heading(&self, id: BoxId) -> bool {
+        matches!(
+            self.tree.get(id).tag.as_deref(),
+            Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        )
+    }
+
+    // The heading estimate cannot see the final height of a table or code block.
+    // Keep the first pass when any body content fits. Otherwise replay the pair
+    // once from a fresh page, including counters, anchors and running strings.
+    fn layout_flow_children(&mut self, children: &[BoxId], indent_pt: f32) {
+        let mut i = 0;
+        while i < children.len() {
+            let id = children[i];
+            let b = self.tree.get(id);
+            if !self.doc.reading_progression.is_vertical()
+                && self.current.col_count == 1
+                && self.speculative_depth == 0
+                && self.pending_break.is_none()
+                && b.style.break_after == BreakValue::Avoid
+                && self.is_heading(id)
+                && let Some(next) = self.next_visible_sibling[id.0]
+                && self.tree.get(next).style.break_inside == BreakInside::Avoid
+                && [b, self.tree.get(next)].iter().all(|item| {
+                    item.style.float == FloatValue::None
+                        && item.style.position == PositionValue::Static
+                        && !item.style.break_before.forces_page_break()
+                        && item.style.page.is_none()
+                        && item.style.column_count.is_none()
+                })
+                && let Some(offset) = children[i + 1..].iter().position(|&cid| cid == next)
+            {
+                let end = i + offset + 2;
+                self.layout_heading_pair(&children[i..end], indent_pt);
+                i = end;
+            } else {
+                self.layout_box(id, indent_pt);
+                i += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn layout_heading_pair(&mut self, pair: &[BoxId], indent_pt: f32) {
+        let first = self.completed.len();
+        let snapshot = self.begin_speculative();
+        let fresh = !self.current.has_content;
+        self.layout_box(pair[0], indent_pt);
+        let at_top = fresh || self.completed.len() != first;
+        self.layout_after_heading(&pair[1..], indent_pt, at_top);
+        if !at_top
+            && let Some(page) = self.completed.get(first)
+            && page
+                .fragment
+                .items
+                .iter()
+                .skip(snapshot.current.items.len())
+                .rev()
+                .find(|item| {
+                    !matches!(item.tag, SemanticTag::Artifact | SemanticTag::Footnote)
+                        && match &item.item {
+                            DrawItem::TextRun { text, .. } => !text.trim().is_empty(),
+                            DrawItem::RasterImage { .. } | DrawItem::Svg { .. } => true,
+                            _ => false,
+                        }
+                })
+                .is_some_and(|item| matches!(item.tag, SemanticTag::Heading(_)))
+        {
+            self.restore(snapshot);
+            self.advance_column_or_page();
+            self.layout_box(pair[0], indent_pt);
+            self.layout_after_heading(&pair[1..], indent_pt, true);
+        }
+        self.end_speculative();
+    }
+
+    // Only relax the keep for a single code listing with an optional caption.
+    // A more complex figure may have an independent keep on each child.
+    fn figure_listing(&self, figure: &LayoutBox) -> Option<BoxId> {
+        let mut listing = None;
+        for &id in &figure.children {
+            let child = self.tree.get(id);
+            match child.tag.as_deref() {
+                Some("pre") if listing.is_none() => listing = Some(id),
+                Some("figcaption") => (),
+                _ if matches!(&child.kind, BoxKind::Text(s) if s.trim().is_empty()) => (),
+                _ => return None,
+            }
+        }
+        listing
+    }
+
+    fn layout_after_heading(&mut self, boxes: &[BoxId], indent_pt: f32, fresh: bool) {
+        // If the pair cannot fit even here, allow a row or line break instead
+        // of spending a whole page on the heading. Never relax nested cards,
+        // explicit breaks or the table's header + first row constraint.
+        if fresh && let Some(&id) = boxes.last() {
+            let b = self.tree.get(id);
+            self.fragment_after_heading = match b.tag.as_deref() {
+                Some("pre" | "table") => Some(id),
+                Some("figure") => self.figure_listing(b),
+                _ => None,
+            };
+        }
+        for &id in boxes {
+            self.layout_box(id, indent_pt);
+        }
+        self.fragment_after_heading = None;
+    }
+
     fn layout_box(&mut self, box_id: BoxId, indent_pt: f32) {
         if self.layout_depth >= MAX_LAYOUT_DEPTH || self.completed.len() >= MAX_PAGES {
             return;
@@ -3316,6 +3429,9 @@ impl<'a> Paginator<'a> {
 
         let should_guard_avoid = b.style.break_inside == BreakInside::Avoid
             && !self.probing_avoid
+            && !self.fragment_after_heading.is_some_and(|id| {
+                id == b.id || (b.tag.as_deref() == Some("figure") && b.children.contains(&id))
+            })
             && self.current.has_content
             && b.style.column_count.is_none()
             && b.style.float == FloatValue::None
@@ -3641,17 +3757,13 @@ impl<'a> Paginator<'a> {
                                     (self.current.content_w() - child_indent - box_w).max(0.0);
                                 let saved_right = self.right_inset_pt;
                                 self.right_inset_pt = saved_right.max(box_right_offset);
-                                for &cid in &b.children {
-                                    self.layout_box(cid, child_indent);
-                                }
+                                self.layout_flow_children(&b.children, child_indent);
                                 self.right_inset_pt = saved_right;
                                 if mb > 0.0 {
                                     self.current.cursor_y += mb;
                                 }
                             } else {
-                                for &cid in &b.children {
-                                    self.layout_box(cid, indent_pt);
-                                }
+                                self.layout_flow_children(&b.children, indent_pt);
                             }
                             if enter_cols.is_some() {
                                 self.current.mark_col_progress();
@@ -5193,9 +5305,7 @@ fn run_single_pass(
         paginator.layout_box(root_id, 0.0);
     } else {
         let root_counter_depth = paginator.enter_box_counters(&root_box);
-        for cid in root_children {
-            paginator.layout_box(cid, 0.0);
-        }
+        paginator.layout_flow_children(&root_children, 0.0);
         paginator.leave_box_counters(root_counter_depth);
     }
     paginator.finalize()

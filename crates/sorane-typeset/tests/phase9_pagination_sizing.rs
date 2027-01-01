@@ -487,6 +487,161 @@ table.centered {{
 }
 
 #[test]
+fn heading_moves_with_fitting_block_without_replaying_counters_or_anchors() {
+    let fonts = load_test_fonts();
+    let filler = "<p>Filler</p>".repeat(8);
+    let rows: Vec<_> = (0..10).map(|n| format!("ROW{n:02}")).collect();
+    let cells: String = rows
+        .iter()
+        .map(|s| format!("<tr><td>{s}</td></tr>"))
+        .collect();
+    let code = format!("<pre>{}</pre>", rows.join("\n"));
+    for body in [
+        format!("<table><thead><tr><th>Header</th></tr></thead>{cells}</table>"),
+        format!("<figure><figcaption>Sample</figcaption>{code}</figure>"),
+        code,
+    ] {
+        let render = |rule: &str| {
+            let html = format!(
+                r#"<!doctype html><style>
+                @page {{ size:320pt 300pt; margin:20pt }}
+                body {{ margin:0; font-size:10pt; line-height:1.5; counter-reset:part }}
+                p {{ margin:0 }}
+                h2 {{ font-size:13pt; margin:0 0 4pt; break-after:avoid; counter-increment:part; {rule} }}
+                h2::before {{ content:counter(part) ". " }}
+                pre,figure,table {{ break-inside:avoid; margin:0 }}
+                table {{ width:100%; border-collapse:collapse }}
+                th,td {{ padding:1pt; border:0.5pt solid #333 }}
+                </style>{filler}<h2 id="target">Title</h2>
+                {body}<p id="end">End</p>"#
+            );
+            let doc = sorane_typeset::prepare_document(&html, &[]);
+            sorane_typeset::layout::paginate_document(&doc, &fonts).unwrap()
+        };
+        let tree = render("");
+        assert_eq!(tree.anchors["target"].page_index, 1, "{body}");
+        assert_eq!(tree.outlines.len(), 1);
+        assert_eq!(tree.outlines[0].page_index, 1);
+        assert!(
+            tree.pages[1].items.iter().any(|t| matches!(&t.item,
+                DrawItem::TextRun { text, .. } if text.contains("ROW09")
+            )),
+            "{body}"
+        );
+        assert!(
+            tree == render("break-before:page"),
+            "a discarded pass left state behind: {body}"
+        );
+    }
+}
+
+#[test]
+fn nearly_full_page_code_shares_its_first_fragment_with_the_heading() {
+    let fonts = load_test_fonts();
+    let rows: Vec<_> = (0..15).map(|n| format!("CODE{n:02}")).collect();
+    let code = format!(
+        "<figure><figcaption>Sample</figcaption><pre>{}</pre></figure>",
+        rows.join("\n")
+    );
+    let render = |prefix: &str, rule: &str| {
+        let html = format!(
+            r#"<!doctype html><style>
+            @page {{ size:320pt 300pt; margin:20pt }}
+            body {{ margin:0; font-size:10pt; line-height:15pt }}
+            h2 {{ font-size:14pt; margin:0 0 15pt; break-after:avoid }}
+            pre,figure {{ break-inside:avoid; margin:0; line-height:15pt }}
+            figure {{ {rule} }}
+            </style>{prefix}{code}"#
+        );
+        let doc = sorane_typeset::prepare_document(&html, &[]);
+        sorane_typeset::layout::paginate_document(&doc, &fonts).unwrap()
+    };
+    let title = "<h2>Title</h2>";
+    assert_eq!(render("", "").pages.len(), 1);
+    let tree = render(title, "");
+    assert_eq!(tree.pages.len(), 2);
+    let text = |page: usize| -> String {
+        tree.pages[page]
+            .items
+            .iter()
+            .filter_map(|t| match &t.item {
+                DrawItem::TextRun { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(text(0).contains("CODE00"));
+    assert!(text(1).contains("CODE14"));
+    let all = text(0) + &text(1);
+    for row in rows {
+        assert_eq!(all.matches(&row).count(), 1);
+    }
+    let forced = render(title, "break-before:page");
+    assert_eq!(forced.pages.len(), 2);
+    assert!(forced.pages[1].items.iter().any(|t| matches!(&t.item,
+        DrawItem::TextRun { text, .. } if text.contains("CODE00")
+    )));
+}
+
+#[test]
+fn full_page_table_keeps_header_and_first_row_with_heading() {
+    let fonts = load_test_fonts();
+    let cells: String = (0..15)
+        .map(|n| format!("<tr><td>ROW{n:02}</td></tr>"))
+        .collect();
+    let render = |prefix: &str| {
+        let html = format!(
+            r#"<!doctype html><style>
+            @page {{ size:320pt 300pt; margin:20pt }}
+            body {{ margin:0; font-size:10pt; line-height:1.5 }}
+            h2 {{ margin:0 0 24pt; font-size:14pt; break-after:avoid }}
+            table {{ width:100%; border-collapse:collapse; break-inside:avoid }}
+            th,td {{ padding:1pt; border:0.5pt solid #333 }}
+            </style>{prefix}<table id="table"><thead><tr><th>Header</th></tr></thead>
+            <tbody>{cells}</tbody></table>"#
+        );
+        let doc = sorane_typeset::prepare_document(&html, &[]);
+        sorane_typeset::layout::paginate_document(&doc, &fonts).unwrap()
+    };
+    assert_eq!(render("").pages.len(), 1);
+    let tree = render("<h2>Title</h2>");
+    assert_eq!(tree.pages.len(), 2);
+    assert_eq!(tree.anchors["table"].page_index, 0);
+    for (i, row) in ["ROW00", "ROW14"].iter().enumerate() {
+        for label in ["Header", *row] {
+            assert!(
+                tree.pages[i].items.iter().any(|t| matches!(&t.item,
+                    DrawItem::TextRun { text, .. } if text.contains(label)
+                )),
+                "missing {label} on page {}",
+                i + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn heading_keep_sees_subheading_inside_a_section() {
+    let fonts = load_test_fonts();
+    let filler = "<p>Filler</p>".repeat(12);
+    let html = format!(
+        r#"<!doctype html><style>
+        @page {{ size:320pt 300pt; margin:20pt }}
+        body {{ margin:0; font-size:10pt; line-height:15pt }}
+        p {{ margin:0 }}
+        h2,h3 {{ margin:10pt 0 5pt; font-size:14pt; break-after:avoid }}
+        </style>{filler}<h2 id="outer">Outer</h2>
+        <section>
+        <h3 id="inner">Inner</h3><p id="intro">Intro</p></section>"#
+    );
+    let doc = sorane_typeset::prepare_document(&html, &[]);
+    let tree = sorane_typeset::layout::paginate_document(&doc, &fonts).unwrap();
+    for id in ["outer", "inner", "intro"] {
+        assert_eq!(tree.anchors[id].page_index, 1, "{id}");
+    }
+}
+
+#[test]
 fn oversized_avoid_blocks_use_the_space_below_the_heading() {
     let fonts = load_test_fonts();
     let rows: Vec<_> = (0..34).map(|i| format!("ROW{i:02}")).collect();
