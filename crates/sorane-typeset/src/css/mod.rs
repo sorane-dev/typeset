@@ -231,7 +231,10 @@ fn media_matches_print(prelude: &str) -> bool {
     }
     p.split(',').any(|query| {
         let q = query.trim();
-        if q.is_empty() || q == "all" || q == "print" {
+        if q.is_empty() {
+            return false;
+        }
+        if q == "all" || q == "print" {
             return true;
         }
         if q.contains("screen")

@@ -17,7 +17,8 @@ pub fn pt_to_sp(pt: f32) -> i64 {
     if !pt.is_finite() {
         return 0;
     }
-    (f64::from(pt) * SP_PER_PT).round() as i64
+    let clamped = f64::from(pt).clamp(-1.0e12, 1.0e12);
+    (clamped * SP_PER_PT).round() as i64
 }
 
 /// Convert fixed-point scaled points (`1/64 pt`) back to typographic points (`pt`).

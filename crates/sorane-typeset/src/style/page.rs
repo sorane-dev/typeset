@@ -237,29 +237,29 @@ impl ResolvedPageMaster {
                     if let Some([t, _, _, _]) = parse_box_shorthand_4(val)
                         && let Some(pt) = t.to_pt(10.0, 12.0, None)
                     {
-                        area.margin_top_pt = pt.max(0.0);
+                        area.margin_top_pt = pt.clamp(0.0, 1000.0);
                     }
                 }
                 "margin-top" | "margin-block-start" => {
                     if let Some(pt) = parse_page_length_pt(val, 10.0, 12.0) {
-                        area.margin_top_pt = pt.max(0.0);
+                        area.margin_top_pt = pt.clamp(0.0, 1000.0);
                     }
                 }
                 "padding" => {
                     if let Some([t, _, _, _]) = parse_box_shorthand_4(val)
                         && let Some(pt) = t.to_pt(10.0, 12.0, None)
                     {
-                        area.padding_top_pt = pt.max(0.0);
+                        area.padding_top_pt = pt.clamp(0.0, 1000.0);
                     }
                 }
                 "padding-top" | "padding-block-start" => {
                     if let Some(pt) = parse_page_length_pt(val, 10.0, 12.0) {
-                        area.padding_top_pt = pt.max(0.0);
+                        area.padding_top_pt = pt.clamp(0.0, 1000.0);
                     }
                 }
                 "border-top" | "border-block-start" | "border" => {
                     if let Some(pt) = parse_border_width_pt(val, 10.0, 12.0) {
-                        area.border_top_width_pt = pt.max(0.0);
+                        area.border_top_width_pt = pt.clamp(0.0, 1000.0);
                     }
                     if let Some(col) = extract_color_token(val) {
                         area.border_top_color = Some(col);
@@ -267,14 +267,15 @@ impl ResolvedPageMaster {
                 }
                 "border-top-width" => {
                     if let Some(pt) = parse_border_width_pt(val, 10.0, 12.0) {
-                        area.border_top_width_pt = pt.max(0.0);
+                        area.border_top_width_pt = pt.clamp(0.0, 1000.0);
                     }
                 }
                 "border-top-color" => {
                     area.border_top_color = Some(val.to_owned());
                 }
                 "max-height" | "max-block-size" => {
-                    area.max_height_pt = parse_page_length_pt(val, 10.0, 12.0);
+                    area.max_height_pt =
+                        parse_page_length_pt(val, 10.0, 12.0).map(|pt| pt.clamp(0.0, 14_400.0));
                 }
                 _ => {}
             }
@@ -445,12 +446,25 @@ impl PageMasterSet {
                     "margin" => {
                         if let Some([t, r, b, l]) = parse_box_shorthand_4(&val) {
                             margin_pt = PhysicalEdges {
-                                top: t.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.top),
-                                right: r.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.right),
-                                bottom: b.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.bottom),
-                                left: l.to_pt(12.0, 12.0, None).unwrap_or(margin_pt.left),
+                                top: t
+                                    .to_pt(12.0, 12.0, None)
+                                    .map(|p| p.clamp(-1000.0, 7200.0))
+                                    .unwrap_or(margin_pt.top),
+                                right: r
+                                    .to_pt(12.0, 12.0, None)
+                                    .map(|p| p.clamp(-1000.0, 7200.0))
+                                    .unwrap_or(margin_pt.right),
+                                bottom: b
+                                    .to_pt(12.0, 12.0, None)
+                                    .map(|p| p.clamp(-1000.0, 7200.0))
+                                    .unwrap_or(margin_pt.bottom),
+                                left: l
+                                    .to_pt(12.0, 12.0, None)
+                                    .map(|p| p.clamp(-1000.0, 7200.0))
+                                    .unwrap_or(margin_pt.left),
                             };
                         } else if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
+                            let pt = pt.clamp(-1000.0, 7200.0);
                             margin_pt = PhysicalEdges {
                                 top: pt,
                                 right: pt,
@@ -461,22 +475,22 @@ impl PageMasterSet {
                     }
                     "margin-top" => {
                         if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
-                            margin_pt.top = pt;
+                            margin_pt.top = pt.clamp(-1000.0, 7200.0);
                         }
                     }
                     "margin-right" => {
                         if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
-                            margin_pt.right = pt;
+                            margin_pt.right = pt.clamp(-1000.0, 7200.0);
                         }
                     }
                     "margin-bottom" => {
                         if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
-                            margin_pt.bottom = pt;
+                            margin_pt.bottom = pt.clamp(-1000.0, 7200.0);
                         }
                     }
                     "margin-left" => {
                         if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
-                            margin_pt.left = pt;
+                            margin_pt.left = pt.clamp(-1000.0, 7200.0);
                         }
                     }
                     "bleed" => {
@@ -485,7 +499,7 @@ impl PageMasterSet {
                             bleed_auto = true;
                         } else if let Some(pt) = parse_page_length_pt(v, 12.0, 12.0) {
                             bleed_auto = false;
-                            bleed_pt = pt.max(0.0);
+                            bleed_pt = pt.clamp(0.0, 288.0);
                         }
                     }
                     "marks" => {
@@ -600,7 +614,9 @@ impl PageMasterSet {
                     match decl.name.as_str() {
                         "content" => entry.content = parse_content_value(&val),
                         "font-size" => {
-                            entry.font_size_pt = parse_page_length_pt(&val, 12.0, 12.0);
+                            entry.font_size_pt = parse_page_length_pt(&val, 12.0, 12.0)
+                                .filter(|&pt| pt > 0.0)
+                                .map(|pt| pt.clamp(0.5, 1000.0));
                         }
                         "color" => entry.color = Some(val),
                         "background-color" => entry.background_color = Some(val),
@@ -744,7 +760,7 @@ impl PageMasterSet {
                 }
             }
             if let Some(pt) = parse_border_width_pt(val, 9.0, 12.0) {
-                b.width_pt = pt.max(0.0);
+                b.width_pt = pt.clamp(0.0, 1000.0);
             }
             if let Some(col) = extract_color_token(val) {
                 b.color = Some(col);
@@ -825,13 +841,22 @@ impl PageMasterSet {
                         "padding" => {
                             if let Some([t, r, b, l]) = parse_box_shorthand_4(trimmed) {
                                 entry.padding_pt = PhysicalEdges {
-                                    top: t.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
-                                    right: r.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
-                                    bottom: b.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
-                                    left: l.to_pt(9.0, 12.0, None).unwrap_or(0.0).max(0.0),
+                                    top: t.to_pt(9.0, 12.0, None).unwrap_or(0.0).clamp(0.0, 1000.0),
+                                    right: r
+                                        .to_pt(9.0, 12.0, None)
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1000.0),
+                                    bottom: b
+                                        .to_pt(9.0, 12.0, None)
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1000.0),
+                                    left: l
+                                        .to_pt(9.0, 12.0, None)
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1000.0),
                                 };
                             } else if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
-                                let p = pt.max(0.0);
+                                let p = pt.clamp(0.0, 1000.0);
                                 entry.padding_pt = PhysicalEdges {
                                     top: p,
                                     right: p,
@@ -842,22 +867,22 @@ impl PageMasterSet {
                         }
                         "padding-top" | "padding-block-start" => {
                             if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
-                                entry.padding_pt.top = pt.max(0.0);
+                                entry.padding_pt.top = pt.clamp(0.0, 1000.0);
                             }
                         }
                         "padding-right" | "padding-inline-end" => {
                             if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
-                                entry.padding_pt.right = pt.max(0.0);
+                                entry.padding_pt.right = pt.clamp(0.0, 1000.0);
                             }
                         }
                         "padding-bottom" | "padding-block-end" => {
                             if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
-                                entry.padding_pt.bottom = pt.max(0.0);
+                                entry.padding_pt.bottom = pt.clamp(0.0, 1000.0);
                             }
                         }
                         "padding-left" | "padding-inline-start" => {
                             if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
-                                entry.padding_pt.left = pt.max(0.0);
+                                entry.padding_pt.left = pt.clamp(0.0, 1000.0);
                             }
                         }
                         "border" => {

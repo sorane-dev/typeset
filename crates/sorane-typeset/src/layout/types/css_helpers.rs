@@ -40,7 +40,9 @@ pub(in crate::layout) fn emit_css_background_image_in_box(
     if rect.w <= 0.5 || rect.h <= 0.5 {
         return;
     }
-    let layers = split_top_level_commas(raw.trim());
+    const MAX_BACKGROUND_LAYERS: usize = 8;
+    let mut layers = split_top_level_commas(raw.trim());
+    layers.truncate(MAX_BACKGROUND_LAYERS);
     let size_layers: Vec<&str> = background_size
         .map(split_top_level_commas)
         .unwrap_or_default();
@@ -180,7 +182,12 @@ pub(in crate::layout) fn parse_svg_viewbox_or_dims(svg_bytes: &[u8]) -> Option<(
             .filter(|s| !s.is_empty())
             .filter_map(|s| s.parse::<f32>().ok())
             .collect();
-        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        if nums.len() == 4
+            && nums[2].is_finite()
+            && nums[3].is_finite()
+            && nums[2] > 0.0
+            && nums[3] > 0.0
+        {
             return Some((nums[2], nums[3]));
         }
     }
@@ -1326,34 +1333,42 @@ pub(in crate::layout) fn decode_bounded_base64(raw: &str) -> Option<Vec<u8>> {
 pub(crate) fn decode_image_data_uri(uri: &str) -> Option<DecodedImageData> {
     let trimmed = uri.trim();
     if let Some(rest) = trimmed.strip_prefix("data:image/svg+xml") {
-        if let Some(b64) = rest
+        let bytes = if let Some(b64) = rest
             .strip_prefix(";base64,")
             .or_else(|| rest.strip_prefix(";charset=utf-8;base64,"))
         {
-            return decode_bounded_base64(b64).map(DecodedImageData::Svg);
-        }
-        let (_, body) = rest.split_once(',')?;
-        if body.len() > MAX_DATA_URI_IMAGE_BYTES * 3 {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(body.len().min(MAX_DATA_URI_IMAGE_BYTES));
-        let raw = body.as_bytes();
-        let mut i = 0;
-        while i < raw.len() {
-            if bytes.len() >= MAX_DATA_URI_IMAGE_BYTES {
+            decode_bounded_base64(b64)?
+        } else {
+            let (_, body) = rest.split_once(',')?;
+            if body.len() > crate::svg_compat::MAX_SVG_BYTES * 3 {
                 return None;
             }
-            if raw[i] == b'%'
-                && i + 2 < raw.len()
-                && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
-                && let Ok(val) = u8::from_str_radix(hex, 16)
-            {
-                bytes.push(val);
-                i += 3;
-                continue;
+            let mut bytes = Vec::with_capacity(body.len().min(crate::svg_compat::MAX_SVG_BYTES));
+            let raw = body.as_bytes();
+            let mut i = 0;
+            while i < raw.len() {
+                if bytes.len() >= crate::svg_compat::MAX_SVG_BYTES {
+                    return None;
+                }
+                if raw[i] == b'%'
+                    && i + 2 < raw.len()
+                    && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex, 16)
+                {
+                    bytes.push(val);
+                    i += 3;
+                    continue;
+                }
+                bytes.push(raw[i]);
+                i += 1;
             }
-            bytes.push(raw[i]);
-            i += 1;
+            bytes
+        };
+        if bytes.len() > crate::svg_compat::MAX_SVG_BYTES
+            || bytes.starts_with(&[0x1f, 0x8b])
+            || std::str::from_utf8(&bytes).is_err()
+        {
+            return None;
         }
         return Some(DecodedImageData::Svg(bytes));
     }
@@ -1369,6 +1384,10 @@ pub(crate) fn decode_image_data_uri(uri: &str) -> Option<DecodedImageData> {
         (ImageFormat::Webp, rest)
     };
     let data = decode_bounded_base64(b64)?;
+    let (w, h) = detect_raster_dimensions(&data, format)?;
+    if !crate::svg_compat::validate_raster_dimensions(w, h) {
+        return None;
+    }
     Some(DecodedImageData::Raster(data, format))
 }
 
@@ -2133,9 +2152,7 @@ pub(in crate::layout) fn measure_svg_intrinsic_size(
     fontdb: &SvgFontDb,
     fallback: (f32, f32),
 ) -> (f32, f32) {
-    let normalized = crate::svg_compat::preprocess_svg_foreign_objects(bytes);
-    let opts = crate::svg_compat::hardened_usvg_options(fontdb.clone());
-    usvg::Tree::from_data(&normalized, &opts)
+    crate::svg_compat::parse_hardened_svg_tree(bytes, fontdb.clone())
         .map(|t| (t.size().width().max(1.0), t.size().height().max(1.0)))
         .unwrap_or(fallback)
 }

@@ -9,10 +9,12 @@ REQUIRE_EPUBCHECK=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin)
+      [[ $# -ge 2 ]] || { echo "error: --bin requires a value" >&2; exit 2; }
       BIN="$2"
       shift 2
       ;;
     --out)
+      [[ $# -ge 2 ]] || { echo "error: --out requires a value" >&2; exit 2; }
       OUT_DIR="$2"
       shift 2
       ;;
@@ -68,7 +70,7 @@ if [[ "$REQUIRE_EPUBCHECK" -eq 1 && "${#EPUBCHECK_CMD[@]}" -eq 0 ]]; then
 fi
 
 # Generate fixtures via Python to keep binary PNGs and UTF-8 / IVS sequences exact.
-python3 - "$OUT_DIR" <<'PY'
+python3 -I - "$OUT_DIR" <<'PY'
 import base64, os, sys
 
 out = sys.argv[1]
@@ -214,7 +216,7 @@ cmp -s "$TECH_EPUB" "$TECH_EPUB_2" || {
 EPUBS=("$TECH_EPUB" "$JA_VR_EPUB" "$MD_EPUB" "$JA_VL_EPUB")
 
 # Independent Python OCF ZIP + XML structural verification.
-python3 - "${EPUBS[@]}" <<'PY'
+python3 -I - "${EPUBS[@]}" <<'PY'
 import sys, zipfile, xml.etree.ElementTree as ET
 
 for path in sys.argv[1:]:

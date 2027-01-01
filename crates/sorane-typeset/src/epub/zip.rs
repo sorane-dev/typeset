@@ -107,14 +107,19 @@ impl EpubZipWriter {
                 "EPUB archive exceeds {MAX_EPUB_ENTRIES} entries"
             )));
         }
-        if !self.seen_names.insert(path.to_owned()) {
+        if !self.seen_names.insert(path.to_ascii_lowercase()) {
             return Err(TypesetError::EpubEncode(format!(
                 "duplicate EPUB archive entry: {path}"
             )));
         }
+        let name_bytes = path.as_bytes();
+        let entry_total = data
+            .len()
+            .checked_add(name_bytes.len())
+            .ok_or_else(|| TypesetError::EpubEncode("EPUB archive size overflow".to_owned()))?;
         let next_total = self
             .total_uncompressed
-            .checked_add(data.len())
+            .checked_add(entry_total)
             .ok_or_else(|| TypesetError::EpubEncode("EPUB archive size overflow".to_owned()))?;
         if next_total > MAX_EPUB_ARCHIVE_BYTES {
             return Err(TypesetError::EpubEncode(format!(
@@ -123,7 +128,6 @@ impl EpubZipWriter {
         }
         self.total_uncompressed = next_total;
 
-        let name_bytes = path.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| TypesetError::EpubEncode(format!("EPUB entry path too long: {path}")))?;
         let uncompressed_size = u32::try_from(data.len()).map_err(|_| {
@@ -242,18 +246,25 @@ impl EpubZipWriter {
 }
 
 fn validate_zip_path(path: &str) -> Result<(), TypesetError> {
-    if path.is_empty() || path.starts_with('/') || path.ends_with('/') || path.contains('\\') {
+    if path.is_empty()
+        || path.len() > 1024
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+    {
         return Err(TypesetError::EpubEncode(format!(
             "invalid EPUB internal path: {path}"
         )));
     }
-    if path.bytes().any(|b| b == 0) {
+    if path.bytes().any(|b| {
+        b <= 0x1F || b == 0x7F || matches!(b, b'"' | b'*' | b':' | b'<' | b'>' | b'?' | b'|')
+    }) {
         return Err(TypesetError::EpubEncode(format!(
-            "NUL byte in EPUB internal path: {path}"
+            "disallowed character in EPUB internal path: {path}"
         )));
     }
     for seg in path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
             return Err(TypesetError::EpubEncode(format!(
                 "disallowed path segment in EPUB internal path: {path}"
             )));

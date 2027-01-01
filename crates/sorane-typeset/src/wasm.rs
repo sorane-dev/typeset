@@ -273,20 +273,32 @@ pub fn parse_epub_options_json(json: Option<&str>) -> Result<EpubOptions, String
         None => EpubWritingMode::Auto,
     };
     let mut authors = Vec::new();
+    let mut seen_authors = std::collections::BTreeSet::new();
     if let Some(a) = payload
         .author
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && seen_authors.insert(a.to_owned())
     {
         authors.push(a.to_owned());
     }
     for a in payload.authors {
+        if authors.len() >= 256 {
+            break;
+        }
         let t = a.trim();
-        if !t.is_empty() && !authors.iter().any(|existing| existing == t) {
+        if !t.is_empty() && seen_authors.insert(t.to_owned()) {
             authors.push(t.to_owned());
         }
     }
+    let subjects: Vec<String> = payload
+        .subjects
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .take(256)
+        .collect();
     let cover_image = match payload.cover_image_base64.as_deref().map(str::trim) {
         Some(b64) if !b64.is_empty() => {
             const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
@@ -304,18 +316,29 @@ pub fn parse_epub_options_json(json: Option<&str>) -> Result<EpubOptions, String
                     "decoded cover image must be between 1 and {MAX_COVER_BYTES} bytes"
                 ));
             }
-            let mime = payload
+            let raw_mime = payload
                 .cover_media_type
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("image/png");
-            let ext = match mime.to_ascii_lowercase().as_str() {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/webp" => "webp",
-                "image/svg+xml" => "svg",
-                "image/gif" => "gif",
-                _ => "png",
+            let (mime, ext) = match raw_mime.to_ascii_lowercase().as_str() {
+                "image/png" => ("image/png", "png"),
+                "image/jpeg" | "image/jpg" => ("image/jpeg", "jpg"),
+                "image/webp" => ("image/webp", "webp"),
+                "image/gif" => ("image/gif", "gif"),
+                "image/svg+xml" => ("image/svg+xml", "svg"),
+                other => {
+                    return Err(format!(
+                        "unsupported cover_media_type {other:?}; expected image/png, image/jpeg, image/webp, image/gif, or image/svg+xml"
+                    ));
+                }
+            };
+            let bytes = if mime == "image/svg+xml" {
+                crate::svg_compat::sanitize_svg_for_epub(&bytes)
+                    .ok_or_else(|| "invalid or oversized SVG cover image".to_owned())?
+            } else {
+                bytes
             };
             Some(EpubAsset::new(format!("images/cover.{ext}"), mime, bytes))
         }
@@ -329,7 +352,7 @@ pub fn parse_epub_options_json(json: Option<&str>) -> Result<EpubOptions, String
         authors,
         publisher: payload.publisher,
         description: payload.description,
-        subjects: payload.subjects,
+        subjects,
         rights: payload.rights,
         writing_mode,
         include_base_css: payload.include_base_css,
@@ -358,10 +381,15 @@ mod bindings {
         webpub::parse_webpub_manifest,
     };
 
+    const MAX_WASM_FONT_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_WASM_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_WASM_BUNDLE_FACES: usize = 128;
+
     /// Deterministic in-memory font bundle exposed to JavaScript / WebAssembly callers.
     #[wasm_bindgen]
     pub struct WasmFontBundle {
         inner: FontBundle,
+        total_bytes: usize,
     }
 
     #[wasm_bindgen]
@@ -371,6 +399,7 @@ mod bindings {
         pub fn new() -> Self {
             Self {
                 inner: FontBundle::new(),
+                total_bytes: 0,
             }
         }
 
@@ -382,11 +411,31 @@ mod bindings {
             bytes: &[u8],
             face_index: u32,
         ) -> Result<u32, JsError> {
+            if self.inner.len() >= MAX_WASM_BUNDLE_FACES {
+                return Err(JsError::new(&format!(
+                    "WasmFontBundle exceeds {MAX_WASM_BUNDLE_FACES} face limit"
+                )));
+            }
+            if bytes.is_empty() || bytes.len() > MAX_WASM_FONT_BYTES {
+                return Err(JsError::new(&format!(
+                    "font data must be between 1 and {MAX_WASM_FONT_BYTES} bytes"
+                )));
+            }
+            let next_total = self
+                .total_bytes
+                .checked_add(bytes.len())
+                .ok_or_else(|| JsError::new("WasmFontBundle total byte overflow"))?;
+            if next_total > MAX_WASM_BUNDLE_BYTES {
+                return Err(JsError::new(&format!(
+                    "WasmFontBundle exceeds {MAX_WASM_BUNDLE_BYTES} byte cumulative limit"
+                )));
+            }
             let role = parse_font_role(role).map_err(|e| JsError::new(&e))?;
             let id = self
                 .inner
                 .add_font(role, bytes.to_vec(), face_index)
                 .map_err(|e| JsError::new(&e.to_string()))?;
+            self.total_bytes = next_total;
             Ok(id.0 as u32)
         }
 
@@ -400,10 +449,30 @@ mod bindings {
             bytes: &[u8],
             face_index: u32,
         ) -> Result<u32, JsError> {
+            if self.inner.len() >= MAX_WASM_BUNDLE_FACES {
+                return Err(JsError::new(&format!(
+                    "WasmFontBundle exceeds {MAX_WASM_BUNDLE_FACES} face limit"
+                )));
+            }
+            if bytes.is_empty() || bytes.len() > MAX_WASM_FONT_BYTES {
+                return Err(JsError::new(&format!(
+                    "font data must be between 1 and {MAX_WASM_FONT_BYTES} bytes"
+                )));
+            }
+            let next_total = self
+                .total_bytes
+                .checked_add(bytes.len())
+                .ok_or_else(|| JsError::new("WasmFontBundle total byte overflow"))?;
+            if next_total > MAX_WASM_BUNDLE_BYTES {
+                return Err(JsError::new(&format!(
+                    "WasmFontBundle exceeds {MAX_WASM_BUNDLE_BYTES} byte cumulative limit"
+                )));
+            }
             let id = self
                 .inner
                 .add_named_font(family, weight, italic, bytes.to_vec(), face_index)
                 .map_err(|e| JsError::new(&e.to_string()))?;
+            self.total_bytes = next_total;
             Ok(id.0 as u32)
         }
 
@@ -615,6 +684,18 @@ mod bindings {
                 .map_err(|e| JsError::new(&e))?;
         let manifest =
             parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
+        if manifest.reading_order.len() > crate::webpub::MAX_WEBPUB_CHAPTERS {
+            return Err(JsError::new(&format!(
+                "publication readingOrder exceeds {} chapters",
+                crate::webpub::MAX_WEBPUB_CHAPTERS
+            )));
+        }
+        if manifest.resources.len() > crate::webpub::MAX_WEBPUB_RESOURCES {
+            return Err(JsError::new(&format!(
+                "publication resources exceed {} entries",
+                crate::webpub::MAX_WEBPUB_RESOURCES
+            )));
+        }
         let resources: BTreeMap<String, String> = serde_json::from_str(resources_json)
             .map_err(|e| JsError::new(&format!("invalid resources JSON: {e}")))?;
 
@@ -635,9 +716,17 @@ mod bindings {
         }
 
         let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
+        let mut total_chapter_bytes = 0usize;
         for item in &manifest.reading_order {
             let html = lookup(&item.url)
                 .ok_or_else(|| JsError::new(&format!("missing chapter resource: {}", item.url)))?;
+            total_chapter_bytes = total_chapter_bytes.saturating_add(html.len());
+            if total_chapter_bytes > crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES {
+                return Err(JsError::new(&format!(
+                    "publication chapters exceed {} byte cumulative limit",
+                    crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES
+                )));
+            }
             chapters.push((item.url.clone(), html.clone()));
         }
 
@@ -683,6 +772,18 @@ mod bindings {
             parse_epub_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
         let manifest =
             parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
+        if manifest.reading_order.len() > crate::webpub::MAX_WEBPUB_CHAPTERS {
+            return Err(JsError::new(&format!(
+                "publication readingOrder exceeds {} chapters",
+                crate::webpub::MAX_WEBPUB_CHAPTERS
+            )));
+        }
+        if manifest.resources.len() > crate::webpub::MAX_WEBPUB_RESOURCES {
+            return Err(JsError::new(&format!(
+                "publication resources exceed {} entries",
+                crate::webpub::MAX_WEBPUB_RESOURCES
+            )));
+        }
         let resources: BTreeMap<String, String> = serde_json::from_str(resources_json)
             .map_err(|e| JsError::new(&format!("invalid resources JSON: {e}")))?;
 
@@ -703,9 +804,17 @@ mod bindings {
         }
 
         let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
+        let mut total_chapter_bytes = 0usize;
         for item in &manifest.reading_order {
             let html = lookup(&item.url)
                 .ok_or_else(|| JsError::new(&format!("missing chapter resource: {}", item.url)))?;
+            total_chapter_bytes = total_chapter_bytes.saturating_add(html.len());
+            if total_chapter_bytes > crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES {
+                return Err(JsError::new(&format!(
+                    "publication chapters exceed {} byte cumulative limit",
+                    crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES
+                )));
+            }
             chapters.push((item.url.clone(), html.clone()));
         }
 

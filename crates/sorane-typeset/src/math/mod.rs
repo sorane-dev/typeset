@@ -731,12 +731,18 @@ impl MathEnv {
         if let Some(sl) = attrs.get("scriptlevel") {
             let s = sl.trim();
             if let Some(rest) = s.strip_prefix('+') {
-                if let Ok(delta) = rest.trim().parse::<i8>() {
-                    next.script_level = (next.script_level + delta).clamp(0, 2);
+                if let Ok(delta) = rest.trim().parse::<u8>() {
+                    next.script_level = next
+                        .script_level
+                        .saturating_add(i8::try_from(delta).unwrap_or(i8::MAX))
+                        .clamp(0, 2);
                 }
             } else if let Some(rest) = s.strip_prefix('-') {
-                if let Ok(delta) = rest.trim().parse::<i8>() {
-                    next.script_level = (next.script_level - delta).clamp(0, 2);
+                if let Ok(delta) = rest.trim().parse::<u8>() {
+                    next.script_level = next
+                        .script_level
+                        .saturating_sub(i8::try_from(delta).unwrap_or(i8::MAX))
+                        .clamp(0, 2);
                 }
             } else if let Ok(abs) = s.parse::<i8>() {
                 next.script_level = abs.clamp(0, 2);

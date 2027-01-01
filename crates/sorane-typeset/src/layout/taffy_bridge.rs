@@ -23,6 +23,25 @@ use super::{
     },
 };
 
+const MAX_TAFFY_NEST_DEPTH: usize = 16;
+const MAX_TAFFY_SUBTREE_DEPTH: usize = 64;
+const MAX_TAFFY_LEN_PT: f32 = 14_400.0;
+const MAX_GRID_TRACKS: usize = 64;
+
+#[inline]
+fn sanitize_taffy_ratio(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1000.0)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_taffy_aspect(v: Option<f32>) -> Option<f32> {
+    v.filter(|r| r.is_finite() && *r > 0.0 && *r <= 1000.0)
+}
+
 impl Paginator<'_> {
     pub(super) fn layout_taffy_container(&mut self, b: &LayoutBox, indent_pt: f32) {
         let avail_w = (self.current.content_w() - indent_pt).max(48.0);
@@ -71,6 +90,7 @@ impl Paginator<'_> {
             min_h,
             true,
             indent_pt,
+            0,
         );
         self.current.cursor_y = bottom_y.max(self.current.cursor_y);
         if total_h <= 0.0 && bottom_y <= origin_y {
@@ -91,8 +111,19 @@ impl Paginator<'_> {
         min_h: Option<f32>,
         is_top_level: bool,
         indent_pt: f32,
+        nest_depth: usize,
     ) -> (f32, f32) {
         use taffy::prelude::*;
+
+        if nest_depth >= MAX_TAFFY_NEST_DEPTH {
+            let h = explicit_h.or(min_h).unwrap_or(0.0);
+            return (h, origin_y + h);
+        }
+        let container_w = if container_w.is_finite() {
+            container_w.clamp(1.0, MAX_TAFFY_LEN_PT)
+        } else {
+            72.0
+        };
 
         let children: Vec<BoxId> = b
             .children
@@ -111,8 +142,8 @@ impl Paginator<'_> {
             .document_element()
             .map(|_id| self.tree.boxes[0].style.font_size_pt)
             .unwrap_or(12.0);
-        let col_gap = b.style.column_gap_pt.unwrap_or(0.0).max(0.0);
-        let row_gap = b.style.row_gap_pt.unwrap_or(col_gap).max(0.0);
+        let col_gap = b.style.column_gap_pt.unwrap_or(0.0).clamp(0.0, 1000.0);
+        let row_gap = b.style.row_gap_pt.unwrap_or(col_gap).clamp(0.0, 1000.0);
         let eff_h = explicit_h.or(min_h);
 
         let mut taffy: TaffyTree<BoxId> = TaffyTree::new();
@@ -127,7 +158,7 @@ impl Paginator<'_> {
             let leaf_h = cs
                 .block_size
                 .to_pt(cs.font_size_pt, root_fs, eff_h)
-                .map(|h| Dimension::length(h.max(0.0)))
+                .map(|h| Dimension::length(h.clamp(0.0, MAX_TAFFY_LEN_PT)))
                 .unwrap_or_else(Dimension::auto);
             let leaf_min_w = cs
                 .min_inline_size
@@ -142,12 +173,12 @@ impl Paginator<'_> {
             let leaf_min_h = cs
                 .min_block_size
                 .and_then(|v| v.to_pt(cs.font_size_pt, root_fs, eff_h))
-                .map(|h| LengthPercentageAuto::length(h.max(0.0)))
+                .map(|h| LengthPercentageAuto::length(h.clamp(0.0, MAX_TAFFY_LEN_PT)))
                 .unwrap_or_else(LengthPercentageAuto::auto);
             let leaf_max_h = cs
                 .max_block_size
                 .and_then(|v| v.to_pt(cs.font_size_pt, root_fs, eff_h))
-                .map(|h| LengthPercentageAuto::length(h.max(0.0)))
+                .map(|h| LengthPercentageAuto::length(h.clamp(0.0, MAX_TAFFY_LEN_PT)))
                 .unwrap_or_else(LengthPercentageAuto::auto);
             let leaf_margin = taffy::Rect {
                 left: LengthPercentageAuto::length(
@@ -155,34 +186,34 @@ impl Paginator<'_> {
                         .inline_start
                         .to_pt(cs.font_size_pt, root_fs, Some(container_w))
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
                 right: LengthPercentageAuto::length(
                     cs.margin
                         .inline_end
                         .to_pt(cs.font_size_pt, root_fs, Some(container_w))
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
                 top: LengthPercentageAuto::length(
                     cs.margin
                         .block_start
                         .to_pt(cs.font_size_pt, root_fs, eff_h)
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
                 bottom: LengthPercentageAuto::length(
                     cs.margin
                         .block_end
                         .to_pt(cs.font_size_pt, root_fs, eff_h)
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
             };
             let leaf_style = Style {
-                flex_grow: cs.flex_grow,
-                flex_shrink: cs.flex_shrink,
-                aspect_ratio: cs.aspect_ratio(),
+                flex_grow: sanitize_taffy_ratio(cs.flex_grow, 0.0),
+                flex_shrink: sanitize_taffy_ratio(cs.flex_shrink, 1.0),
+                aspect_ratio: sanitize_taffy_aspect(cs.aspect_ratio()),
                 size: Size {
                     width: leaf_w,
                     height: leaf_h,
@@ -213,7 +244,7 @@ impl Paginator<'_> {
                         .inline_start
                         .to_pt(b.style.font_size_pt, root_fs, Some(container_w))
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
                 right: taffy::LengthPercentage::length(
                     b.style
@@ -221,7 +252,7 @@ impl Paginator<'_> {
                         .inline_end
                         .to_pt(b.style.font_size_pt, root_fs, Some(container_w))
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
                 top: taffy::LengthPercentage::length(
                     b.style
@@ -229,7 +260,7 @@ impl Paginator<'_> {
                         .block_start
                         .to_pt(b.style.font_size_pt, root_fs, eff_h)
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
                 bottom: taffy::LengthPercentage::length(
                     b.style
@@ -237,7 +268,7 @@ impl Paginator<'_> {
                         .block_end
                         .to_pt(b.style.font_size_pt, root_fs, eff_h)
                         .unwrap_or(0.0)
-                        .max(0.0),
+                        .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
             }
         } else {
@@ -250,7 +281,7 @@ impl Paginator<'_> {
             } else {
                 taffy::Display::Flex
             },
-            aspect_ratio: b.style.aspect_ratio(),
+            aspect_ratio: sanitize_taffy_aspect(b.style.aspect_ratio()),
             size: Size {
                 width: Dimension::length(container_w),
                 height: explicit_h.map_or_else(Dimension::auto, Dimension::length),
@@ -467,7 +498,7 @@ impl Paginator<'_> {
                     w: cl.size.width.max(1.0),
                     h: cl.size.height.max(1.0),
                 };
-                let child_bottom = self.render_box_in_rect(cid, rect);
+                let child_bottom = self.render_box_in_rect_depth(cid, rect, nest_depth + 1);
                 actual_bottom_y = actual_bottom_y.max(child_bottom);
             }
             if opacity < 0.999 && item_start_idx < self.current.items.len() {
@@ -553,7 +584,7 @@ impl Paginator<'_> {
                     w: r.w,
                     h: r.h,
                 };
-                let child_bottom = self.render_box_in_rect(cid, rect);
+                let child_bottom = self.render_box_in_rect_depth(cid, rect, nest_depth + 1);
                 actual_row_bottom = actual_row_bottom.max(child_bottom);
             }
             prev_row_bottom = row.bottom;
@@ -564,7 +595,10 @@ impl Paginator<'_> {
         (total_h, self.current.cursor_y + 8.0)
     }
 
-    pub(super) fn render_box_in_rect(&mut self, box_id: BoxId, rect: RectPt) -> f32 {
+    fn render_box_in_rect_depth(&mut self, box_id: BoxId, rect: RectPt, nest_depth: usize) -> f32 {
+        if nest_depth >= MAX_TAFFY_NEST_DEPTH {
+            return rect.y + rect.h;
+        }
         let b = self.tree.get(box_id).clone();
         let saved_y = self.current.cursor_y;
         self.current.cursor_y = rect.y;
@@ -645,13 +679,22 @@ impl Paginator<'_> {
                 None,
                 false,
                 0.0,
+                nest_depth + 1,
             );
             (rect.y + rect.h)
                 .max(inner_y + nested_h + pad_b)
                 .max(nested_bottom + pad_b)
         } else {
             let mut cur_y = inner_y;
-            self.render_subtree_in_column(box_id, inner_x, inner_w, Some(inner_h), &mut cur_y);
+            self.render_subtree_in_column_depth(
+                box_id,
+                inner_x,
+                inner_w,
+                Some(inner_h),
+                &mut cur_y,
+                nest_depth,
+                0,
+            );
             (rect.y + rect.h).max(cur_y + pad_b)
         };
         if opacity < 0.999 && item_start_idx < self.current.items.len() {
@@ -671,10 +714,36 @@ impl Paginator<'_> {
         avail_h: Option<f32>,
         cur_y: &mut f32,
     ) {
+        self.render_subtree_in_column_depth(box_id, x, max_w, avail_h, cur_y, 0, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_subtree_in_column_depth(
+        &mut self,
+        box_id: BoxId,
+        x: f32,
+        max_w: f32,
+        avail_h: Option<f32>,
+        cur_y: &mut f32,
+        nest_depth: usize,
+        depth: usize,
+    ) {
+        if depth >= MAX_TAFFY_SUBTREE_DEPTH {
+            return;
+        }
         let b = self.tree.get(box_id).clone();
         if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
-            let (nested_h, nested_bottom) =
-                self.layout_taffy_in_bounds(&b, x, *cur_y, max_w, None, None, false, 0.0);
+            let (nested_h, nested_bottom) = self.layout_taffy_in_bounds(
+                &b,
+                x,
+                *cur_y,
+                max_w,
+                None,
+                None,
+                false,
+                0.0,
+                nest_depth + 1,
+            );
             *cur_y = (*cur_y + nested_h).max(nested_bottom);
             return;
         }
@@ -690,6 +759,9 @@ impl Paginator<'_> {
             return;
         }
         if let BoxKind::Replaced(ReplacedKind::Svg { ref xml }) = b.kind {
+            if xml.len() > crate::svg_compat::MAX_SVG_BYTES {
+                return;
+            }
             let bytes = xml.as_bytes();
             let (iw, ih) = measure_svg_intrinsic_size(bytes, &self.usvg_fontdb, (120.0, 60.0));
             let (w, h, y_off) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
@@ -955,7 +1027,15 @@ impl Paginator<'_> {
             self.current.cursor_y = *cur_y;
             self.record_anchor(&child);
             self.current.cursor_y = saved_y;
-            self.render_subtree_in_column(cid, x, max_w, avail_h, cur_y);
+            self.render_subtree_in_column_depth(
+                cid,
+                x,
+                max_w,
+                avail_h,
+                cur_y,
+                nest_depth,
+                depth + 1,
+            );
         }
     }
 }
@@ -977,6 +1057,13 @@ pub(super) fn can_delegate_to_taffy(tree: &LogicalBoxTree, box_id: BoxId) -> boo
 }
 
 pub(super) fn has_fragmentation_barrier(tree: &LogicalBoxTree, box_id: BoxId) -> bool {
+    has_fragmentation_barrier_depth(tree, box_id, 0)
+}
+
+fn has_fragmentation_barrier_depth(tree: &LogicalBoxTree, box_id: BoxId, depth: usize) -> bool {
+    if depth >= MAX_TAFFY_SUBTREE_DEPTH {
+        return true;
+    }
     let b = tree.get(box_id);
     if matches!(b.kind, BoxKind::Footnote | BoxKind::Table)
         || b.style.break_before.forces_page_break()
@@ -987,7 +1074,7 @@ pub(super) fn has_fragmentation_barrier(tree: &LogicalBoxTree, box_id: BoxId) ->
     }
     b.children
         .iter()
-        .any(|&cid| has_fragmentation_barrier(tree, cid))
+        .any(|&cid| has_fragmentation_barrier_depth(tree, cid, depth + 1))
 }
 
 pub(super) fn is_empty_whitespace_box(tree: &LogicalBoxTree, box_id: BoxId) -> bool {
@@ -1144,23 +1231,50 @@ pub(super) fn measure_box_in_width(
     fonts: &FontBundle,
     usvg_fontdb: &SvgFontDb,
 ) -> f32 {
-    let b = tree.get(box_id);
-    let is_card = b.style.border_width.block_start > 0.0;
-    let (pad_l, pad_r, pad_t, pad_b) = resolved_inner_padding_4(b, is_card);
-    let inner_w = (max_w - pad_l - pad_r).max(16.0);
-    let inner_h_avail = avail_h.map(|h| (h - pad_t - pad_b).max(1.0));
-    let inner_h = measure_subtree_height(tree, box_id, inner_w, inner_h_avail, fonts, usvg_fontdb);
-    (inner_h + pad_t + pad_b).max(14.0)
+    measure_box_in_width_depth(tree, box_id, max_w, avail_h, fonts, usvg_fontdb, 0)
 }
 
-pub(super) fn measure_subtree_height(
+fn measure_box_in_width_depth(
     tree: &LogicalBoxTree,
     box_id: BoxId,
     max_w: f32,
     avail_h: Option<f32>,
     fonts: &FontBundle,
     usvg_fontdb: &SvgFontDb,
+    depth: usize,
 ) -> f32 {
+    if depth >= MAX_TAFFY_SUBTREE_DEPTH {
+        return 14.0;
+    }
+    let b = tree.get(box_id);
+    let is_card = b.style.border_width.block_start > 0.0;
+    let (pad_l, pad_r, pad_t, pad_b) = resolved_inner_padding_4(b, is_card);
+    let inner_w = (max_w - pad_l - pad_r).max(16.0);
+    let inner_h_avail = avail_h.map(|h| (h - pad_t - pad_b).max(1.0));
+    let inner_h = measure_subtree_height_depth(
+        tree,
+        box_id,
+        inner_w,
+        inner_h_avail,
+        fonts,
+        usvg_fontdb,
+        depth + 1,
+    );
+    (inner_h + pad_t + pad_b).max(14.0)
+}
+
+fn measure_subtree_height_depth(
+    tree: &LogicalBoxTree,
+    box_id: BoxId,
+    max_w: f32,
+    avail_h: Option<f32>,
+    fonts: &FontBundle,
+    usvg_fontdb: &SvgFontDb,
+    depth: usize,
+) -> f32 {
+    if depth >= MAX_TAFFY_SUBTREE_DEPTH {
+        return 0.0;
+    }
     let b = tree.get(box_id);
     if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
         let non_ws: Vec<BoxId> = b
@@ -1172,8 +1286,8 @@ pub(super) fn measure_subtree_height(
         if non_ws.is_empty() {
             return 0.0;
         }
-        let col_gap = b.style.column_gap_pt.unwrap_or(0.0).max(0.0);
-        let row_gap = b.style.row_gap_pt.unwrap_or(col_gap).max(0.0);
+        let col_gap = b.style.column_gap_pt.unwrap_or(0.0).clamp(0.0, 1000.0);
+        let row_gap = b.style.row_gap_pt.unwrap_or(col_gap).clamp(0.0, 1000.0);
         let is_row = matches!(b.kind, BoxKind::GridContainer)
             || matches!(
                 b.style.flex_direction,
@@ -1184,14 +1298,34 @@ pub(super) fn measure_subtree_height(
             let cell_w = ((max_w - col_gap * (n - 1.0).max(0.0)) / n.max(1.0)).max(16.0);
             return non_ws
                 .iter()
-                .map(|&cid| measure_box_in_width(tree, cid, cell_w, avail_h, fonts, usvg_fontdb))
+                .map(|&cid| {
+                    measure_box_in_width_depth(
+                        tree,
+                        cid,
+                        cell_w,
+                        avail_h,
+                        fonts,
+                        usvg_fontdb,
+                        depth + 1,
+                    )
+                })
                 .fold(0.0_f32, f32::max);
         }
         let total_gap = row_gap * (non_ws.len().saturating_sub(1) as f32);
         return total_gap
             + non_ws
                 .iter()
-                .map(|&cid| measure_box_in_width(tree, cid, max_w, avail_h, fonts, usvg_fontdb))
+                .map(|&cid| {
+                    measure_box_in_width_depth(
+                        tree,
+                        cid,
+                        max_w,
+                        avail_h,
+                        fonts,
+                        usvg_fontdb,
+                        depth + 1,
+                    )
+                })
                 .sum::<f32>();
     }
     if matches!(b.kind, BoxKind::Text(_)) {
@@ -1201,6 +1335,9 @@ pub(super) fn measure_subtree_height(
         return lines.iter().map(|l| l.line_height_pt).sum();
     }
     if let BoxKind::Replaced(ReplacedKind::Svg { ref xml }) = b.kind {
+        if xml.len() > crate::svg_compat::MAX_SVG_BYTES {
+            return 0.0;
+        }
         let (iw, ih) = measure_svg_intrinsic_size(xml.as_bytes(), usvg_fontdb, (120.0, 60.0));
         let (_, h, _) = fit_replaced_in_bounds(&b.style, iw, ih, max_w, avail_h);
         return h + 4.0;
@@ -1318,7 +1455,9 @@ pub(super) fn measure_subtree_height(
     }
     b.children
         .iter()
-        .map(|&cid| measure_subtree_height(tree, cid, max_w, avail_h, fonts, usvg_fontdb))
+        .map(|&cid| {
+            measure_subtree_height_depth(tree, cid, max_w, avail_h, fonts, usvg_fontdb, depth + 1)
+        })
         .sum()
 }
 
@@ -1329,6 +1468,20 @@ pub(super) fn collect_measure_spans(
     bold: bool,
     mono: bool,
 ) {
+    collect_measure_spans_depth(tree, box_id, out, bold, mono, 0);
+}
+
+fn collect_measure_spans_depth(
+    tree: &LogicalBoxTree,
+    box_id: BoxId,
+    out: &mut Vec<InlineSpan>,
+    bold: bool,
+    mono: bool,
+    depth: usize,
+) {
+    if depth >= MAX_TAFFY_SUBTREE_DEPTH {
+        return;
+    }
     let b = tree.get(box_id);
     if matches!(b.kind, BoxKind::LineBreak) {
         let mut s = InlineSpan::plain(
@@ -1359,7 +1512,7 @@ pub(super) fn collect_measure_spans(
         || matches!(b.tag.as_deref(), Some("strong" | "b" | "th"));
     let next_mono = mono || matches!(b.tag.as_deref(), Some("code" | "kbd" | "samp" | "pre"));
     for &cid in &b.children {
-        collect_measure_spans(tree, cid, out, next_bold, next_mono);
+        collect_measure_spans_depth(tree, cid, out, next_bold, next_mono, depth + 1);
     }
 }
 
@@ -1419,7 +1572,11 @@ pub(super) fn parse_grid_template_columns(
 
     let tokens = split_top_level_tracks(raw.trim());
     let mut tracks = Vec::new();
+    let mut expanded_count = 0usize;
     for tok in tokens {
+        if expanded_count >= MAX_GRID_TRACKS {
+            break;
+        }
         let lower = tok.to_ascii_lowercase();
         if let Some(inner) = lower
             .strip_prefix("repeat(")
@@ -1429,20 +1586,27 @@ pub(super) fn parse_grid_template_columns(
             if matches!(count_s, "auto-fit" | "auto-fill") {
                 let min_pt = extract_min_length_pt(track_s, fs, root_fs, container_w)
                     .unwrap_or(15.0 * root_fs);
-                let cols = ((container_w / min_pt.max(72.0)).floor().max(1.0) as u16).min(64);
+                let cols = ((container_w / min_pt.max(72.0)).floor().max(1.0) as u16)
+                    .min(MAX_GRID_TRACKS as u16);
                 return evenly_sized_tracks(cols);
             }
             if let Ok(n) = count_s.parse::<u16>()
                 && n >= 1
             {
-                let nr = parse_non_repeated_track(track_s, fs, root_fs);
-                tracks.push(repeat(n.min(12), vec![nr]));
+                let rem = MAX_GRID_TRACKS.saturating_sub(expanded_count);
+                let capped = usize::from(n.min(12)).min(rem) as u16;
+                if capped > 0 {
+                    let nr = parse_non_repeated_track(track_s, fs, root_fs);
+                    tracks.push(repeat(capped, vec![nr]));
+                    expanded_count += usize::from(capped);
+                }
                 continue;
             }
         }
         tracks.push(taffy::GridTemplateComponent::Single(
             parse_non_repeated_track(&lower, fs, root_fs),
         ));
+        expanded_count += 1;
     }
     if tracks.is_empty() {
         vec![flex(1.0_f32)]
@@ -1489,6 +1653,20 @@ pub(super) fn parse_non_repeated_track(
 ) -> taffy::TrackSizingFunction {
     use taffy::style_helpers::{auto, flex, fr, length, minmax, percent, zero};
 
+    let parse_fr = |s: &str| -> f32 {
+        s.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| v.clamp(0.01, 1000.0))
+    };
+    let parse_pct = |s: &str| -> f32 {
+        s.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| (v / 100.0).clamp(0.0, 10.0))
+    };
     let t = raw.trim();
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')'))
         && let Some((min_s, max_s)) = split_top_level_two_args(inner)
@@ -1497,7 +1675,7 @@ pub(super) fn parse_non_repeated_track(
             zero()
         } else if let Some(lp) = parse_length_percentage(min_s) {
             if let Some(pt) = lp.to_pt(fs, root_fs, None) {
-                length(pt)
+                length(pt.clamp(0.0, MAX_TAFFY_LEN_PT))
             } else {
                 zero()
             }
@@ -1505,27 +1683,28 @@ pub(super) fn parse_non_repeated_track(
             auto()
         };
         let max_fn = if let Some(fr_s) = max_s.strip_suffix("fr") {
-            fr(fr_s.trim().parse::<f32>().unwrap_or(1.0).max(0.01))
+            fr(parse_fr(fr_s))
         } else if let Some(pct_s) = max_s.strip_suffix('%') {
-            percent(pct_s.trim().parse::<f32>().unwrap_or(100.0) / 100.0)
+            percent(parse_pct(pct_s))
         } else if let Some(pt) =
             parse_length_percentage(max_s).and_then(|l| l.to_pt(fs, root_fs, None))
         {
-            length(pt)
+            length(pt.clamp(0.0, MAX_TAFFY_LEN_PT))
         } else {
             auto()
         };
         return minmax(min_fn, max_fn);
     }
     if let Some(fr_s) = t.strip_suffix("fr") {
-        return flex(fr_s.trim().parse::<f32>().unwrap_or(1.0).max(0.01));
+        return flex(parse_fr(fr_s));
     }
     if let Some(pct_s) = t.strip_suffix('%') {
-        let p = pct_s.trim().parse::<f32>().unwrap_or(100.0) / 100.0;
+        let p = parse_pct(pct_s);
         return minmax(percent(p), percent(p));
     }
     if let Some(pt) = parse_length_percentage(t).and_then(|l| l.to_pt(fs, root_fs, None)) {
-        return minmax(length(pt), length(pt));
+        let clamped = pt.clamp(0.0, MAX_TAFFY_LEN_PT);
+        return minmax(length(clamped), length(clamped));
     }
     minmax(auto(), auto())
 }

@@ -3245,9 +3245,8 @@ fn draw_item_onto_surface(
         }
         #[cfg(feature = "svg")]
         DrawItem::Svg { rect, svg_bytes } => {
-            let normalized = crate::svg_compat::preprocess_svg_foreign_objects(svg_bytes);
-            let opts = crate::svg_compat::hardened_usvg_options(usvg_fontdb.clone());
-            if let Ok(svg_tree) = usvg::Tree::from_data(&normalized, &opts)
+            if let Some(svg_tree) =
+                crate::svg_compat::parse_hardened_svg_tree(svg_bytes, usvg_fontdb.clone())
                 && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
             {
                 surface.push_transform(&Transform::from_translate(rect.x, rect.y));

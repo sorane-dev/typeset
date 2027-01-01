@@ -1278,8 +1278,9 @@ pub(super) fn compute_row_groups(
         loop {
             let mut expanded = false;
             for c in cells {
-                if c.row >= g_start && c.row < g_end && c.row + c.rowspan > g_end {
-                    g_end = (c.row + c.rowspan).min(row_count);
+                let cell_end = c.row.saturating_add(c.rowspan).min(row_count);
+                if c.row >= g_start && c.row < g_end && cell_end > g_end {
+                    g_end = cell_end;
                     expanded = true;
                 }
             }
@@ -1396,7 +1397,7 @@ impl CounterState {
     pub(in crate::layout) fn increment(&mut self, name: &str, delta: i32, parent_depth: usize) {
         let stack = self.stacks.entry(name.to_owned()).or_default();
         if let Some(top) = stack.last_mut() {
-            top.1 += delta;
+            top.1 = top.1.saturating_add(delta);
         } else {
             stack.push((parent_depth, delta));
         }
@@ -1647,6 +1648,9 @@ pub(super) fn make_rect_item(
     }
 }
 
+const MAX_LINE_SEGMENTS: usize = 4096;
+const MAX_LINE_LEN_PT: f32 = 100_000.0;
+
 /// Emit a straight line segment styled with `solid`, `dashed`, `dotted`, or `double`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_styled_line(
@@ -1660,24 +1664,35 @@ pub(super) fn push_styled_line(
     style: crate::style::BorderStyle,
 ) {
     use crate::style::BorderStyle;
-    if width_pt <= 0.0 || style == BorderStyle::None {
+    if !x1.is_finite()
+        || !y1.is_finite()
+        || !x2.is_finite()
+        || !y2.is_finite()
+        || !width_pt.is_finite()
+        || width_pt <= 0.0
+        || style == BorderStyle::None
+    {
         return;
     }
+    let width_pt = width_pt.min(1000.0);
     let dx = x2 - x1;
     let dy = y2 - y1;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len <= 0.01 {
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 0.01 {
         return;
     }
     let ux = dx / len;
     let uy = dy / len;
+    let len = len.min(MAX_LINE_LEN_PT);
+    let end_x = x1 + ux * len;
+    let end_y = y1 + uy * len;
     match style {
         BorderStyle::Solid => {
             out.push(DrawItem::Line {
                 x1,
                 y1,
-                x2,
-                y2,
+                x2: end_x,
+                y2: end_y,
                 color: color.clone(),
                 width_pt,
             });
@@ -1685,8 +1700,10 @@ pub(super) fn push_styled_line(
         BorderStyle::Dashed => {
             let dash = (width_pt * 3.5).max(3.0);
             let gap = (width_pt * 2.0).max(2.0);
+            let step = (dash + gap).max(len / MAX_LINE_SEGMENTS as f32);
             let mut t = 0.0_f32;
-            while t < len {
+            let mut emitted = 0usize;
+            while t < len && emitted < MAX_LINE_SEGMENTS {
                 let t_end = (t + dash).min(len);
                 out.push(DrawItem::Line {
                     x1: x1 + ux * t,
@@ -1696,14 +1713,16 @@ pub(super) fn push_styled_line(
                     color: color.clone(),
                     width_pt,
                 });
-                t += dash + gap;
+                t += step;
+                emitted += 1;
             }
         }
         BorderStyle::Dotted => {
             let dot = width_pt.max(0.8);
-            let step = (dot * 2.4).max(2.2);
+            let step = (dot * 2.4).max(2.2).max(len / MAX_LINE_SEGMENTS as f32);
             let mut t = 0.0_f32;
-            while t < len {
+            let mut emitted = 0usize;
+            while t < len && emitted < MAX_LINE_SEGMENTS {
                 let t_end = (t + dot).min(len);
                 out.push(DrawItem::Line {
                     x1: x1 + ux * t,
@@ -1714,6 +1733,7 @@ pub(super) fn push_styled_line(
                     width_pt,
                 });
                 t += step;
+                emitted += 1;
             }
         }
         BorderStyle::Double => {

@@ -181,13 +181,15 @@ pub(super) fn parse_pdf_usize_after(slice: &[u8], key: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn extract_balanced_dict(data: &[u8], start_search: usize) -> Option<&[u8]> {
-    let open = data[start_search..]
+    let open = data
+        .get(start_search..)?
         .windows(2)
         .position(|w| w == b"<<")
         .map(|p| start_search + p)?;
     let mut i = open + 2;
     let mut depth = 1usize;
     let mut in_string = 0usize;
+    let mut in_hex_string = false;
     let mut escaped = false;
     while i < data.len() {
         let b = data[i];
@@ -204,6 +206,19 @@ pub(super) fn extract_balanced_dict(data: &[u8], start_search: usize) -> Option<
             i += 1;
             continue;
         }
+        if in_hex_string {
+            if b == b'>' {
+                in_hex_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
         if b == b'(' {
             in_string = 1;
             i += 1;
@@ -212,6 +227,11 @@ pub(super) fn extract_balanced_dict(data: &[u8], start_search: usize) -> Option<
         if i + 1 < data.len() && data[i] == b'<' && data[i + 1] == b'<' {
             depth += 1;
             i += 2;
+            continue;
+        }
+        if b == b'<' {
+            in_hex_string = true;
+            i += 1;
             continue;
         }
         if i + 1 < data.len() && data[i] == b'>' && data[i + 1] == b'>' {
@@ -275,9 +295,10 @@ pub(super) fn parse_xref_table_offsets(
                     continue;
                 };
                 if status == "n"
+                    && let Some(obj_num) = first_obj.checked_add(i)
                     && let Ok(off) = off_s.parse::<usize>()
                 {
-                    offsets.entry(first_obj + i).or_insert(off);
+                    offsets.entry(obj_num).or_insert(off);
                 }
             }
         }
@@ -291,6 +312,24 @@ pub(super) fn parse_xref_table_offsets(
         }
     }
     offsets
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 /// Return the raw slice of an indirect object from its header through `endobj`.
@@ -312,38 +351,63 @@ pub(super) fn find_indirect_obj_dict<'a>(
 ) -> Option<&'a [u8]> {
     let needle = format!("{obj_num} 0 obj");
     let nb = needle.as_bytes();
-    if let Some(&off) = offsets.get(&obj_num)
-        && pdf.get(off..off + nb.len()) == Some(nb)
-    {
-        return extract_balanced_dict(pdf, off + nb.len());
+    let off = *offsets.get(&obj_num)?;
+    let end = off.checked_add(nb.len())?;
+    if pdf.get(off..end) != Some(nb) {
+        return None;
     }
-    let mut search = 0usize;
-    while search + nb.len() <= pdf.len() {
-        let rel = pdf[search..].windows(nb.len()).position(|w| w == nb)?;
-        let pos = search + rel;
-        let valid_before = pos == 0 || matches!(pdf[pos - 1], b'\n' | b'\r');
-        let after_idx = pos + nb.len();
-        let valid_after = after_idx < pdf.len()
-            && (pdf[after_idx].is_ascii_whitespace() || pdf[after_idx] == b'<');
-        if valid_before && valid_after {
-            return extract_balanced_dict(pdf, after_idx);
+    extract_balanced_dict(pdf, end)
+}
+
+fn find_pdf_dict_entry<'a>(dict_body: &'a [u8], target_key: &[u8]) -> Option<&'a [u8]> {
+    let mut i = 0usize;
+    while i < dict_body.len() {
+        i = skip_pdf_ws(dict_body, i);
+        if i >= dict_body.len() {
+            break;
         }
-        search = pos + 1;
+        if dict_body[i] != b'/' {
+            let next = skip_pdf_value(dict_body, i);
+            i = if next > i { next } else { i + 1 };
+            continue;
+        }
+        let k_start = i;
+        let k_end = skip_pdf_value(dict_body, k_start);
+        let v_start = skip_pdf_ws(dict_body, k_end);
+        let v_end = skip_pdf_value(dict_body, v_start);
+        if &dict_body[k_start..k_end] == target_key {
+            return Some(&dict_body[v_start..v_end]);
+        }
+        i = v_end;
     }
     None
+}
+
+fn parse_pdf_leading_usize(slice: &[u8]) -> Option<usize> {
+    let trimmed = trim_ascii_bytes(slice);
+    let end = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&trimmed[..end]).ok()?.parse().ok()
 }
 
 fn escape_xml_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if !crate::svg_compat::is_valid_xml_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}') => out.push(c),
-            _ => {}
+            c => out.push(c),
         }
     }
     out
@@ -400,8 +464,16 @@ fn is_pdf_delim_or_ws(b: u8) -> bool {
 }
 
 fn skip_pdf_ws(data: &[u8], mut i: usize) -> usize {
-    while i < data.len() && data[i].is_ascii_whitespace() {
-        i += 1;
+    while i < data.len() {
+        if data[i].is_ascii_whitespace() {
+            i += 1;
+        } else if data[i] == b'%' {
+            while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
     }
     i
 }
@@ -440,11 +512,21 @@ fn skip_pdf_value(data: &[u8], mut i: usize) -> usize {
             i += 2;
             let mut depth = 1usize;
             while i < data.len() && depth > 0 {
-                if data[i] == b'(' {
+                if data[i] == b'%' {
+                    while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                        i += 1;
+                    }
+                } else if data[i] == b'(' {
                     i = skip_pdf_literal_string(data, i);
                 } else if i + 1 < data.len() && data[i] == b'<' && data[i + 1] == b'<' {
                     depth += 1;
                     i += 2;
+                } else if data[i] == b'<' {
+                    i += 1;
+                    while i < data.len() && data[i] != b'>' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(data.len());
                 } else if i + 1 < data.len() && data[i] == b'>' && data[i + 1] == b'>' {
                     depth -= 1;
                     i += 2;
@@ -938,23 +1020,25 @@ pub(super) fn append_prepress_and_pdfx4(
         .ok_or_else(|| TypesetError::PdfEncode("malformed trailer dictionary".to_owned()))?
         .to_vec();
 
-    let orig_size = parse_pdf_usize_after(&trailer_dict, b"/Size")
+    let orig_size = find_pdf_dict_entry(&trailer_dict, b"/Size")
+        .and_then(parse_pdf_leading_usize)
         .ok_or_else(|| TypesetError::PdfEncode("missing /Size in PDF trailer".to_owned()))?;
-    let root_obj = parse_pdf_usize_after(&trailer_dict, b"/Root")
+    let root_obj = find_pdf_dict_entry(&trailer_dict, b"/Root")
+        .and_then(parse_pdf_leading_usize)
         .ok_or_else(|| TypesetError::PdfEncode("missing /Root in PDF trailer".to_owned()))?;
-    let existing_info_obj = parse_pdf_usize_after(&trailer_dict, b"/Info");
+    let existing_info_obj =
+        find_pdf_dict_entry(&trailer_dict, b"/Info").and_then(parse_pdf_leading_usize);
 
     let base_offsets = parse_xref_table_offsets(&pdf, prev_xref);
 
     // Preserve optional `/ID [...]` array from the original trailer, or derive deterministically.
-    let id_clause: Vec<u8> = trailer_dict
-        .windows(3)
-        .position(|w| w == b"/ID")
-        .and_then(|pos| {
-            let rest = &trailer_dict[pos..];
-            let open = rest.iter().position(|&b| b == b'[')?;
-            let close = rest[open..].iter().position(|&b| b == b']')?;
-            Some(rest[..=open + close].to_vec())
+    let id_clause: Vec<u8> = find_pdf_dict_entry(&trailer_dict, b"/ID")
+        .filter(|val| val.starts_with(b"[") && val.ends_with(b"]"))
+        .map(|val| {
+            let mut clause = Vec::with_capacity(4 + val.len());
+            clause.extend_from_slice(b"/ID ");
+            clause.extend_from_slice(val);
+            clause
         })
         .unwrap_or_else(|| {
             let hex = hex_encode_upper(&deterministic_id_bytes(&pdf, 0x5044_4658_3449_4431));
@@ -1057,41 +1141,36 @@ pub(super) fn append_prepress_and_pdfx4(
         }
     }
 
-    // Allocate new object numbers deterministically.
+    // Allocate new object numbers deterministically with overflow checks.
+    let alloc_obj = |next: &mut usize| -> Result<usize, TypesetError> {
+        let num = *next;
+        *next = next
+            .checked_add(1)
+            .ok_or_else(|| TypesetError::PdfEncode("PDF object number overflow".to_owned()))?;
+        Ok(num)
+    };
     let mut next_obj = orig_size;
 
     let mut overprint_gs_objs: BTreeMap<EffectiveOverprint, usize> = BTreeMap::new();
     for mode in used_overprints {
-        overprint_gs_objs.insert(mode, next_obj);
-        next_obj += 1;
+        overprint_gs_objs.insert(mode, alloc_obj(&mut next_obj)?);
     }
 
     let mut step_ocg_objs: BTreeMap<ProcessingStep, usize> = BTreeMap::new();
     for step in used_steps {
-        step_ocg_objs.insert(step, next_obj);
-        next_obj += 1;
+        step_ocg_objs.insert(step, alloc_obj(&mut next_obj)?);
     }
 
     let pdfx4_objs = if pdfx4_params.is_some() {
         let (icc_obj, write_icc_obj) = match existing_cmyk_icc_obj {
             Some(existing) => (existing, false),
-            None => {
-                let num = next_obj;
-                next_obj += 1;
-                (num, true)
-            }
+            None => (alloc_obj(&mut next_obj)?, true),
         };
-        let oi_obj = next_obj;
-        next_obj += 1;
-        let meta_obj = next_obj;
-        next_obj += 1;
+        let oi_obj = alloc_obj(&mut next_obj)?;
+        let meta_obj = alloc_obj(&mut next_obj)?;
         let info_obj = match existing_info_obj {
             Some(num) => num,
-            None => {
-                let num = next_obj;
-                next_obj += 1;
-                num
-            }
+            None => alloc_obj(&mut next_obj)?,
         };
         Some((icc_obj, write_icc_obj, oi_obj, meta_obj, info_obj))
     } else {

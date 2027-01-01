@@ -40,11 +40,11 @@ where
     for &item in items {
         match item {
             BreakItem::Box { width_sp } => {
-                total_w += width_sp;
+                total_w = total_w.saturating_add(width_sp);
                 max_box_w = max_box_w.max(width_sp);
             }
             BreakItem::Glue { width_sp, tier, .. } if tier != GlueTier::Finishing => {
-                total_w += width_sp;
+                total_w = total_w.saturating_add(width_sp);
             }
             _ => {}
         }

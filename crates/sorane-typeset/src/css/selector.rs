@@ -363,6 +363,8 @@ fn parse_complex_selector_depth(raw: &str, depth: usize) -> Option<ComplexSelect
     })
 }
 
+const MAX_COMPOUND_SIMPLES: usize = 32;
+
 fn parse_compound_selector_depth(
     cur: &mut SelCursor<'_>,
     spec: &mut Specificity,
@@ -372,6 +374,9 @@ fn parse_compound_selector_depth(
     let mut pseudo_element = None;
 
     while let Some(ch) = cur.peek() {
+        if simples.len() >= MAX_COMPOUND_SIMPLES {
+            return None;
+        }
         match ch {
             '*' => {
                 cur.bump();
@@ -601,14 +606,86 @@ fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
     Some((a, b))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ElemSiblingMeta {
+    prev_elem: Option<NodeId>,
+    next_elem: Option<NodeId>,
+    elem_pos: usize,
+    elem_count: usize,
+    is_elem_child: bool,
+}
+
+/// Precomputed $O(1)$ element-sibling and `:root` lookup table built once per cascade pass.
+pub(crate) struct DomSiblingIndex {
+    document_element: Option<NodeId>,
+    meta: Vec<ElemSiblingMeta>,
+}
+
+impl DomSiblingIndex {
+    pub(crate) fn new(dom: &Dom) -> Self {
+        let n = dom.nodes.len();
+        let mut meta = vec![ElemSiblingMeta::default(); n];
+        for parent in &dom.nodes {
+            let mut elem_count = 0usize;
+            for &c in &parent.children {
+                if matches!(dom.nodes[c.0].kind, NodeKind::Element(_)) {
+                    elem_count += 1;
+                }
+            }
+            if elem_count == 0 {
+                continue;
+            }
+            let mut prev: Option<NodeId> = None;
+            let mut pos = 0usize;
+            for &c in &parent.children {
+                if matches!(dom.nodes[c.0].kind, NodeKind::Element(_)) {
+                    meta[c.0] = ElemSiblingMeta {
+                        prev_elem: prev,
+                        next_elem: None,
+                        elem_pos: pos,
+                        elem_count,
+                        is_elem_child: true,
+                    };
+                    if let Some(p) = prev {
+                        meta[p.0].next_elem = Some(c);
+                    }
+                    prev = Some(c);
+                    pos += 1;
+                }
+            }
+        }
+        Self {
+            document_element: dom.document_element(),
+            meta,
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<ElemSiblingMeta> {
+        self.meta.get(id.0).copied().filter(|m| m.is_elem_child)
+    }
+}
+
 /// Return whether `node` matches `sel` (ignoring any trailing pseudo-element, which callers check).
 pub fn matches_selector(dom: &Dom, node: NodeId, sel: &ComplexSelector) -> bool {
     let mut steps = MAX_SELECTOR_MATCH_STEPS;
-    matches_selector_bounded(dom, node, sel, 0, &mut steps)
+    matches_selector_bounded(dom, None, node, sel, 0, &mut steps)
+}
+
+/// Like [`matches_selector`], using a precomputed [`DomSiblingIndex`] for $O(1)$ sibling queries.
+pub(crate) fn matches_selector_with_index(
+    dom: &Dom,
+    sib_index: &DomSiblingIndex,
+    node: NodeId,
+    sel: &ComplexSelector,
+) -> bool {
+    let mut steps = MAX_SELECTOR_MATCH_STEPS;
+    matches_selector_bounded(dom, Some(sib_index), node, sel, 0, &mut steps)
 }
 
 fn matches_selector_bounded(
     dom: &Dom,
+    sib_index: Option<&DomSiblingIndex>,
     node: NodeId,
     sel: &ComplexSelector,
     depth: usize,
@@ -621,11 +698,79 @@ fn matches_selector_bounded(
     {
         return false;
     }
-    match_parts_from(dom, node, &sel.parts, sel.parts.len() - 1, depth, steps)
+    match_parts_from(
+        dom,
+        sib_index,
+        node,
+        &sel.parts,
+        sel.parts.len() - 1,
+        depth,
+        steps,
+    )
+}
+
+/// Zero-allocation previous element sibling lookup, charging scanned siblings to `steps` when
+/// no [`DomSiblingIndex`] is available.
+fn prev_element_sibling(
+    dom: &Dom,
+    sib_index: Option<&DomSiblingIndex>,
+    node: NodeId,
+    steps: &mut usize,
+) -> Option<NodeId> {
+    if let Some(idx) = sib_index {
+        return idx.get(node)?.prev_elem;
+    }
+    let parent_id = dom.node(node).parent?;
+    let children = &dom.node(parent_id).children;
+    let mut last_elem: Option<NodeId> = None;
+    for &c in children {
+        if *steps == 0 {
+            return None;
+        }
+        *steps -= 1;
+        if c == node {
+            return last_elem;
+        }
+        if matches!(dom.node(c).kind, NodeKind::Element(_)) {
+            last_elem = Some(c);
+        }
+    }
+    None
+}
+
+/// Zero-allocation `(pos, count)` of `node` among its parent's element children.
+fn element_child_pos_and_count(
+    dom: &Dom,
+    sib_index: Option<&DomSiblingIndex>,
+    node: NodeId,
+    steps: &mut usize,
+) -> Option<(usize, usize)> {
+    if let Some(idx) = sib_index {
+        let m = idx.get(node)?;
+        return Some((m.elem_pos, m.elem_count));
+    }
+    let parent_id = dom.node(node).parent?;
+    let children = &dom.node(parent_id).children;
+    let mut pos: Option<usize> = None;
+    let mut count = 0usize;
+    for &c in children {
+        if *steps == 0 {
+            return None;
+        }
+        *steps -= 1;
+        if matches!(dom.node(c).kind, NodeKind::Element(_)) {
+            if c == node {
+                pos = Some(count);
+            }
+            count += 1;
+        }
+    }
+    Some((pos?, count))
 }
 
 fn match_parts_from(
     dom: &Dom,
+    sib_index: Option<&DomSiblingIndex>,
     node: NodeId,
     parts: &[(CompoundSelector, Option<Combinator>)],
     idx: usize,
@@ -636,7 +781,7 @@ fn match_parts_from(
         return false;
     }
     *steps -= 1;
-    if !matches_compound_bounded(dom, node, &parts[idx].0, depth, steps) {
+    if !matches_compound_bounded(dom, sib_index, node, &parts[idx].0, depth, steps) {
         return false;
     }
     if idx == 0 {
@@ -651,7 +796,7 @@ fn match_parts_from(
                     return false;
                 }
                 if dom.element(anc).is_some()
-                    && match_parts_from(dom, anc, parts, idx - 1, depth, steps)
+                    && match_parts_from(dom, sib_index, anc, parts, idx - 1, depth, steps)
                 {
                     return true;
                 }
@@ -664,21 +809,47 @@ fn match_parts_from(
                 return false;
             };
             dom.element(parent).is_some()
-                && match_parts_from(dom, parent, parts, idx - 1, depth, steps)
+                && match_parts_from(dom, sib_index, parent, parts, idx - 1, depth, steps)
         }
         Combinator::NextSibling => {
-            let Some((pos, sibs)) = dom.element_siblings(node) else {
+            let Some(prev) = prev_element_sibling(dom, sib_index, node, steps) else {
                 return false;
             };
-            pos > 0 && match_parts_from(dom, sibs[pos - 1], parts, idx - 1, depth, steps)
+            match_parts_from(dom, sib_index, prev, parts, idx - 1, depth, steps)
         }
         Combinator::SubsequentSibling => {
-            let Some((pos, sibs)) = dom.element_siblings(node) else {
-                return false;
-            };
-            (0..pos)
-                .rev()
-                .any(|i| *steps > 0 && match_parts_from(dom, sibs[i], parts, idx - 1, depth, steps))
+            if let Some(sidx) = sib_index {
+                let mut cur = sidx.get(node).and_then(|m| m.prev_elem);
+                while let Some(sib) = cur {
+                    if *steps == 0 {
+                        return false;
+                    }
+                    if match_parts_from(dom, sib_index, sib, parts, idx - 1, depth, steps) {
+                        return true;
+                    }
+                    cur = sidx.get(sib).and_then(|m| m.prev_elem);
+                }
+                false
+            } else {
+                let Some(parent_id) = dom.node(node).parent else {
+                    return false;
+                };
+                let children = &dom.node(parent_id).children;
+                let Some(node_child_idx) = children.iter().position(|&c| c == node) else {
+                    return false;
+                };
+                for &sib in children[..node_child_idx].iter().rev() {
+                    if *steps == 0 {
+                        return false;
+                    }
+                    if dom.element(sib).is_some()
+                        && match_parts_from(dom, None, sib, parts, idx - 1, depth, steps)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 }
@@ -686,11 +857,46 @@ fn match_parts_from(
 /// Return whether `node` matches every simple selector in `comp`.
 pub fn matches_compound(dom: &Dom, node: NodeId, comp: &CompoundSelector) -> bool {
     let mut steps = MAX_SELECTOR_MATCH_STEPS;
-    matches_compound_bounded(dom, node, comp, 0, &mut steps)
+    matches_compound_bounded(dom, None, node, comp, 0, &mut steps)
+}
+
+fn attr_eq(a: &str, b: &str, ci: bool) -> bool {
+    if ci {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn attr_starts_with(a: &str, b: &str, ci: bool) -> bool {
+    if ci {
+        a.as_bytes()
+            .get(..b.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(b.as_bytes()))
+    } else {
+        a.starts_with(b)
+    }
+}
+
+fn attr_ends_with(a: &str, b: &str, ci: bool) -> bool {
+    if ci {
+        a.len() >= b.len() && a.as_bytes()[a.len() - b.len()..].eq_ignore_ascii_case(b.as_bytes())
+    } else {
+        a.ends_with(b)
+    }
+}
+
+fn attr_contains(a: &str, b: &str, ci: bool) -> bool {
+    if ci {
+        crate::css::values::find_ascii_ci(a, b).is_some()
+    } else {
+        a.contains(b)
+    }
 }
 
 fn matches_compound_bounded(
     dom: &Dom,
+    sib_index: Option<&DomSiblingIndex>,
     node: NodeId,
     comp: &CompoundSelector,
     depth: usize,
@@ -699,84 +905,166 @@ fn matches_compound_bounded(
     let Some(el) = dom.element(node) else {
         return false;
     };
-    comp.simples.iter().all(|simple| match simple {
-        SimpleSelector::Universal => true,
-        SimpleSelector::Type(tag) => el.tag == *tag,
-        SimpleSelector::Id(id) => el.id.as_deref() == Some(id.as_str()),
-        SimpleSelector::Class(class) => el.has_class(class),
-        SimpleSelector::Attr {
-            name,
-            op,
-            value,
-            case_insensitive,
-        } => {
-            let Some(actual) = el.attr(name) else {
-                return false;
-            };
-            let (a, b) = if *case_insensitive {
-                (actual.to_ascii_lowercase(), value.to_ascii_lowercase())
-            } else {
-                (actual.to_owned(), value.clone())
-            };
-            match op {
-                AttrOp::Exists => true,
-                AttrOp::Exact => a == b,
-                AttrOp::Includes => !b.is_empty() && a.split_whitespace().any(|tok| tok == b),
-                AttrOp::DashMatch => a == b || a.starts_with(&format!("{b}-")),
-                AttrOp::Prefix => !b.is_empty() && a.starts_with(&b),
-                AttrOp::Suffix => !b.is_empty() && a.ends_with(&b),
-                AttrOp::Substring => !b.is_empty() && a.contains(&b),
-            }
+    for simple in &comp.simples {
+        if *steps == 0 {
+            return false;
         }
-        SimpleSelector::Root => dom.document_element() == Some(node),
-        SimpleSelector::FirstChild => dom.element_siblings(node).is_some_and(|(p, _)| p == 0),
-        SimpleSelector::LastChild => dom
-            .element_siblings(node)
-            .is_some_and(|(p, s)| p + 1 == s.len()),
-        SimpleSelector::OnlyChild => dom
-            .element_siblings(node)
-            .is_some_and(|(_, s)| s.len() == 1),
-        SimpleSelector::FirstOfType => dom.element_siblings(node).is_some_and(|(p, s)| {
-            !s[..p]
-                .iter()
-                .any(|&sib| dom.element(sib).is_some_and(|se| se.tag == el.tag))
-        }),
-        SimpleSelector::LastOfType => dom.element_siblings(node).is_some_and(|(p, s)| {
-            !s[p + 1..]
-                .iter()
-                .any(|&sib| dom.element(sib).is_some_and(|se| se.tag == el.tag))
-        }),
-        SimpleSelector::NthChild { a, b } => dom.element_siblings(node).is_some_and(|(p, _)| {
-            let Ok(idx) = i64::try_from(p.saturating_add(1)) else {
-                return false;
-            };
-            let a64 = i64::from(*a);
-            let b64 = i64::from(*b);
-            if a64 == 0 {
-                idx == b64
-            } else {
-                let diff = idx - b64;
-                diff % a64 == 0 && diff / a64 >= 0
+        *steps -= 1;
+        let matched = match simple {
+            SimpleSelector::Universal => true,
+            SimpleSelector::Type(tag) => el.tag == *tag,
+            SimpleSelector::Id(id) => el.id.as_deref() == Some(id.as_str()),
+            SimpleSelector::Class(class) => el.has_class(class),
+            SimpleSelector::Attr {
+                name,
+                op,
+                value,
+                case_insensitive,
+            } => {
+                let Some(actual) = el.attr(name) else {
+                    return false;
+                };
+                let ci = *case_insensitive;
+                match op {
+                    AttrOp::Exists => true,
+                    AttrOp::Exact => attr_eq(actual, value, ci),
+                    AttrOp::Includes => {
+                        !value.is_empty()
+                            && actual.split_whitespace().any(|tok| attr_eq(tok, value, ci))
+                    }
+                    AttrOp::DashMatch => {
+                        attr_eq(actual, value, ci)
+                            || (attr_starts_with(actual, value, ci)
+                                && actual.as_bytes().get(value.len()) == Some(&b'-'))
+                    }
+                    AttrOp::Prefix => !value.is_empty() && attr_starts_with(actual, value, ci),
+                    AttrOp::Suffix => !value.is_empty() && attr_ends_with(actual, value, ci),
+                    AttrOp::Substring => !value.is_empty() && attr_contains(actual, value, ci),
+                }
             }
-        }),
-        SimpleSelector::Empty => dom
-            .node(node)
-            .children
-            .iter()
-            .all(|&c| match &dom.node(c).kind {
-                NodeKind::Comment(_) => true,
-                NodeKind::Text(t) => t.is_empty(),
-                _ => false,
-            }),
-        SimpleSelector::Checked => el.attr("checked").is_some(),
-        SimpleSelector::Not(list) => !list
-            .0
-            .iter()
-            .any(|s| matches_selector_bounded(dom, node, s, depth + 1, steps)),
-        SimpleSelector::Is(list) | SimpleSelector::Where(list) => list
-            .0
-            .iter()
-            .any(|s| matches_selector_bounded(dom, node, s, depth + 1, steps)),
-        SimpleSelector::NeverMatchInPrint => false,
-    })
+            SimpleSelector::Root => match sib_index {
+                Some(idx) => idx.document_element == Some(node),
+                None => dom.document_element() == Some(node),
+            },
+            SimpleSelector::FirstChild => element_child_pos_and_count(dom, sib_index, node, steps)
+                .is_some_and(|(p, _)| p == 0),
+            SimpleSelector::LastChild => element_child_pos_and_count(dom, sib_index, node, steps)
+                .is_some_and(|(p, cnt)| p + 1 == cnt),
+            SimpleSelector::OnlyChild => element_child_pos_and_count(dom, sib_index, node, steps)
+                .is_some_and(|(_, cnt)| cnt == 1),
+            SimpleSelector::FirstOfType => {
+                let mut found_earlier = false;
+                if let Some(sidx) = sib_index {
+                    let mut cur = sidx.get(node).and_then(|m| m.prev_elem);
+                    while let Some(sib) = cur {
+                        if *steps == 0 {
+                            return false;
+                        }
+                        *steps -= 1;
+                        if dom.element(sib).is_some_and(|se| se.tag == el.tag) {
+                            found_earlier = true;
+                            break;
+                        }
+                        cur = sidx.get(sib).and_then(|m| m.prev_elem);
+                    }
+                    !found_earlier && sidx.get(node).is_some()
+                } else if let Some(parent_id) = dom.node(node).parent {
+                    let mut reached = false;
+                    for &sib in &dom.node(parent_id).children {
+                        if *steps == 0 {
+                            return false;
+                        }
+                        *steps -= 1;
+                        if sib == node {
+                            reached = true;
+                            break;
+                        }
+                        if dom.element(sib).is_some_and(|se| se.tag == el.tag) {
+                            found_earlier = true;
+                            break;
+                        }
+                    }
+                    reached && !found_earlier
+                } else {
+                    false
+                }
+            }
+            SimpleSelector::LastOfType => {
+                let mut found_later = false;
+                if let Some(sidx) = sib_index {
+                    let mut cur = sidx.get(node).and_then(|m| m.next_elem);
+                    while let Some(sib) = cur {
+                        if *steps == 0 {
+                            return false;
+                        }
+                        *steps -= 1;
+                        if dom.element(sib).is_some_and(|se| se.tag == el.tag) {
+                            found_later = true;
+                            break;
+                        }
+                        cur = sidx.get(sib).and_then(|m| m.next_elem);
+                    }
+                    !found_later && sidx.get(node).is_some()
+                } else if let Some(parent_id) = dom.node(node).parent {
+                    let mut after = false;
+                    for &sib in &dom.node(parent_id).children {
+                        if *steps == 0 {
+                            return false;
+                        }
+                        *steps -= 1;
+                        if sib == node {
+                            after = true;
+                            continue;
+                        }
+                        if after && dom.element(sib).is_some_and(|se| se.tag == el.tag) {
+                            found_later = true;
+                            break;
+                        }
+                    }
+                    after && !found_later
+                } else {
+                    false
+                }
+            }
+            SimpleSelector::NthChild { a, b } => {
+                element_child_pos_and_count(dom, sib_index, node, steps).is_some_and(|(p, _)| {
+                    let Ok(idx) = i64::try_from(p.saturating_add(1)) else {
+                        return false;
+                    };
+                    let a64 = i64::from(*a);
+                    let b64 = i64::from(*b);
+                    if a64 == 0 {
+                        idx == b64
+                    } else {
+                        let diff = idx - b64;
+                        diff % a64 == 0 && diff / a64 >= 0
+                    }
+                })
+            }
+            SimpleSelector::Empty => {
+                dom.node(node)
+                    .children
+                    .iter()
+                    .all(|&c| match &dom.node(c).kind {
+                        NodeKind::Comment(_) => true,
+                        NodeKind::Text(t) => t.is_empty(),
+                        _ => false,
+                    })
+            }
+            SimpleSelector::Checked => el.attr("checked").is_some(),
+            SimpleSelector::Not(list) => !list
+                .0
+                .iter()
+                .any(|s| matches_selector_bounded(dom, sib_index, node, s, depth + 1, steps)),
+            SimpleSelector::Is(list) | SimpleSelector::Where(list) => list
+                .0
+                .iter()
+                .any(|s| matches_selector_bounded(dom, sib_index, node, s, depth + 1, steps)),
+            SimpleSelector::NeverMatchInPrint => false,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }

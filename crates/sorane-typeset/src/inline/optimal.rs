@@ -249,9 +249,11 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
 
             // Split on manual soft hyphens (`&shy;` / U+00AD) and, under `hyphens: auto`,
             // automatic Liang hyphenation points inside `content_pieces`.
+            const MAX_OPT_HYPHEN_BREAKS: usize = 64;
             let mut sub_words: Vec<(Vec<StyledPiece<'_, 'a>>, Option<&'a InlineSpan>)> = Vec::new();
             let mut cur_word: Vec<StyledPiece<'_, 'a>> = Vec::new();
             let mut saw_manual_shy = false;
+            let mut shy_count = 0usize;
             for (piece, sp) in &content_pieces {
                 let mut parts = piece.split(SOFT_HYPHEN).peekable();
                 while let Some(part) = parts.next() {
@@ -260,8 +262,12 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                     }
                     if parts.peek().is_some() {
                         saw_manual_shy = true;
-                        if policy.hyphens != crate::style::Hyphens::None {
+                        if policy.hyphens != crate::style::Hyphens::None
+                            && !cur_word.is_empty()
+                            && shy_count < MAX_OPT_HYPHEN_BREAKS
+                        {
                             sub_words.push((std::mem::take(&mut cur_word), Some(sp)));
+                            shy_count += 1;
                         }
                     }
                 }
@@ -275,7 +281,7 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                 if !breaks.is_empty() {
                     cur_word.clear();
                     let mut prev = 0usize;
-                    for bp in breaks {
+                    for bp in breaks.into_iter().take(MAX_OPT_HYPHEN_BREAKS) {
                         if bp > prev && bp < word_str.len() {
                             sub_words.push((vec![(&word_str[prev..bp], sp)], Some(sp)));
                             prev = bp;
@@ -387,6 +393,9 @@ pub(super) fn try_layout_horizontal_optimal<'a>(
                 );
                 prev_text_meta = None;
                 last_was_box = false;
+            }
+            if break_items.len() > crate::linebreak::MAX_KP_ITEMS {
+                return None;
             }
         }
     }

@@ -8,10 +8,12 @@ REQUIRE_VERAPDF=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin)
+      [[ $# -ge 2 ]] || { echo "error: --bin requires a value" >&2; exit 2; }
       BIN="$2"
       shift 2
       ;;
     --out)
+      [[ $# -ge 2 ]] || { echo "error: --out requires a value" >&2; exit 2; }
       OUT_DIR="$2"
       shift 2
       ;;
@@ -82,7 +84,7 @@ FONT_ARGS=(
 
 # Locate an existing CMYK ICC profile or generate a deterministic minimal ICC v2.1 CMYK profile.
 ICC_PATH="$OUT_DIR/cmyk.icc"
-python3 - "$ICC_PATH" <<'PY'
+python3 -I - "$ICC_PATH" <<'PY'
 import glob, struct, sys
 
 out_path = sys.argv[1]
@@ -237,7 +239,7 @@ run_verapdf() {
   "$VERAPDF" --format mrr -f "$flavour" "$pdf" > "$report"
   local rc=$?
   set -e
-  python3 - "$report" "$flavour" "$pdf" "$rc" <<'PY'
+  python3 -I - "$report" "$flavour" "$pdf" "$rc" <<'PY'
 import sys, xml.etree.ElementTree as ET
 
 report_path, flavour, pdf_path, rc = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
@@ -397,7 +399,7 @@ for doc in prepress-cmyk prepress-cmyk-bleed prepress-cmyk-japanese-tonbo prepre
   if [[ "$doc" == "prepress-overprint-procsteps" ]]; then
     expect_ocg=1
   fi
-  python3 - "$out_pdf" "$expect_marks" "$expect_ocg" <<'PY' || FAILURES=$((FAILURES + 1))
+  python3 -I - "$out_pdf" "$expect_marks" "$expect_ocg" <<'PY' || FAILURES=$((FAILURES + 1))
 import re, sys
 
 path = sys.argv[1]

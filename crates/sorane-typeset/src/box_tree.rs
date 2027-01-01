@@ -426,7 +426,7 @@ impl BoxBuilder<'_> {
                     html_id: None,
                     role: None,
                     kind: BoxKind::Text(text.clone()),
-                    style: ComputedStyle::inherit_from(parent_style),
+                    style: ComputedStyle::inherit_for_text(parent_style),
                     children: Vec::new(),
                 }))
             }

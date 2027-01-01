@@ -299,31 +299,36 @@ pub(super) fn parse_math_len(raw: &str, fs: f32) -> Option<f32> {
         "negativeveryverythickmathspace" => return Some(-fs * 7.0 / 18.0),
         _ => {}
     }
+    let clamp_len = |scaled: f32| -> Option<f32> {
+        scaled
+            .is_finite()
+            .then(|| scaled.clamp(-10_000.0, 10_000.0))
+    };
     if let Some(mu) = lower.strip_suffix("mu") {
         let v = mu.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v * fs / 18.0);
+        return v.is_finite().then_some(v * fs / 18.0).and_then(clamp_len);
     }
     if let Some(ex) = lower.strip_suffix("ex") {
         let v = ex.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v * fs * 0.5);
+        return v.is_finite().then_some(v * fs * 0.5).and_then(clamp_len);
     }
     if let Some(em) = lower.strip_suffix("em") {
         let v = em.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v * fs);
+        return v.is_finite().then_some(v * fs).and_then(clamp_len);
     }
     if let Some(pt) = lower.strip_suffix("pt") {
         let v = pt.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v);
+        return clamp_len(v);
     }
     if let Some(px) = lower.strip_suffix("px") {
         let v = px.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v * 0.75);
+        return v.is_finite().then_some(v * 0.75).and_then(clamp_len);
     }
     if let Some(pct) = lower.strip_suffix('%') {
         let v = pct.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v * 0.01 * fs);
+        return v.is_finite().then_some(v * 0.01 * fs).and_then(clamp_len);
     }
-    lower.parse::<f32>().ok().filter(|v| v.is_finite())
+    lower.parse::<f32>().ok().and_then(clamp_len)
 }
 
 pub(super) fn op_spacing(

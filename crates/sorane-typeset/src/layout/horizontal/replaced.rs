@@ -40,7 +40,9 @@ impl Paginator<'_> {
 
         match kind {
             ReplacedKind::Svg { xml } => {
-                self.place_svg_bytes(xml.as_bytes(), "", &b.style, max_w, max_h, indent_pt);
+                if xml.len() <= crate::svg_compat::MAX_SVG_BYTES {
+                    self.place_svg_bytes(xml.as_bytes(), "", &b.style, max_w, max_h, indent_pt);
+                }
             }
             ReplacedKind::Image { src, alt } => match decode_image_data_uri(src) {
                 Some(DecodedImageData::Svg(bytes)) => {

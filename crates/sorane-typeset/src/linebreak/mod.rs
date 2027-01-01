@@ -12,6 +12,7 @@ mod model;
 
 pub use balance::{MAX_BALANCE_LINES, solve_balanced};
 pub use hyphen::{LiangHyphenator, hyphenate_word, is_builtin_hyphenation_enabled};
+pub(crate) use knuth::MAX_KP_ITEMS;
 pub use knuth::solve_knuth_plass;
 pub use model::{
     BreakItem, BreakParams, FORCED_BREAK_PENALTY, GlueTier, INF_PENALTY, SP_PER_PT, SolvedLine,

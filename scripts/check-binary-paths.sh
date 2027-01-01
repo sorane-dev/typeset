@@ -23,10 +23,16 @@ if [[ "${1:-}" == "--self-test" ]]; then
   trap 'rm -rf "$dir"' EXIT
   printf 'x\0/Users/alice/.cargo/registry/src/foo\0y' > "$dir/leaked.bin"
   if "$0" "$dir" >/dev/null 2>&1; then
-    echo "check-binary-paths: self-test failed (expected leaked path to be detected)" >&2
+    echo "check-binary-paths: self-test failed (expected leaked macOS path to be detected)" >&2
     exit 1
   fi
   rm -f "$dir/leaked.bin"
+  printf 'x\0/home/runner/work/typeset/src/lib.rs\0y' > "$dir/leaked-linux.bin"
+  if "$0" "$dir" >/dev/null 2>&1; then
+    echo "check-binary-paths: self-test failed (expected leaked Linux /home path to be detected)" >&2
+    exit 1
+  fi
+  rm -f "$dir/leaked-linux.bin"
   printf 'x\0crates.io/serde-1.0/src/lib.rs\0y' > "$dir/clean.bin"
   if ! "$0" "$dir" >/dev/null 2>&1; then
     echo "check-binary-paths: self-test failed (clean file was reported)" >&2
@@ -60,6 +66,7 @@ cargo_home_win = os.environ.get("CHECK_CARGO_HOME_WIN", "")
 
 patterns = [
     (rb"/Users/[A-Za-z0-9._ -]+/", "/Users/<name>/"),
+    (rb"/home/[A-Za-z0-9._-]+/", "/home/<name>/"),
     (rb"C:\\Users\\[A-Za-z0-9._ -]+\\", r"C:\Users\<name>\ "),
     (rb"C:/Users/[A-Za-z0-9._ -]+/", "C:/Users/<name>/"),
     (rb"\.cargo[/\\]registry[/\\]src", ".cargo/registry/src"),
@@ -99,7 +106,10 @@ def scan_file(path):
                         found += 1
                         a = max(0, m.start() - 30)
                         b = min(len(data), m.end() + 30)
-                        ctx = data[a:b].decode("latin-1").replace("\0", "\\0")
+                        ctx = "".join(
+                            chr(ch) if 32 <= ch < 127 else f"\\x{ch:02x}"
+                            for ch in data[a:b]
+                        )
                         print(
                             f"{path}: offset {data_base + m.start()} ({label}): ...{ctx}...",
                             file=sys.stderr,

@@ -336,19 +336,6 @@ impl Dom {
             }
         }
     }
-
-    /// Return element siblings of `id` in document order.
-    pub(crate) fn element_siblings(&self, id: NodeId) -> Option<(usize, Vec<NodeId>)> {
-        let parent_id = self.nodes[id.0].parent?;
-        let sibs: Vec<NodeId> = self.nodes[parent_id.0]
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| matches!(self.nodes[c.0].kind, NodeKind::Element(_)))
-            .collect();
-        let pos = sibs.iter().position(|&c| c == id)?;
-        Some((pos, sibs))
-    }
 }
 
 fn is_valid_xml_name(name: &str) -> bool {
