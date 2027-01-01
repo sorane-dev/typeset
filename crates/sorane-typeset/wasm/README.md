@@ -1,6 +1,8 @@
 # `@sorane/typeset`
 
-Pure Rust, zero-MPL CSS Paged Media typesetting and deterministic PDF engine compiled to WebAssembly.
+Pure Rust CSS Paged Media typesetting and deterministic PDF engine compiled to WebAssembly.
+
+Sorane Typeset is licensed under `MIT OR Apache-2.0`. Its dependencies carry their own licenses. The [locked dependency graph](https://github.com/sorane-dev/typeset/blob/main/Cargo.lock) for both variants includes MPL-2.0 packages such as `cssparser` and `dtoa-short`.
 
 All fonts must be supplied explicitly as raw TTF/OTF/TTC/WOFF/WOFF2 bytes (`Uint8Array` / `ArrayBuffer`) so output is byte-identical across browsers, Node.js, and native x86_64/arm64 hosts.
 

@@ -2,11 +2,11 @@
 
 A browser-independent, deterministic, Pure Rust CSS Paged Media typesetting, PDF, and EPUB 3.3 engine (`MIT OR Apache-2.0`).
 
-`sorane-typeset` parses HTML5, CSS Paged Media / GCPM, Presentation MathML, and W3C / Vivliostyle Web Publications (`publication.json`) directly into deterministic PDF or reflowable EPUB 3.3 bytes — with zero MPL dependencies, zero C++ toolchains, zero network access, and zero hidden host-font scanning.
+`sorane-typeset` parses HTML5, CSS Paged Media / GCPM, Presentation MathML, and W3C / Vivliostyle Web Publications (`publication.json`) directly into deterministic PDF or reflowable EPUB 3.3 bytes. The engine runs offline and uses caller-supplied fonts.
 
 ## Design Guarantees
 
-- **Permissive license (`MIT OR Apache-2.0`)**: safe for embedding in CLIs, libraries, desktop apps, and WebAssembly bundles.
+- **Crate license** — `MIT OR Apache-2.0`. See [License](#license) for dependency information.
 - **Byte-identical determinism**: identical inputs, stylesheets, and explicit font bytes produce byte-identical `FragmentTree` JSON, PDF, and EPUB 3.3 output across native and `wasm32-unknown-unknown`.
 - **No implicit system font scanning**: fonts are supplied explicitly via `FontBundle`, inline `@font-face` (`data:` base64 URIs / `local(...)`), or CLI `--auto-fonts` at the binary boundary only (EPUB output requires no fonts).
 - **Hardened offline parsing**: embedded SVGs block local filesystem reads via `<image href>` and nested SVG/SVGZ data URIs (allowing bounded inline raster images up to 8 MiB), WebPub manifest file resolution enforces `canonicalize`-based directory containment against symlink escapes, font registration validates OpenType `head`/`maxp`/shaper integrity up front, and DOM/CSS/MathML/box-tree/layout traversals enforce bounded recursion depth, table-span clamping, and page-count caps.
@@ -137,3 +137,9 @@ Additional flags: `--pdf-writing-mode horizontal|vertical`, `--pdf-font-regular`
 ## License
 
 Licensed under either the [MIT license](../../LICENSE-MIT) or the [Apache License, Version 2.0](../../LICENSE-APACHE), at your option.
+
+Dependencies carry their own licenses. The locked dependency graph includes the MPL-2.0 packages `cssparser`, `cssparser-macros` (a procedural macro) and `dtoa-short`. To review the normal dependencies of the compact Wasm build, run the following from the repository root.
+
+```sh
+cargo tree --locked -e normal --target wasm32-unknown-unknown --no-default-features --features wasm --prefix none -f '{p} {l}' | sort -u
+```

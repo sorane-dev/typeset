@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure-Rust CSS selector parser, specificity calculator, and DOM matcher (zero MPL deps).
+//! Pure-Rust CSS selector parser, specificity calculator, and DOM matcher.
 
 use serde::Serialize;
 

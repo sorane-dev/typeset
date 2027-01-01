@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure Rust, zero-MPL CSS Paged Media parsing, cascade, pagination, and PDF rendering engine.
+//! Pure Rust CSS Paged Media parsing, cascade, pagination, and PDF rendering engine.
 //!
 //! Pipeline stages:
 //!
