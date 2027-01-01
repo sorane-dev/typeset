@@ -534,15 +534,12 @@ mod bindings {
         Ok(pdf_bytes)
     }
 
-    /// Run commercial offset prepress preflight (GWG 2022 + ISO 15930-7 PDF/X-4 structural audit)
-    /// on HTML5 + optional extra CSS and return the structured [`crate::pdf::PreflightReport`] as JSON.
-    #[wasm_bindgen(js_name = preflightHtmlToJson)]
-    pub fn preflight_html_to_json_js(
+    fn preflight_html(
         html: &str,
         extra_css: Option<String>,
         fonts: &WasmFontBundle,
         options_json: Option<String>,
-    ) -> Result<String, JsError> {
+    ) -> Result<crate::pdf::PreflightReport, JsError> {
         let (pdf_opts, pdf_meta, prepress) =
             parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
                 .map_err(|e| JsError::new(&e))?;
@@ -565,8 +562,25 @@ mod bindings {
             &non_strict,
         ) {
             Ok(pdf_bytes) => crate::pdf::preflight_pdf(&tree, &pdf_bytes, &pdf_opts, &prepress),
-            Err(_) => crate::pdf::preflight_fragment_tree(&tree, &pdf_opts, &prepress),
+            Err(error) => {
+                let mut report = crate::pdf::preflight_fragment_tree(&tree, &pdf_opts, &prepress);
+                report.record_render_error(&error);
+                report
+            }
         };
+        Ok(report)
+    }
+
+    /// Run commercial offset prepress preflight (GWG 2022 + ISO 15930-7 PDF/X-4 structural audit)
+    /// on HTML5 + optional extra CSS and return the structured [`crate::pdf::PreflightReport`] as JSON.
+    #[wasm_bindgen(js_name = preflightHtmlToJson)]
+    pub fn preflight_html_to_json_js(
+        html: &str,
+        extra_css: Option<String>,
+        fonts: &WasmFontBundle,
+        options_json: Option<String>,
+    ) -> Result<String, JsError> {
+        let report = preflight_html(html, extra_css, fonts, options_json)?;
         serde_json::to_string(&report).map_err(|e| JsError::new(&e.to_string()))
     }
 
@@ -578,30 +592,7 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<String, JsError> {
-        let (pdf_opts, pdf_meta, prepress) =
-            parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
-                .map_err(|e| JsError::new(&e))?;
-        let css_slices: Vec<&str> = extra_css
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .into_iter()
-            .collect();
-        let doc = prepare_document(html, &css_slices);
-        let effective_fonts = fonts.inner.effective_for_stylesheet(&doc.stylesheet);
-        let tree =
-            paginate_document(&doc, &effective_fonts).map_err(|e| JsError::new(&e.to_string()))?;
-        let mut non_strict = prepress.clone();
-        non_strict.strict_preflight = false;
-        let report = match crate::pdf::render_pdf_with_prepress(
-            &tree,
-            &effective_fonts,
-            &pdf_opts,
-            &pdf_meta,
-            &non_strict,
-        ) {
-            Ok(pdf_bytes) => crate::pdf::preflight_pdf(&tree, &pdf_bytes, &pdf_opts, &prepress),
-            Err(_) => crate::pdf::preflight_fragment_tree(&tree, &pdf_opts, &prepress),
-        };
+        let report = preflight_html(html, extra_css, fonts, options_json)?;
         Ok(crate::pdf::preflight_report_to_html(&report))
     }
 

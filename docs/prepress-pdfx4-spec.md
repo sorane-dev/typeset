@@ -71,7 +71,7 @@ Supported `-sorane-processing-step` values include standard shortcuts (`structur
 | Flag | Description |
 |---|---|
 | `--pdf-standard pdf-x4` | Emit strict ISO 15930-7:2010 PDF/X-4 output |
-| `--cmyk-profile PATH` | 4-channel CMYK `prtr` ICC profile (v4.2 or earlier; required for `pdf-x4`) |
+| `--cmyk-profile PATH` | 4-channel CMYK `prtr` ICC profile required for `pdf-x4` (up to v4.2) and `pdf-x6` (up to v4.4) |
 | `--output-intent-name NAME` | `/OutputConditionIdentifier` (e.g. `"Japan Color 2001 Coated"`) |
 | `--marks-style western\|japanese` | Override print mark convention |
 | `--color-bars` | Emit CMYK + spot ink color patches in the top mark margin |
@@ -215,7 +215,7 @@ With $D_c = B + L / 2$, $S_{\text{long}} = \min(12.0\text{ mm},\; \max(3.0\text{
 | Code | Check | Default Threshold | Severity |
 |---|---|---|---|
 | **PF-01** | Effective raster image DPI | `< 150 dpi` Error / `< 300 dpi` Warning | Error / Warning |
-| **PF-02** | CMYK total ink coverage (TAC) | `> 320%` Error / `> 300%` Warning | Error / Warning |
+| **PF-02** | CMYK total ink coverage (TAC), including RGB paints converted to process inks | `> 320%` Error / `> 300%` Warning | Error / Warning |
 | **PF-03** | Hairline strokes / rules | `< 0.25 pt` | Warning |
 | **PF-04** | Non-neutral sRGB vector/raster objects in PDF/X-4 | Colored sRGB fill/stroke/gradient or RGB raster image (native CMYK JPEG, Grayscale, and all-CMYK linear/radial gradients pass cleanly) | Warning |
 | **PF-05** | Multi-plate rich-black small text | `font_size <= 12 pt` with `>= 2` CMYK plates | Warning |
@@ -224,6 +224,9 @@ With $D_c = B + L / 2$, $S_{\text{long}} = \min(12.0\text{ mm},\; \max(3.0\text{
 | **PF-08** | White object overprint request | `CMYK(0,0,0,0)` / `RGB(255,255,255)` / `0%` spot tint with overprint (suppressed in PDF) | Error |
 | **PF-09** | ISO 19593-1 processing step interaction | Non-spot color on overlapping step (`Warning`); explicit `-sorane-overprint: none` knockout (`Error`) | Error / Warning |
 | **PF-10** | Visual layout debug overlay enabled in PDF/X-4 | `PrepressOptions::debug_overlay` (`--debug-layout`) active on PDF/X-4 export | Warning |
+| **PF-11** | Color conversion or PDF rendering failed | Preserve any layout findings and fail a WASM certificate if PDF serialization fails | Error |
+
+The TAC and rich-black checks use the selected output profile, rendering intent, black point compensation and neutral K policy for converted vector paints. They inspect process color values before compositing. Raster pixel coverage, stacking and overprint interactions still require verification in the final print workflow.
 
 ---
 

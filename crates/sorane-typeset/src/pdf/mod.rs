@@ -872,6 +872,53 @@ struct ColorRenderContext<'a> {
     separation_plate: Option<SeparationPlate>,
 }
 
+fn color_transform(
+    options: &PdfOptions,
+    prepress: &PrepressOptions,
+) -> Result<Option<IccCmykTransform>, TypesetError> {
+    if !prepress.convert_rgb_to_cmyk && prepress.separation_plate.is_none() {
+        return Ok(None);
+    }
+    let intent = prepress.rendering_intent;
+    let bpc = prepress.black_point_compensation;
+    let transform = match options.cmyk_profile.as_deref() {
+        Some(icc) => IccCmykTransform::from_cmyk_icc(icc, intent, bpc)?,
+        None => IccCmykTransform::analytic_fallback(intent, bpc),
+    };
+    Ok(Some(transform))
+}
+
+impl<'a> ColorRenderContext<'a> {
+    fn new(
+        options: &PdfOptions,
+        prepress: &PrepressOptions,
+        cmm: Option<&'a IccCmykTransform>,
+    ) -> Self {
+        Self {
+            is_pdfx4: options.standard.is_pdfx4(),
+            cmyk_capable: options.cmyk_profile.is_some() || !options.standard.is_validated(),
+            convert_neutral_black_to_k: prepress.convert_neutral_black_to_k,
+            cmm,
+            separation_plate: prepress.separation_plate,
+        }
+    }
+
+    /// Process inks for a solid RGB paint, or None if the paint stays RGB.
+    fn process_inks(self, rgba: &crate::inline::ColorRgba) -> Option<[u8; 4]> {
+        if !self.cmyk_capable {
+            return None;
+        }
+        if (self.is_pdfx4 || self.cmm.is_some())
+            && self.convert_neutral_black_to_k
+            && rgba.r == rgba.g
+            && rgba.g == rgba.b
+        {
+            return Some([0, 0, 0, 255 - rgba.r]);
+        }
+        self.cmm.map(|tf| tf.srgb_to_cmyk(rgba.r, rgba.g, rgba.b))
+    }
+}
+
 fn effective_page_marks(
     page: &PageFragment,
     prepress: &PrepressOptions,
@@ -994,18 +1041,7 @@ fn to_krilla_color(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Color {
     }
     match c {
         PaintColor::Rgba(rgba) => {
-            if (ctx.is_pdfx4 || ctx.cmm.is_some())
-                && ctx.cmyk_capable
-                && ctx.convert_neutral_black_to_k
-                && rgba.r == rgba.g
-                && rgba.g == rgba.b
-            {
-                let k = 255_u8.saturating_sub(rgba.r);
-                cmyk::Color::new(0, 0, 0, k).into()
-            } else if ctx.cmyk_capable
-                && let Some(tf) = ctx.cmm
-            {
-                let [cc, mm, yy, kk] = tf.srgb_to_cmyk(rgba.r, rgba.g, rgba.b);
+            if let Some([cc, mm, yy, kk]) = ctx.process_inks(rgba) {
                 cmyk::Color::new(cc, mm, yy, kk).into()
             } else {
                 rgb::Color::new(rgba.r, rgba.g, rgba.b).into()
@@ -1997,11 +2033,16 @@ pub fn render_pdf_with_prepress(
                     .to_owned(),
             ));
         }
-        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress);
-        if let Some(spot_err) = pre
-            .findings
-            .iter()
-            .find(|f| f.code == "PF-06" && f.severity == PreflightSeverity::Error)
+    }
+    let cmm_transform = color_transform(options, prepress)?;
+    let color_ctx = ColorRenderContext::new(options, prepress, cmm_transform.as_ref());
+    if is_pdfx4 || prepress.strict_preflight {
+        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress, color_ctx);
+        if is_pdfx4
+            && let Some(spot_err) = pre
+                .findings
+                .iter()
+                .find(|f| f.code == "PF-06" && f.severity == PreflightSeverity::Error)
         {
             return Err(TypesetError::PdfEncode(spot_err.message.clone()));
         }
@@ -2018,47 +2059,7 @@ pub fn render_pdf_with_prepress(
                 summary.join("; ")
             )));
         }
-    } else if prepress.strict_preflight {
-        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress);
-        if !pre.passed {
-            let summary: Vec<String> = pre
-                .findings
-                .iter()
-                .filter(|f| f.severity == PreflightSeverity::Error)
-                .map(|f| format!("[{}] {}", f.code, f.message))
-                .collect();
-            return Err(TypesetError::PdfEncode(format!(
-                "prepress preflight failed with {} error(s): {}",
-                pre.error_count,
-                summary.join("; ")
-            )));
-        }
     }
-
-    let cmyk_capable = options.cmyk_profile.is_some() || !is_validated;
-    let cmm_transform: Option<IccCmykTransform> =
-        if prepress.convert_rgb_to_cmyk || prepress.separation_plate.is_some() {
-            match options.cmyk_profile.as_deref() {
-                Some(icc_bytes) => Some(IccCmykTransform::from_cmyk_icc(
-                    icc_bytes,
-                    prepress.rendering_intent,
-                    prepress.black_point_compensation,
-                )?),
-                None => Some(IccCmykTransform::analytic_fallback(
-                    prepress.rendering_intent,
-                    prepress.black_point_compensation,
-                )),
-            }
-        } else {
-            None
-        };
-    let color_ctx = ColorRenderContext {
-        is_pdfx4,
-        cmyk_capable,
-        convert_neutral_black_to_k: prepress.convert_neutral_black_to_k,
-        cmm: cmm_transform.as_ref(),
-        separation_plate: prepress.separation_plate,
-    };
     let effective_links = options.enable_links && !is_pdfx4;
     let effective_tagged = options.tagged || is_ua1;
     let configuration = build_configuration(options.standard)?;

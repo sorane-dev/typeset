@@ -26,8 +26,8 @@ use sorane_typeset::{
     layout::{DrawItem, SemanticTag, paginate_document},
     pdf::{
         IccCmykTransform, PdfMetadata, PdfOptions, PdfStandard, PrepressOptions, RenderingIntent,
-        SeparationPlate, audit_pdfx4_bytes, audit_pdfx6_bytes, preflight_pdf,
-        preflight_report_to_html, render_pdf, render_pdf_with_prepress,
+        SeparationPlate, audit_pdfx4_bytes, audit_pdfx6_bytes, preflight_fragment_tree,
+        preflight_pdf, preflight_report_to_html, render_pdf, render_pdf_with_prepress,
     },
     prepare_document, render_html_to_pdf_with_prepress,
     style::MojigumiPreset,
@@ -537,6 +537,96 @@ fn p2_icc_cmm_mft1_lut_and_analytic_fallback_intents() {
             black[3] >= 180 && black_tac <= 795,
             "black should have high K and GCR-clamped TAC (<= ~310%), got {black:?}"
         );
+    }
+}
+
+#[test]
+fn preflight_uses_the_same_process_inks_as_the_renderer() {
+    let fonts = load_test_fonts();
+    let icc = make_cmyk_icc_with_mft1_lut();
+    let mut press = PrepressOptions::new()
+        .with_convert_rgb_to_cmyk(true)
+        .with_rendering_intent(RenderingIntent::RelativeColorimetric);
+    let cmm = IccCmykTransform::from_cmyk_icc(
+        &icc,
+        press.rendering_intent,
+        press.black_point_compensation,
+    )
+    .unwrap();
+    let channels = cmm.srgb_to_cmyk(1, 2, 3);
+    let total =
+        (channels.iter().map(|&v| f32::from(v)).sum::<f32>() / 255.0 * 100.0).round() as u16;
+    assert!(total > 0);
+    press.tac_warning_pct = total.saturating_sub(2);
+    press.tac_error_pct = total - 1;
+    let opts = PdfOptions {
+        title: Some("Ink limit".into()),
+        standard: PdfStandard::PdfX4,
+        cmyk_profile: Some(icc),
+        ..PdfOptions::default()
+    };
+    let meta = PdfMetadata::new();
+    let [c, m, y, k] = channels.map(|v| f32::from(v) / 255.0);
+    let native = format!("device-cmyk({c},{m},{y},{k})");
+    let mut outputs = Vec::new();
+    for color in ["#010203", &native] {
+        let html = format!("<p style='color:{color};font-size:18pt'>TEST</p>");
+        let (tree, pdf) =
+            render_html_to_pdf_with_prepress(&html, &[], &fonts, &opts, &meta, &press).unwrap();
+        for report in [
+            preflight_fragment_tree(&tree, &opts, &press),
+            preflight_pdf(&tree, &pdf, &opts, &press),
+        ] {
+            assert_eq!(report.max_tac_pct, total);
+            assert!(!report.passed);
+            assert!(report.findings.iter().any(|f| f.code == "PF-02"));
+        }
+        let strict = press.clone().with_strict_preflight(true);
+        let error = render_pdf_with_prepress(&tree, &fonts, &opts, &meta, &strict).unwrap_err();
+        assert!(error.to_string().contains("PF-02"));
+        outputs.push(pdf);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let doc = prepare_document("<p style='color:black'>K only</p>", &[]);
+    let tree = paginate_document(&doc, &fonts).unwrap();
+    let black = preflight_fragment_tree(&tree, &opts, &press);
+    assert_eq!(black.max_tac_pct, 100);
+    assert!(!black.findings.iter().any(|f| f.code == "PF-05"));
+
+    let invalid = PdfOptions {
+        cmyk_profile: Some(vec![0; 32]),
+        ..PdfOptions::default()
+    };
+    let failed = preflight_fragment_tree(&tree, &invalid, &press);
+    assert!(!failed.passed);
+    assert_eq!(failed.error_count, 1);
+    assert!(failed.findings.iter().any(|f| f.code == "PF-11"));
+}
+
+#[test]
+fn preflight_enforces_each_pdfx_profile_version_limit() {
+    let fonts = load_test_fonts();
+    let doc = prepare_document("<p>Profile test</p>", &[]);
+    let tree = paginate_document(&doc, &fonts).unwrap();
+    let strict = PrepressOptions::new().with_strict_preflight(true);
+    for (standard, limit) in [(PdfStandard::PdfX4, 2), (PdfStandard::PdfX6, 4)] {
+        for minor in 2..=5 {
+            let opts = PdfOptions {
+                title: Some("ICC version".into()),
+                standard,
+                cmyk_profile: Some(make_minimal_cmyk_icc(4, minor)),
+                ..PdfOptions::default()
+            };
+            let report = preflight_fragment_tree(&tree, &opts, &strict);
+            assert_eq!(
+                report.passed,
+                minor <= limit,
+                "{standard:?} 4.{minor}: {report:?}"
+            );
+            let rendered =
+                render_pdf_with_prepress(&tree, &fonts, &opts, &PdfMetadata::new(), &strict);
+            assert_eq!(rendered.is_ok(), minor <= limit, "{standard:?} 4.{minor}");
+        }
     }
 }
 

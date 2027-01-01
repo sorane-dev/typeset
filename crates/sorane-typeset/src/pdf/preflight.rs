@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     inline::{ColorRgba, PaintColor},
     layout::{DrawItem, FragmentTree, ImageFormat, ImpositionMode, RectPt, impose_fragment_tree},
-    pdf::{PdfOptions, PdfStandard, PrepressOptions, is_white_paint, pdfx4},
+    pdf::{
+        ColorRenderContext, PdfOptions, PdfStandard, PrepressOptions, color_transform,
+        is_white_paint, pdfx4,
+    },
     style::{OverprintMode, ProcessingStep},
 };
 
@@ -83,6 +86,25 @@ fn is_zero(v: &usize) -> bool {
 }
 
 impl PreflightReport {
+    /// Preserve layout findings when color conversion or serialization fails.
+    pub(crate) fn record_render_error(&mut self, error: &crate::TypesetError) {
+        let message = error.to_string();
+        if !self
+            .findings
+            .iter()
+            .any(|f| f.severity == PreflightSeverity::Error && f.message == message)
+        {
+            self.findings.push(PreflightFinding {
+                code: "PF-11".to_owned(),
+                severity: PreflightSeverity::Error,
+                page: None,
+                message,
+            });
+            self.error_count += 1;
+        }
+        self.passed = false;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize(
         standard: PdfStandard,
@@ -294,7 +316,7 @@ fn check_bleed_touching(
 }
 
 struct PreflightCollector<'a> {
-    is_pdfx4: bool,
+    colors: ColorRenderContext<'a>,
     prepress: &'a PrepressOptions,
     findings: Vec<PreflightFinding>,
     spot_map: BTreeMap<String, (ColorRgba, Option<[u8; 4]>)>,
@@ -368,65 +390,67 @@ impl<'a> PreflightCollector<'a> {
         }
     }
 
-    fn inspect_color(&mut self, c: &PaintColor, page_num: usize, is_small_text: bool) {
-        match c {
-            PaintColor::Cmyk { c, m, y, k, .. } => {
-                let tac = cmyk_tac_pct(*c, *m, *y, *k);
-                if tac > self.max_tac_pct {
-                    self.max_tac_pct = tac;
-                }
-                if tac > self.prepress.tac_error_pct {
-                    self.findings.push(PreflightFinding {
-                        code: "PF-02".to_owned(),
-                        severity: PreflightSeverity::Error,
-                        page: Some(page_num),
-                        message: format!(
-                            "CMYK total ink coverage {tac}% exceeds error threshold {}%",
-                            self.prepress.tac_error_pct
-                        ),
-                    });
-                } else if tac > self.prepress.tac_warning_pct {
-                    self.findings.push(PreflightFinding {
-                        code: "PF-02".to_owned(),
-                        severity: PreflightSeverity::Warning,
-                        page: Some(page_num),
-                        message: format!(
-                            "CMYK total ink coverage {tac}% exceeds warning threshold {}%",
-                            self.prepress.tac_warning_pct
-                        ),
-                    });
-                }
-                if is_small_text && !self.warned_rich_black_pages.contains(&page_num) {
-                    let active_plates = usize::from(*c > 0)
-                        + usize::from(*m > 0)
-                        + usize::from(*y > 0)
-                        + usize::from(*k > 0);
-                    let is_rich_black =
-                        (*k >= 128 && active_plates >= 2) || (active_plates >= 3 && tac >= 150);
-                    if is_rich_black {
-                        self.warned_rich_black_pages.insert(page_num);
-                        self.findings.push(PreflightFinding {
+    fn inspect_inks(&mut self, [c, m, y, k]: [u8; 4], page_num: usize, is_small_text: bool) {
+        let tac = cmyk_tac_pct(c, m, y, k);
+        if tac > self.max_tac_pct {
+            self.max_tac_pct = tac;
+        }
+        if tac > self.prepress.tac_error_pct {
+            self.findings.push(PreflightFinding {
+                code: "PF-02".to_owned(),
+                severity: PreflightSeverity::Error,
+                page: Some(page_num),
+                message: format!(
+                    "CMYK total ink coverage {tac}% exceeds error threshold {}%",
+                    self.prepress.tac_error_pct
+                ),
+            });
+        } else if tac > self.prepress.tac_warning_pct {
+            self.findings.push(PreflightFinding {
+                code: "PF-02".to_owned(),
+                severity: PreflightSeverity::Warning,
+                page: Some(page_num),
+                message: format!(
+                    "CMYK total ink coverage {tac}% exceeds warning threshold {}%",
+                    self.prepress.tac_warning_pct
+                ),
+            });
+        }
+        if is_small_text && !self.warned_rich_black_pages.contains(&page_num) {
+            let active_plates =
+                usize::from(c > 0) + usize::from(m > 0) + usize::from(y > 0) + usize::from(k > 0);
+            let is_rich_black =
+                (k >= 128 && active_plates >= 2) || (active_plates >= 3 && tac >= 150);
+            if is_rich_black {
+                self.warned_rich_black_pages.insert(page_num);
+                self.findings.push(PreflightFinding {
                             code: "PF-05".to_owned(),
                             severity: PreflightSeverity::Warning,
                             page: Some(page_num),
                             message: "small text (<= 12pt) uses multi-plate rich black; consider single-plate K (device-cmyk(0,0,0,1)) to avoid misregistration".to_owned(),
                         });
-                    }
-                }
+            }
+        }
+    }
+
+    fn inspect_color(&mut self, c: &PaintColor, page_num: usize, is_small_text: bool) {
+        match c {
+            PaintColor::Cmyk { c, m, y, k, .. } => {
+                self.inspect_inks([*c, *m, *y, *k], page_num, is_small_text)
             }
             PaintColor::Rgba(rgba) => {
-                if self.is_pdfx4 && rgba.a > 0 && !self.prepress.convert_rgb_to_cmyk {
-                    let is_neutral = rgba.r == rgba.g && rgba.g == rgba.b;
-                    let normalized_to_k = self.prepress.convert_neutral_black_to_k && is_neutral;
-                    if !normalized_to_k && !self.warned_rgb_pages.contains(&page_num) {
-                        self.warned_rgb_pages.insert(page_num);
-                        self.findings.push(PreflightFinding {
-                            code: "PF-04".to_owned(),
-                            severity: PreflightSeverity::Warning,
-                            page: Some(page_num),
-                            message: "page contains sRGB color objects; RIP will convert via ICCBased sRGB to CMYK OutputIntent".to_owned(),
-                        });
-                    }
+                if rgba.a == 0 {
+                    return;
+                }
+                if let Some(inks) = self.colors.process_inks(rgba) {
+                    self.inspect_inks(inks, page_num, is_small_text);
+                } else if self.colors.is_pdfx4 && self.warned_rgb_pages.insert(page_num) {
+                    self.findings.push(PreflightFinding {
+                        code: "PF-04".to_owned(),
+                        severity: PreflightSeverity::Warning,
+                        page: Some(page_num),
+                        message: "page contains sRGB color objects; RIP will convert via ICCBased sRGB to CMYK OutputIntent".to_owned(),
+                    });
                 }
             }
             PaintColor::Spot {
@@ -490,7 +514,17 @@ pub fn preflight_fragment_tree(
         }
         _ => Cow::Borrowed(tree),
     };
-    preflight_fragment_tree_raw(effective.as_ref(), options, prepress)
+    let transform = color_transform(options, prepress);
+    let colors = ColorRenderContext::new(
+        options,
+        prepress,
+        transform.as_ref().ok().and_then(Option::as_ref),
+    );
+    let mut report = preflight_fragment_tree_raw(effective.as_ref(), options, prepress, colors);
+    if let Err(error) = transform {
+        report.record_render_error(&error);
+    }
+    report
 }
 
 /// Inspect an already-imposed (or single-page) [`FragmentTree`] without re-applying imposition.
@@ -498,10 +532,11 @@ pub(super) fn preflight_fragment_tree_raw(
     tree: &FragmentTree,
     options: &PdfOptions,
     prepress: &PrepressOptions,
+    colors: ColorRenderContext<'_>,
 ) -> PreflightReport {
     let is_pdfx4 = options.standard.is_pdfx4();
     let mut state = PreflightCollector {
-        is_pdfx4,
+        colors,
         prepress,
         findings: Vec::new(),
         spot_map: BTreeMap::new(),
@@ -527,10 +562,10 @@ pub(super) fn preflight_fragment_tree_raw(
                 code: "X4-11".to_owned(),
                 severity: PreflightSeverity::Error,
                 page: None,
-                message: "PdfStandard::PdfX4 requires a 4-channel CMYK 'prtr' ICC profile in PdfOptions::cmyk_profile".to_owned(),
+                message: "PdfStandard::PdfX4/PdfX6 requires a 4-channel CMYK 'prtr' ICC profile in PdfOptions::cmyk_profile".to_owned(),
             }),
             Some(icc) => {
-                if let Err(err) = pdfx4::validate_cmyk_output_profile(icc) {
+                if let Err(err) = pdfx4::validate_cmyk_output_profile_for_pdfx(icc, options.standard.is_pdfx6()) {
                     state.findings.push(PreflightFinding {
                         code: "X4-11".to_owned(),
                         severity: PreflightSeverity::Error,
