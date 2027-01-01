@@ -587,6 +587,40 @@ fn apply_matched_decls(
         }
     }
 
+    // Resolve variables first. Expand only the last valid font shorthand, then
+    // replay higher-priority longhands in the original (stable) cascade order.
+    let expanded;
+    if winners.remove("font").is_some() {
+        for (pos, m) in matched
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| m.decl.name == "font")
+        {
+            let value = resolve_vars(&m.decl.value, &style.custom_properties);
+            let Some(fields) =
+                super::font_shorthand::expand(&value, parent_style.font_size_pt, root_font_size_pt)
+            else {
+                continue;
+            };
+            expanded = fields.map(|(name, value)| (name, value.to_owned()));
+            let author = matches!(m.priority.important_origin, 1 | 2);
+            style.font_variant_features.clear();
+            winners.retain(|name, _| !name.starts_with("font-variant-"));
+            for (name, value) in &expanded {
+                winners.insert(*name, (value.as_str(), author));
+            }
+            for later in &matched[pos + 1..] {
+                let name = later.decl.name.as_str();
+                if name.starts_with("font-") || name == "line-height" {
+                    let author = matches!(later.priority.important_origin, 1 | 2);
+                    winners.insert(name, (later.decl.value.as_str(), author));
+                }
+            }
+            break;
+        }
+    }
+
     // Pass 1: resolve font-size and writing-mode before dependent/physical-to-logical mappings.
     if let Some(&(raw_fs, is_author)) = winners.get("font-size") {
         let resolved = resolve_vars(raw_fs, &style.custom_properties);
@@ -686,7 +720,7 @@ fn is_shorthand(name: &str) -> bool {
     )
 }
 
-fn resolve_font_size_pt(raw: &str, parent_pt: f32, root_pt: f32) -> Option<f32> {
+pub(super) fn resolve_font_size_pt(raw: &str, parent_pt: f32, root_pt: f32) -> Option<f32> {
     let t = raw.trim().to_ascii_lowercase();
     match t.as_str() {
         "xx-small" => Some(7.0),
