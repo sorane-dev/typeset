@@ -156,32 +156,30 @@ pub(crate) fn serialize_chapter_xhtml(
         chapter_url_map,
         images,
         headings: Vec::new(),
-        used_ids: BTreeSet::new(),
+        id_targets: BTreeMap::new(),
         next_auto_id: 1,
         has_svg: false,
         has_mathml: false,
         in_footnotes: false,
     };
 
-    // Pre-collect existing IDs so auto-generated heading IDs never collide.
-    ctx.collect_existing_ids(dom.root, 0);
-
+    // Index the same subtrees that will be written. A label may precede its target.
+    let container = dom
+        .body_element()
+        .or_else(|| dom.document_element())
+        .unwrap_or(dom.root);
+    let children = dom
+        .node(container)
+        .children
+        .iter()
+        .copied()
+        .filter(|&id| dom.element(id).is_none_or(|e| e.tag != "head"));
+    for child in children.clone() {
+        ctx.collect_existing_ids(child, 0);
+    }
     let mut body_out = String::with_capacity(4096);
-    if let Some(body_id) = dom.body_element() {
-        for &child in &dom.node(body_id).children {
-            ctx.write_node(child, &mut body_out, 0, NamespaceKind::Html);
-        }
-    } else if let Some(html_id) = dom.document_element() {
-        for &child in &dom.node(html_id).children {
-            if dom.element(child).is_some_and(|e| e.tag == "head") {
-                continue;
-            }
-            ctx.write_node(child, &mut body_out, 0, NamespaceKind::Html);
-        }
-    } else {
-        for &child in &dom.node(dom.root).children {
-            ctx.write_node(child, &mut body_out, 0, NamespaceKind::Html);
-        }
+    for child in children {
+        ctx.write_node(child, &mut body_out, 0, NamespaceKind::Html);
     }
 
     let html_class = writing_mode.html_class();
@@ -231,26 +229,57 @@ struct SerializeCtx<'a> {
     chapter_url_map: &'a BTreeMap<String, String>,
     images: &'a mut ExtractedImagePool,
     headings: Vec<TocHeading>,
-    used_ids: BTreeSet<String>,
+    id_targets: BTreeMap<&'a str, &'a ElementData>,
     next_auto_id: usize,
     has_svg: bool,
     has_mathml: bool,
     in_footnotes: bool,
 }
 
-impl SerializeCtx<'_> {
+impl<'a> SerializeCtx<'a> {
     fn collect_existing_ids(&mut self, id: NodeId, depth: usize) {
         if depth >= 256 {
             return;
         }
         let node = self.dom.node(id);
-        if let NodeKind::Element(el) = &node.kind
-            && let Some(existing) = &el.id
-        {
-            self.used_ids.insert(existing.clone());
+        if let NodeKind::Element(el) = &node.kind {
+            if epub_tag_name(el).is_none() {
+                return;
+            }
+            if let Some(existing) = el.id.as_deref() {
+                self.id_targets.entry(existing).or_insert(el);
+            }
         }
         for &child in &node.children {
             self.collect_existing_ids(child, depth + 1);
+        }
+    }
+
+    /// Keep the text of labels for stripped controls, but omit dangling ID references.
+    fn for_attribute(&self, tag: &str, value: &str) -> Option<String> {
+        match tag {
+            "label" => {
+                let target = self.id_targets.get(value)?;
+                // The other labelable controls are filtered by is_forbidden_epub_element.
+                (target.namespace == NamespaceKind::Html
+                    && matches!(target.tag.as_str(), "meter" | "output" | "progress"))
+                .then(|| value.to_owned())
+            }
+            "output" => {
+                // Unlike label, output accepts a space-separated list of IDs.
+                let mut ids = String::new();
+                for id in value
+                    .split_ascii_whitespace()
+                    .filter(|id| self.id_targets.contains_key(id))
+                {
+                    if !ids.is_empty() {
+                        ids.push(' ');
+                    }
+                    ids.push_str(id);
+                }
+                (!ids.is_empty()).then_some(ids)
+            }
+            _ => None,
         }
     }
 
@@ -258,7 +287,8 @@ impl SerializeCtx<'_> {
         loop {
             let candidate = format!("sec-{}", self.next_auto_id);
             self.next_auto_id += 1;
-            if self.used_ids.insert(candidate.clone()) {
+            // Generated IDs are unique by construction. Only authored IDs can collide.
+            if !self.id_targets.contains_key(candidate.as_str()) {
                 return candidate;
             }
         }
@@ -295,15 +325,9 @@ impl SerializeCtx<'_> {
         depth: usize,
         parent_ns: NamespaceKind,
     ) {
-        // Strip executable, active, and unsafe elements across all namespaces (HTML, SVG, MathML).
-        if is_forbidden_epub_element(el) {
+        let Some(tag_name) = epub_tag_name(el) else {
             return;
-        }
-
-        let tag_name = canonical_tag_name(el);
-        if !is_valid_xml_ncname(tag_name) {
-            return;
-        }
+        };
 
         if el.namespace == NamespaceKind::Svg || el.tag == "svg" {
             self.has_svg = true;
@@ -420,7 +444,13 @@ impl SerializeCtx<'_> {
             }
 
             let val_owned: String;
-            let val: &str = if el.namespace == NamespaceKind::Html
+            let val: &str = if el.namespace == NamespaceKind::Html && key_lower == "for" {
+                let Some(references) = self.for_attribute(&el.tag, raw_v) else {
+                    continue;
+                };
+                val_owned = references;
+                &val_owned
+            } else if el.namespace == NamespaceKind::Html
                 && el.tag == "img"
                 && key_lower == "src"
                 && strip_ascii_prefix_ci(raw_v.trim(), "data:").is_some()
@@ -576,6 +606,12 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// Use the same element filter for indexing ID references and emitting XHTML.
+fn epub_tag_name(el: &ElementData) -> Option<&str> {
+    let name = canonical_tag_name(el);
+    (!is_forbidden_epub_element(el) && is_valid_xml_ncname(name)).then_some(name)
 }
 
 fn is_forbidden_epub_element(el: &ElementData) -> bool {

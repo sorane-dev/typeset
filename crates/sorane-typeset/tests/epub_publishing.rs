@@ -129,6 +129,48 @@ fn unpack_and_validate_epub_zip(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
+fn epub_generated_heading_ids_skip_later_authored_ids() {
+    let html = r#"<h1>Start</h1><h2 id="sec-1">Authored</h2><h2>End</h2>"#;
+    let epub = render_html_to_epub(html, &[], &EpubOptions::default()).unwrap();
+    let files = unpack_and_validate_epub_zip(&epub);
+    let chapter = std::str::from_utf8(&files["OEBPS/text/ch001.xhtml"]).unwrap();
+    assert!(chapter.contains(r#"<h1 id="sec-2">Start</h1>"#));
+    assert!(chapter.contains(r#"<h2 id="sec-1">Authored</h2>"#));
+    assert!(chapter.contains(r#"<h2 id="sec-3">End</h2>"#));
+}
+
+#[test]
+fn epub_keeps_label_text_and_only_references_surviving_elements() {
+    let html = r#"<!doctype html><html lang="en"><body>
+        <input type="radio" id="tab" checked>
+        <label class="tab" for="tab">Print <em>edition</em></label>
+        <label for="inside">Hidden control</label>
+        <form><meter id="inside" value="1"></meter></form>
+        <label for="missing">No target</label>
+        <label for="note">Not a control</label><p id="note">Notes</p>
+        <label for="progress">Progress</label><progress id="progress"></progress>
+        <meter id="level" value="0.5"></meter><label for="level">Level</label>
+        <label for="result">Result</label>
+        <output id="result" for="tab level missing progress">42</output>
+        <output for="tab">Fallback</output>
+    </body></html>"#;
+    let epub = render_html_to_epub(html, &[], &EpubOptions::default()).unwrap();
+    let files = unpack_and_validate_epub_zip(&epub);
+    let chapter = std::str::from_utf8(&files["OEBPS/text/ch001.xhtml"]).unwrap();
+    assert!(!chapter.contains("<input"));
+    assert!(!chapter.contains("<form"));
+    assert!(chapter.contains(r#"<label class="tab">Print <em>edition</em></label>"#));
+    for text in ["Hidden control", "No target", "Not a control"] {
+        assert!(chapter.contains(&format!("<label>{text}</label>")));
+    }
+    for id in ["progress", "level", "result"] {
+        assert!(chapter.contains(&format!(r#"<label for="{id}">"#)));
+    }
+    assert!(chapter.contains(r#"for="level progress">42</output>"#));
+    assert!(chapter.contains("<output>Fallback</output>"));
+}
+
+#[test]
 fn technical_book_epub_multichapter_code_tables_svg_math_images_footnotes() {
     use base64::Engine as _;
     let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG);

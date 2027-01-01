@@ -108,6 +108,9 @@ with open(os.path.join(tech_dir, "ch2.html"), "w", encoding="utf-8") as f:
     f.write(
         '<!doctype html><html lang="en"><head><title>Chapter 2: SVG &amp; MathML</title></head>'
         '<body><h1>Chapter 2: SVG &amp; MathML</h1>'
+        '<input type="radio" id="tab" checked><label for="tab">Print edition</label>'
+        '<label for="done">Progress</label><progress id="done" value="1" max="3"></progress>'
+        '<output for="tab done">1</output>'
         '<h2 id="math-svg">Vector Graphics &amp; Formula</h2>'
         '<svg viewBox="0 0 120 40" width="120" height="40">'
         '<defs><linearGradient id="g1"><stop offset="0%" stop-color="#edf1f7"/></linearGradient></defs>'

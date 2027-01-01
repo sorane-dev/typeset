@@ -40,7 +40,7 @@ fi
 cat > "$scratch/package.json" <<EOF
 {
   "name": "@sorane/typeset",
-  "version": "${version:-1.7.0}",
+  "version": "$version",
   "description": "Pure Rust CSS Paged Media typesetting, PDF, and EPUB 3.3 engine compiled to WebAssembly",
   "homepage": "https://sorane.dev",
   "repository": {
