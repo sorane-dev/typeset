@@ -113,6 +113,55 @@ fn parse_struct_tree(pdf_bytes: &[u8]) -> StructNode {
     }
 }
 
+#[test]
+fn ua_heading_depth_resets_after_returning_to_a_higher_level() {
+    let fonts = load_fonts();
+    let opts = PdfOptions {
+        standard: PdfStandard::PdfA3bUa1,
+        title: Some("Heading regression".into()),
+        lang: Some("ja".into()),
+        ..PdfOptions::default()
+    };
+    for (name, tail, expect_h3) in [
+        ("nested", "<h3>Detail</h3>", true),
+        ("new chapter", "<h1>Two</h1><h3>Detail</h3>", false),
+        (
+            "new page",
+            "<h1 style='break-before:page'>Two</h1><h3>New <em>detail</em></h3>",
+            false,
+        ),
+        (
+            "generated index",
+            "<h1>索引</h1><section role='doc-index'><h2 style='display:none'>項目</h2></section>",
+            false,
+        ),
+        (
+            "nested index",
+            "<h1>索引</h1><section role='doc-index'><h2>項目</h2></section>",
+            true,
+        ),
+    ] {
+        let html = format!(
+            "<html lang='ja'><body><h1>One</h1><h2>Section</h2><p><span data-index='あす'>あす</span></p>{tail}</body></html>"
+        );
+        let (tree, pdf) = render_html_to_pdf(&html, &[], &fonts, &opts).unwrap();
+        assert!(
+            tree.pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .any(|i| matches!(i.tag, SemanticTag::Heading(3))),
+            "{name}: expected a raw H3"
+        );
+        let root = parse_struct_tree(&pdf);
+        let mut h2 = Vec::new();
+        let mut h3 = Vec::new();
+        root.find_all("H2", &mut h2);
+        root.find_all("H3", &mut h3);
+        assert!(!h2.is_empty(), "{name}: expected H2");
+        assert_eq!(!h3.is_empty(), expect_h3, "{name}");
+    }
+}
+
 fn footnote_run_bounds(
     page: &sorane_typeset::layout::PageFragment,
     needle: &str,

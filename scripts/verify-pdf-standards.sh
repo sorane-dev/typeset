@@ -157,6 +157,8 @@ cat > "$OUT_DIR/horizontal-rich.html" <<HTML
   <math display="block">
     <mi>x</mi><mo>=</mo><mfrac><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow><mn>2</mn></mfrac>
   </math>
+  <h1>Next chapter</h1>
+  <h3>Skipped level after returning to H1</h3>
 </body>
 </html>
 HTML

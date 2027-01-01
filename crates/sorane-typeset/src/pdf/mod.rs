@@ -2271,7 +2271,9 @@ pub fn render_pdf_with_prepress(
     let mut table_tags: Option<TaggedTable> = None;
     let mut table_footer_rows: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut list_tags: Option<TaggedList> = None;
-    let mut max_heading_level: u8 = 0;
+    // PDF/UA nesting follows the last emitted heading, even across pages. Returning
+    // to H1 must reset the next permitted level, including for generated indexes.
+    let mut previous_heading_level: u8 = 0;
     let mut active_heading: Option<(u8, u8)> = None;
     let mut prepress_tags: Vec<pdfx4::PrepressFormTag> = Vec::new();
     let mut prepress_tag_ids: BTreeMap<pdfx4::PrepressFormTag, u32> = BTreeMap::new();
@@ -2687,11 +2689,9 @@ pub fn render_pdf_with_prepress(
                                     }
                                     _ => {
                                         let allowed_max =
-                                            max_heading_level.saturating_add(1).min(6);
+                                            previous_heading_level.saturating_add(1).min(6);
                                         let c = raw.min(allowed_max);
-                                        if c > max_heading_level {
-                                            max_heading_level = c;
-                                        }
+                                        previous_heading_level = c;
                                         active_heading = Some((raw, c));
                                         c
                                     }

@@ -744,7 +744,7 @@ fn v11_offline_pdf_standards_matrix_audit() {
                 }
                 if doc_name == "horizontal-rich" {
                     assert!(
-                        !contains_bytes(&pdf_a, b"/S /H3"),
+                        !contains_bytes(&pdf_a, b"/S /H3") && !contains_bytes(&pdf_a, b"/S/H3"),
                         "{doc_name}/{std:?}: skipped heading h1 -> h3 must clamp to H2"
                     );
                 }
