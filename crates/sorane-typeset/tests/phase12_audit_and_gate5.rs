@@ -534,6 +534,10 @@ fn render_md_doc(
         .unwrap_or_else(|e| panic!("render PDF {rel_path}: {e:?}"))
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn gate5_horizontal_book_pdf_text_extraction_and_invariants() {
     let fonts = load_deterministic_fonts();
@@ -569,6 +573,10 @@ fn gate5_horizontal_book_pdf_text_extraction_and_invariants() {
     assert_eq!(pngs_a, pngs_b, "rasterized PNGs must be byte-identical");
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn gate5_vertical_ja_book_tounicode_and_ivs_extraction() {
     let fonts = load_deterministic_fonts();
@@ -603,6 +611,10 @@ fn gate5_vertical_ja_book_tounicode_and_ivs_extraction() {
     rasterize_pages(&pdf_bytes, None);
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn gate5_dogfood_diagrams_v05_and_soranedocs_security_blocks() {
     let fonts = load_deterministic_fonts();

@@ -10,7 +10,7 @@ mod taffy_bridge;
 mod types;
 mod vertical;
 
-pub(crate) use diagnostics::find_page_overflow_rects;
+pub(crate) use diagnostics::{find_page_overflow_rects, vertical_advance};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -641,7 +641,7 @@ struct Paginator<'a> {
     active_line_snap: crate::style::LineSnap,
     active_vertical_grid: Option<VerticalGrid>,
     right_inset_pt: f32,
-    in_avoid_retry: bool,
+    probing_avoid: bool,
     layout_depth: usize,
     pub(in crate::layout) inline_collect_depth: usize,
     pub(in crate::layout) quote_depth: usize,
@@ -830,7 +830,7 @@ impl<'a> Paginator<'a> {
             active_line_snap: root_line_snap,
             active_vertical_grid: None,
             right_inset_pt: 0.0,
-            in_avoid_retry: false,
+            probing_avoid: false,
             layout_depth: 0,
             inline_collect_depth: 0,
             quote_depth: 0,
@@ -3315,7 +3315,7 @@ impl<'a> Paginator<'a> {
         };
 
         let should_guard_avoid = b.style.break_inside == BreakInside::Avoid
-            && !self.in_avoid_retry
+            && !self.probing_avoid
             && self.current.has_content
             && b.style.column_count.is_none()
             && b.style.float == FloatValue::None
@@ -3343,24 +3343,36 @@ impl<'a> Paginator<'a> {
     #[inline(never)]
     fn layout_box_guarded(&mut self, b: &LayoutBox, indent_pt: f32) {
         let snap = self.begin_speculative();
-        let start_page = self.current.page_number;
-        let start_col = self.current.col_index;
-        self.layout_box_inner(b, indent_pt);
-        if self.current.page_number > start_page || self.current.col_index != start_col {
-            self.restore(snap);
-            self.end_speculative();
+        let mut fits = self.try_avoid_fragment(b, indent_pt);
+        if !fits {
+            self.restore(snap.clone());
             if self.doc.reading_progression.is_vertical() {
                 let pn = self.current.page_name.clone();
                 self.start_new_page(pn, false);
             } else {
                 self.advance_column_or_page();
             }
-            self.in_avoid_retry = true;
-            self.layout_box_inner(b, indent_pt);
-            self.in_avoid_retry = false;
-        } else {
-            self.end_speculative();
+            fits = self.try_avoid_fragment(b, indent_pt);
+            if !fits {
+                // A fresh fragment still split the block. Discard the extra break
+                // and let its children honor their own break constraints in place.
+                self.restore(snap);
+            }
         }
+        self.end_speculative();
+        if !fits {
+            self.layout_box_inner(b, indent_pt);
+        }
+    }
+
+    fn try_avoid_fragment(&mut self, b: &LayoutBox, indent_pt: f32) -> bool {
+        let start = (self.current.page_number, self.current.col_index);
+        // A successful trial already kept every child together. Defer nested
+        // retries until real fragmentation so trials do not multiply by depth.
+        self.probing_avoid = true;
+        self.layout_box_inner(b, indent_pt);
+        self.probing_avoid = false;
+        start == (self.current.page_number, self.current.col_index)
     }
 
     fn layout_box_inner(&mut self, b: &LayoutBox, indent_pt: f32) {

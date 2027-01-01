@@ -64,6 +64,7 @@ use crate::{
     layout::{
         DrawItem, FragmentTree, HeaderScope, ImageFormat, ImpositionMode, ImpositionOptions,
         OutlineEntry, PageFragment, PathCommand, SemanticTag, TableCellTag, impose_fragment_tree,
+        vertical_advance,
     },
     style::{BlendMode, MarkStyle, OverprintMode, ProcessingStep},
 };
@@ -223,6 +224,21 @@ pub struct PdfOptions {
     pub cmyk_profile: Option<Vec<u8>>,
     /// Optional ICC OutputConditionIdentifier / name for PDF/X-4 `/OutputIntents` (e.g. `"Japan Color 2001 Coated"`).
     pub output_intent_name: Option<String>,
+}
+
+impl PdfOptions {
+    /// Fill missing title and language from a prepared HTML document. Explicit
+    /// values supplied by the caller always take precedence.
+    #[must_use]
+    pub fn with_document_defaults(mut self, doc: &crate::TypesetDocument) -> Self {
+        if self.title.is_none() {
+            self.title = doc.dom.title();
+        }
+        if self.lang.is_none() {
+            self.lang.clone_from(&doc.lang);
+        }
+        self
+    }
 }
 
 impl Default for PdfOptions {
@@ -872,6 +888,53 @@ struct ColorRenderContext<'a> {
     separation_plate: Option<SeparationPlate>,
 }
 
+fn color_transform(
+    options: &PdfOptions,
+    prepress: &PrepressOptions,
+) -> Result<Option<IccCmykTransform>, TypesetError> {
+    if !prepress.convert_rgb_to_cmyk && prepress.separation_plate.is_none() {
+        return Ok(None);
+    }
+    let intent = prepress.rendering_intent;
+    let bpc = prepress.black_point_compensation;
+    let transform = match options.cmyk_profile.as_deref() {
+        Some(icc) => IccCmykTransform::from_cmyk_icc(icc, intent, bpc)?,
+        None => IccCmykTransform::analytic_fallback(intent, bpc),
+    };
+    Ok(Some(transform))
+}
+
+impl<'a> ColorRenderContext<'a> {
+    fn new(
+        options: &PdfOptions,
+        prepress: &PrepressOptions,
+        cmm: Option<&'a IccCmykTransform>,
+    ) -> Self {
+        Self {
+            is_pdfx4: options.standard.is_pdfx4(),
+            cmyk_capable: options.cmyk_profile.is_some() || !options.standard.is_validated(),
+            convert_neutral_black_to_k: prepress.convert_neutral_black_to_k,
+            cmm,
+            separation_plate: prepress.separation_plate,
+        }
+    }
+
+    /// Process inks for a solid RGB paint, or None if the paint stays RGB.
+    fn process_inks(self, rgba: &crate::inline::ColorRgba) -> Option<[u8; 4]> {
+        if !self.cmyk_capable {
+            return None;
+        }
+        if (self.is_pdfx4 || self.cmm.is_some())
+            && self.convert_neutral_black_to_k
+            && rgba.r == rgba.g
+            && rgba.g == rgba.b
+        {
+            return Some([0, 0, 0, 255 - rgba.r]);
+        }
+        self.cmm.map(|tf| tf.srgb_to_cmyk(rgba.r, rgba.g, rgba.b))
+    }
+}
+
 fn effective_page_marks(
     page: &PageFragment,
     prepress: &PrepressOptions,
@@ -994,18 +1057,7 @@ fn to_krilla_color(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Color {
     }
     match c {
         PaintColor::Rgba(rgba) => {
-            if (ctx.is_pdfx4 || ctx.cmm.is_some())
-                && ctx.cmyk_capable
-                && ctx.convert_neutral_black_to_k
-                && rgba.r == rgba.g
-                && rgba.g == rgba.b
-            {
-                let k = 255_u8.saturating_sub(rgba.r);
-                cmyk::Color::new(0, 0, 0, k).into()
-            } else if ctx.cmyk_capable
-                && let Some(tf) = ctx.cmm
-            {
-                let [cc, mm, yy, kk] = tf.srgb_to_cmyk(rgba.r, rgba.g, rgba.b);
+            if let Some([cc, mm, yy, kk]) = ctx.process_inks(rgba) {
                 cmyk::Color::new(cc, mm, yy, kk).into()
             } else {
                 rgb::Color::new(rgba.r, rgba.g, rgba.b).into()
@@ -1997,11 +2049,16 @@ pub fn render_pdf_with_prepress(
                     .to_owned(),
             ));
         }
-        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress);
-        if let Some(spot_err) = pre
-            .findings
-            .iter()
-            .find(|f| f.code == "PF-06" && f.severity == PreflightSeverity::Error)
+    }
+    let cmm_transform = color_transform(options, prepress)?;
+    let color_ctx = ColorRenderContext::new(options, prepress, cmm_transform.as_ref());
+    if is_pdfx4 || prepress.strict_preflight {
+        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress, color_ctx);
+        if is_pdfx4
+            && let Some(spot_err) = pre
+                .findings
+                .iter()
+                .find(|f| f.code == "PF-06" && f.severity == PreflightSeverity::Error)
         {
             return Err(TypesetError::PdfEncode(spot_err.message.clone()));
         }
@@ -2018,47 +2075,7 @@ pub fn render_pdf_with_prepress(
                 summary.join("; ")
             )));
         }
-    } else if prepress.strict_preflight {
-        let pre = preflight::preflight_fragment_tree_raw(tree, options, prepress);
-        if !pre.passed {
-            let summary: Vec<String> = pre
-                .findings
-                .iter()
-                .filter(|f| f.severity == PreflightSeverity::Error)
-                .map(|f| format!("[{}] {}", f.code, f.message))
-                .collect();
-            return Err(TypesetError::PdfEncode(format!(
-                "prepress preflight failed with {} error(s): {}",
-                pre.error_count,
-                summary.join("; ")
-            )));
-        }
     }
-
-    let cmyk_capable = options.cmyk_profile.is_some() || !is_validated;
-    let cmm_transform: Option<IccCmykTransform> =
-        if prepress.convert_rgb_to_cmyk || prepress.separation_plate.is_some() {
-            match options.cmyk_profile.as_deref() {
-                Some(icc_bytes) => Some(IccCmykTransform::from_cmyk_icc(
-                    icc_bytes,
-                    prepress.rendering_intent,
-                    prepress.black_point_compensation,
-                )?),
-                None => Some(IccCmykTransform::analytic_fallback(
-                    prepress.rendering_intent,
-                    prepress.black_point_compensation,
-                )),
-            }
-        } else {
-            None
-        };
-    let color_ctx = ColorRenderContext {
-        is_pdfx4,
-        cmyk_capable,
-        convert_neutral_black_to_k: prepress.convert_neutral_black_to_k,
-        cmm: cmm_transform.as_ref(),
-        separation_plate: prepress.separation_plate,
-    };
     let effective_links = options.enable_links && !is_pdfx4;
     let effective_tagged = options.tagged || is_ua1;
     let configuration = build_configuration(options.standard)?;
@@ -2271,7 +2288,9 @@ pub fn render_pdf_with_prepress(
     let mut table_tags: Option<TaggedTable> = None;
     let mut table_footer_rows: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut list_tags: Option<TaggedList> = None;
-    let mut max_heading_level: u8 = 0;
+    // PDF/UA nesting follows the last emitted heading, even across pages. Returning
+    // to H1 must reset the next permitted level, including for generated indexes.
+    let mut previous_heading_level: u8 = 0;
     let mut active_heading: Option<(u8, u8)> = None;
     let mut prepress_tags: Vec<pdfx4::PrepressFormTag> = Vec::new();
     let mut prepress_tag_ids: BTreeMap<pdfx4::PrepressFormTag, u32> = BTreeMap::new();
@@ -2585,6 +2604,7 @@ pub fn render_pdf_with_prepress(
                     text,
                     advance_pt,
                     rotation_deg,
+                    glyphs,
                     href: Some(url),
                     ..
                 } = &tagged.item
@@ -2614,7 +2634,7 @@ pub fn render_pdf_with_prepress(
                     }
                 };
                 if let Some(target) = target {
-                    let link_rect = if rotation_deg.abs() > 0.01 {
+                    let link_rect = if vertical_advance(*rotation_deg, glyphs) {
                         Rect::from_xywh(
                             offset + *x - *font_size_pt * 0.5,
                             offset + *baseline_y,
@@ -2687,11 +2707,9 @@ pub fn render_pdf_with_prepress(
                                     }
                                     _ => {
                                         let allowed_max =
-                                            max_heading_level.saturating_add(1).min(6);
+                                            previous_heading_level.saturating_add(1).min(6);
                                         let c = raw.min(allowed_max);
-                                        if c > max_heading_level {
-                                            max_heading_level = c;
-                                        }
+                                        previous_heading_level = c;
                                         active_heading = Some((raw, c));
                                         c
                                     }
@@ -3686,10 +3704,11 @@ fn draw_tac_heatmap_overlay(
                 advance_pt,
                 color,
                 rotation_deg,
+                glyphs,
                 ..
             } => {
                 let t = paint_tac_pct(color);
-                let rect = if rotation_deg.abs() > 1.0 {
+                let rect = if vertical_advance(*rotation_deg, glyphs) {
                     RectPt {
                         x: *x - *font_size_pt * 0.5,
                         y: *baseline_y,

@@ -2691,13 +2691,7 @@ fn run() -> Result<(), String> {
             }
             let effective_fonts = fonts.effective_for_stylesheet(&doc.stylesheet);
             let tree = paginate_document(&doc, &effective_fonts).map_err(|e| e.to_string())?;
-            let mut effective_pdf = cfg.pdf.clone();
-            if effective_pdf.lang.is_none() {
-                effective_pdf.lang = doc.lang.clone();
-            }
-            if cfg.strict_layout && effective_pdf.title.is_none() {
-                effective_pdf.title = doc.dom.title();
-            }
+            let effective_pdf = cfg.pdf.clone().with_document_defaults(&doc);
             let effective_meta = cfg
                 .pdf_metadata
                 .clone()

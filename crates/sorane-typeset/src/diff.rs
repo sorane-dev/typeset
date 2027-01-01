@@ -9,8 +9,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    font::{FontId, FontVariation, ShapedGlyph},
     inline::{ColorRgba, PaintColor},
-    layout::{DrawItem, FragmentTree, PageFragment, RectPt, SemanticTag, TaggedDrawItem},
+    layout::{
+        DrawItem, FragmentTree, PageFragment, RectPt, SemanticTag, TaggedDrawItem, vertical_advance,
+    },
     style::WritingMode,
 };
 
@@ -23,7 +26,7 @@ pub enum DiffChangeKind {
     Added,
     /// Line or media block removed relative to the baseline edition.
     Removed,
-    /// Existing line replaced with revised text in place.
+    /// Existing line, paint, graphic or page geometry changed in place.
     Modified,
     /// Identical text/media block shifted by more than `2.0 pt` in position.
     Moved,
@@ -38,10 +41,10 @@ pub struct DiffChange {
     pub kind: DiffChangeKind,
     /// Bounding box (`pt`) in trim-page coordinates where the change occurred.
     pub rect: RectPt,
-    /// Text in the baseline edition (present for `Removed` and `Modified`).
+    /// Text or media label in the baseline edition, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
-    /// Text in the revised edition (present for `Added`, `Modified`, and `Moved`).
+    /// Text or media label in the revised edition, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_text: Option<String>,
 }
@@ -80,11 +83,25 @@ pub struct DocumentDiffReport {
     pub identical: bool,
 }
 
-#[derive(Debug, Clone)]
-struct PageLineAtom {
+// Keep text as the LCS key so a paint-only revision stays aligned with its old line.
+// Borrow the shaped runs instead of copying glyph arrays or hashing formatted floats.
+#[derive(Debug, PartialEq)]
+struct RunPaint<'a> {
+    font_id: FontId,
+    font_size_pt: f32,
+    color: &'a PaintColor,
+    glyphs: &'a [ShapedGlyph],
+    variations: &'a [FontVariation],
+    rotation_deg: f32,
+    advance_pt: f32,
+}
+
+#[derive(Debug)]
+struct PageLineAtom<'a> {
     key: String,
     display: String,
     rect: RectPt,
+    paints: Vec<RunPaint<'a>>,
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -96,10 +113,11 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAtom> {
-    struct Bucket {
+fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAtom<'_>> {
+    struct Bucket<'a> {
         axis_pt: f32,
-        runs: Vec<(f32, String, RectPt)>,
+        vertical: bool,
+        runs: Vec<(f32, &'a str, RectPt, RunPaint<'a>)>,
     }
 
     let mut buckets: Vec<Bucket> = Vec::new();
@@ -117,13 +135,18 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
                 advance_pt,
                 text,
                 rotation_deg,
+                font_id,
+                font_variations,
+                glyphs,
+                color,
                 ..
             } => {
                 if text.trim().is_empty() {
                     continue;
                 }
                 let fs = font_size_pt.max(6.0);
-                let rect = if is_vertical || rotation_deg.abs() > 45.0 {
+                let vertical = vertical_advance(*rotation_deg, glyphs);
+                let rect = if vertical {
                     RectPt {
                         x: (*x - fs * 0.5).max(0.0),
                         y: *baseline_y,
@@ -138,14 +161,28 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
                         h: fs * 1.15,
                     }
                 };
-                let axis = if is_vertical { *x } else { *baseline_y };
-                let sort_coord = if is_vertical { *baseline_y } else { *x };
-                if let Some(b) = buckets.iter_mut().find(|b| (b.axis_pt - axis).abs() <= 2.5) {
-                    b.runs.push((sort_coord, text.clone(), rect));
+                let axis = if vertical { *x } else { *baseline_y };
+                let sort_coord = if vertical { *baseline_y } else { *x };
+                let paint = RunPaint {
+                    font_id: *font_id,
+                    font_size_pt: *font_size_pt,
+                    color,
+                    glyphs,
+                    variations: font_variations,
+                    rotation_deg: *rotation_deg,
+                    advance_pt: *advance_pt,
+                };
+                let run = (sort_coord, text.as_str(), rect, paint);
+                if let Some(b) = buckets
+                    .iter_mut()
+                    .find(|b| b.vertical == vertical && (b.axis_pt - axis).abs() <= 2.5)
+                {
+                    b.runs.push(run);
                 } else {
                     buckets.push(Bucket {
                         axis_pt: axis,
-                        runs: vec![(sort_coord, text.clone(), rect)],
+                        vertical,
+                        runs: vec![run],
                     });
                 }
             }
@@ -155,6 +192,7 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
                     key: format!("[svg:{h:016x}]"),
                     display: "[SVG Figure]".to_owned(),
                     rect: *rect,
+                    paints: Vec::new(),
                 });
             }
             DrawItem::RasterImage { rect, data, .. } => {
@@ -163,6 +201,7 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
                     key: format!("[img:{h:016x}]"),
                     display: "[Image]".to_owned(),
                     rect: *rect,
+                    paints: Vec::new(),
                 });
             }
             _ => {}
@@ -184,8 +223,10 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for (_, t, r) in &b.runs {
+        let mut paints = Vec::with_capacity(b.runs.len());
+        for (_, t, r, paint) in b.runs {
             text.push_str(t);
+            paints.push(paint);
             min_x = min_x.min(r.x);
             min_y = min_y.min(r.y);
             max_x = max_x.max(r.x + r.w);
@@ -196,6 +237,7 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
             out.push(PageLineAtom {
                 key: trimmed.clone(),
                 display: trimmed,
+                paints,
                 rect: RectPt {
                     x: min_x,
                     y: min_y,
@@ -207,6 +249,97 @@ fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAto
     }
     out.extend(media_atoms);
     out
+}
+
+// Decorations, margin furniture and graphics state live outside body lines.
+fn graphics(page: &PageFragment) -> Vec<&DrawItem> {
+    page.items
+        .iter()
+        .filter(|tagged| {
+            tagged.tag == SemanticTag::Artifact
+                || !matches!(
+                    tagged.item,
+                    DrawItem::TextRun { .. } | DrawItem::Svg { .. } | DrawItem::RasterImage { .. }
+                )
+        })
+        .map(|tagged| &tagged.item)
+        .collect()
+}
+
+fn graphic_bounds(item: &DrawItem, page_box: RectPt) -> RectPt {
+    match item {
+        DrawItem::Rect { rect, .. }
+        | DrawItem::RoundedRect { rect, .. }
+        | DrawItem::Svg { rect, .. }
+        | DrawItem::RasterImage { rect, .. }
+        | DrawItem::LinearGradient { rect, .. }
+        | DrawItem::RadialGradient { rect, .. }
+        | DrawItem::ClipPush { rect, .. } => *rect,
+        DrawItem::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            width_pt,
+            ..
+        } => {
+            let pad = width_pt.max(3.0) / 2.0;
+            RectPt {
+                x: x1.min(*x2) - pad,
+                y: y1.min(*y2) - pad,
+                w: (x2 - x1).abs() + 2.0 * pad,
+                h: (y2 - y1).abs() + 2.0 * pad,
+            }
+        }
+        _ => page_box,
+    }
+}
+
+/// Group related strokes into a single change. Trimming a shared prefix and suffix
+/// keeps an inserted underline from flagging every later decoration on the page.
+fn page_paint_change(old: &PageFragment, new: &PageFragment) -> Option<RectPt> {
+    let page_box = RectPt {
+        x: 0.,
+        y: 0.,
+        w: new.size.width_pt,
+        h: new.size.height_pt,
+    };
+    if old.size != new.size
+        || old.bleed_pt != new.bleed_pt
+        || old.marks != new.marks
+        || old.marks_style != new.marks_style
+        || old.fold_marks_x_pt != new.fold_marks_x_pt
+    {
+        return Some(page_box);
+    }
+    let old_items = graphics(old);
+    let new_items = graphics(new);
+    let prefix = old_items
+        .iter()
+        .zip(&new_items)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (&old_items[prefix..], &new_items[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    a[..a.len() - suffix]
+        .iter()
+        .chain(&b[..b.len() - suffix])
+        .map(|i| graphic_bounds(i, page_box))
+        .reduce(|a, b| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            RectPt {
+                x,
+                y,
+                w: (a.x + a.w).max(b.x + b.w) - x,
+                h: (a.y + a.h).max(b.y + b.h) - y,
+            }
+        })
 }
 
 /// Compute LCS index pairs `(old_idx, new_idx)` between two slices of line atoms.
@@ -262,8 +395,6 @@ pub fn diff_fragment_trees(old: &FragmentTree, new: &FragmentTree) -> DocumentDi
     let old_page_count = old.pages.len();
     let new_page_count = new.pages.len();
     let max_pages = old_page_count.max(new_page_count);
-    let is_vertical =
-        new.reading_progression.is_vertical() || old.reading_progression.is_vertical();
 
     let mut pages = Vec::with_capacity(max_pages);
     let mut changes = Vec::new();
@@ -274,12 +405,12 @@ pub fn diff_fragment_trees(old: &FragmentTree, new: &FragmentTree) -> DocumentDi
         let old_atoms = old
             .pages
             .get(idx)
-            .map(|p| extract_page_atoms(p, is_vertical))
+            .map(|p| extract_page_atoms(p, old.reading_progression.is_vertical()))
             .unwrap_or_default();
         let new_atoms = new
             .pages
             .get(idx)
-            .map(|p| extract_page_atoms(p, is_vertical))
+            .map(|p| extract_page_atoms(p, new.reading_progression.is_vertical()))
             .unwrap_or_default();
 
         let pairs = lcs_match_pairs(&old_atoms, &new_atoms);
@@ -291,7 +422,7 @@ pub fn diff_fragment_trees(old: &FragmentTree, new: &FragmentTree) -> DocumentDi
         let mut oi = 0usize;
         let mut ni = 0usize;
         // Process unmatched spans between LCS anchors, plus trailing unmatched items.
-        let mut anchors = pairs.clone();
+        let mut anchors = pairs;
         anchors.push((old_atoms.len(), new_atoms.len()));
 
         for (next_o, next_n) in anchors {
@@ -332,11 +463,23 @@ pub fn diff_fragment_trees(old: &FragmentTree, new: &FragmentTree) -> DocumentDi
             if next_o < old_atoms.len() && next_n < new_atoms.len() {
                 let oa = &old_atoms[next_o];
                 let na = &new_atoms[next_n];
-                if (oa.rect.x - na.rect.x).abs() > 2.0 || (oa.rect.y - na.rect.y).abs() > 2.0 {
+                let kind = if oa.paints != na.paints
+                    || (oa.rect.w - na.rect.w).abs() > 0.01
+                    || (oa.rect.h - na.rect.h).abs() > 0.01
+                {
+                    modified += 1;
+                    Some(DiffChangeKind::Modified)
+                } else if (oa.rect.x - na.rect.x).abs() > 2.0 || (oa.rect.y - na.rect.y).abs() > 2.0
+                {
                     moved += 1;
+                    Some(DiffChangeKind::Moved)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
                     changes.push(DiffChange {
                         page: page_num,
-                        kind: DiffChangeKind::Moved,
+                        kind,
                         rect: na.rect,
                         old_text: Some(oa.display.clone()),
                         new_text: Some(na.display.clone()),
@@ -347,6 +490,18 @@ pub fn diff_fragment_trees(old: &FragmentTree, new: &FragmentTree) -> DocumentDi
             ni = next_n + 1;
         }
 
+        if let (Some(before), Some(after)) = (old.pages.get(idx), new.pages.get(idx))
+            && let Some(rect) = page_paint_change(before, after)
+        {
+            modified += 1;
+            changes.push(DiffChange {
+                page: page_num,
+                kind: DiffChangeKind::Modified,
+                rect,
+                old_text: None,
+                new_text: None,
+            });
+        }
         let changed = added + removed + modified + moved > 0;
         if changed {
             changed_pages.push(page_num);

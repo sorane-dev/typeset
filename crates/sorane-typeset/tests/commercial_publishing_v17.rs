@@ -26,8 +26,8 @@ use sorane_typeset::{
     layout::{DrawItem, SemanticTag, paginate_document},
     pdf::{
         IccCmykTransform, PdfMetadata, PdfOptions, PdfStandard, PrepressOptions, RenderingIntent,
-        SeparationPlate, audit_pdfx4_bytes, audit_pdfx6_bytes, preflight_pdf,
-        preflight_report_to_html, render_pdf, render_pdf_with_prepress,
+        SeparationPlate, audit_pdfx4_bytes, audit_pdfx6_bytes, preflight_fragment_tree,
+        preflight_pdf, preflight_report_to_html, render_pdf, render_pdf_with_prepress,
     },
     prepare_document, render_html_to_pdf_with_prepress,
     style::MojigumiPreset,
@@ -541,6 +541,96 @@ fn p2_icc_cmm_mft1_lut_and_analytic_fallback_intents() {
 }
 
 #[test]
+fn preflight_uses_the_same_process_inks_as_the_renderer() {
+    let fonts = load_test_fonts();
+    let icc = make_cmyk_icc_with_mft1_lut();
+    let mut press = PrepressOptions::new()
+        .with_convert_rgb_to_cmyk(true)
+        .with_rendering_intent(RenderingIntent::RelativeColorimetric);
+    let cmm = IccCmykTransform::from_cmyk_icc(
+        &icc,
+        press.rendering_intent,
+        press.black_point_compensation,
+    )
+    .unwrap();
+    let channels = cmm.srgb_to_cmyk(1, 2, 3);
+    let total =
+        (channels.iter().map(|&v| f32::from(v)).sum::<f32>() / 255.0 * 100.0).round() as u16;
+    assert!(total > 0);
+    press.tac_warning_pct = total.saturating_sub(2);
+    press.tac_error_pct = total - 1;
+    let opts = PdfOptions {
+        title: Some("Ink limit".into()),
+        standard: PdfStandard::PdfX4,
+        cmyk_profile: Some(icc),
+        ..PdfOptions::default()
+    };
+    let meta = PdfMetadata::new();
+    let [c, m, y, k] = channels.map(|v| f32::from(v) / 255.0);
+    let native = format!("device-cmyk({c},{m},{y},{k})");
+    let mut outputs = Vec::new();
+    for color in ["#010203", &native] {
+        let html = format!("<p style='color:{color};font-size:18pt'>TEST</p>");
+        let (tree, pdf) =
+            render_html_to_pdf_with_prepress(&html, &[], &fonts, &opts, &meta, &press).unwrap();
+        for report in [
+            preflight_fragment_tree(&tree, &opts, &press),
+            preflight_pdf(&tree, &pdf, &opts, &press),
+        ] {
+            assert_eq!(report.max_tac_pct, total);
+            assert!(!report.passed);
+            assert!(report.findings.iter().any(|f| f.code == "PF-02"));
+        }
+        let strict = press.clone().with_strict_preflight(true);
+        let error = render_pdf_with_prepress(&tree, &fonts, &opts, &meta, &strict).unwrap_err();
+        assert!(error.to_string().contains("PF-02"));
+        outputs.push(pdf);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let doc = prepare_document("<p style='color:black'>K only</p>", &[]);
+    let tree = paginate_document(&doc, &fonts).unwrap();
+    let black = preflight_fragment_tree(&tree, &opts, &press);
+    assert_eq!(black.max_tac_pct, 100);
+    assert!(!black.findings.iter().any(|f| f.code == "PF-05"));
+
+    let invalid = PdfOptions {
+        cmyk_profile: Some(vec![0; 32]),
+        ..PdfOptions::default()
+    };
+    let failed = preflight_fragment_tree(&tree, &invalid, &press);
+    assert!(!failed.passed);
+    assert_eq!(failed.error_count, 1);
+    assert!(failed.findings.iter().any(|f| f.code == "PF-11"));
+}
+
+#[test]
+fn preflight_enforces_each_pdfx_profile_version_limit() {
+    let fonts = load_test_fonts();
+    let doc = prepare_document("<p>Profile test</p>", &[]);
+    let tree = paginate_document(&doc, &fonts).unwrap();
+    let strict = PrepressOptions::new().with_strict_preflight(true);
+    for (standard, limit) in [(PdfStandard::PdfX4, 2), (PdfStandard::PdfX6, 4)] {
+        for minor in 2..=5 {
+            let opts = PdfOptions {
+                title: Some("ICC version".into()),
+                standard,
+                cmyk_profile: Some(make_minimal_cmyk_icc(4, minor)),
+                ..PdfOptions::default()
+            };
+            let report = preflight_fragment_tree(&tree, &opts, &strict);
+            assert_eq!(
+                report.passed,
+                minor <= limit,
+                "{standard:?} 4.{minor}: {report:?}"
+            );
+            let rendered =
+                render_pdf_with_prepress(&tree, &fonts, &opts, &PdfMetadata::new(), &strict);
+            assert_eq!(rendered.is_ok(), minor <= limit, "{standard:?} 4.{minor}");
+        }
+    }
+}
+
+#[test]
 fn p2_rgb_to_cmyk_separation_clears_pf04_and_renders_plates_heatmap_and_html_cert() {
     let fonts = load_test_fonts();
     let icc = make_cmyk_icc_with_mft1_lut();
@@ -664,10 +754,79 @@ fn p2_rgb_to_cmyk_separation_clears_pf04_and_renders_plates_heatmap_and_html_cer
     let _ = rasterize_page(&heatmap_pdf, 0, 0.5);
 }
 
+#[test]
+fn link_annotations_and_ink_proofs_follow_the_text_advance() {
+    use hayro::hayro_syntax::object::{Array, Dict, Rect, String as PdfString};
+
+    let mut fonts = FontBundle::new();
+    let ipa = fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").unwrap();
+    fonts.add_font(FontRole::Regular, ipa, 0).unwrap();
+    for (mode, label, vertical) in [
+        ("horizontal-tb", "市民のための利用案内", false),
+        ("vertical-rl", "ABCDEFGHIJKLMN", true),
+        ("vertical-rl", "市民のための利用案内", true),
+    ] {
+        let html = format!(
+            r#"<html lang="ja"><style>@page {{size:A5;margin:16mm}}
+            html {{writing-mode:{mode}}} body,p {{margin:0;font-size:13pt}}
+            a {{color:device-cmyk(.95,.95,.95,.95)}}</style>
+            <body><p><a href="https://example.org/">{label}</a></p></body></html>"#
+        );
+        let tree = paginate_document(&prepare_document(&html, &[]), &fonts).unwrap();
+        let proof = render_pdf_with_prepress(
+            &tree,
+            &fonts,
+            &PdfOptions::default(),
+            &PdfMetadata::default(),
+            &PrepressOptions::default().with_tac_heatmap(true),
+        )
+        .unwrap();
+        let pdf = Pdf::new(Arc::new(proof.clone())).unwrap();
+        let annotations = pdf.pages()[0].raw().get::<Array<'_>>(b"Annots").unwrap();
+        let link = annotations.iter::<Dict<'_>>().next().unwrap();
+        let action = link.get::<Dict<'_>>(b"A").unwrap();
+        assert_eq!(
+            action.get::<PdfString<'_>>(b"URI").unwrap().as_bytes(),
+            b"https://example.org/"
+        );
+        let rect = link.get::<Rect>(b"Rect").unwrap();
+        let (long, short) = if vertical {
+            (rect.height(), rect.width())
+        } else {
+            (rect.width(), rect.height())
+        };
+        assert!(long >= 90. && short < 20., "{mode} {label} {rect:?}");
+
+        // Inspect the far half of the clickable area in the rendered proof. PDF
+        // coordinates start at bottom left, while the raster starts at top left.
+        let raster = rasterize_page(&proof, 0, 1.0);
+        let page_h = f64::from(tree.pages[0].size.height_pt);
+        let x0 = if vertical {
+            rect.x0
+        } else {
+            rect.x0 + long / 2.
+        };
+        let y0 = page_h - rect.y1 + if vertical { long / 2. } else { 0. };
+        let red = raster
+            .data()
+            .chunks(usize::from(raster.width()))
+            .take((page_h - rect.y0) as usize)
+            .skip(y0 as usize)
+            .flat_map(|row| row.iter().take(rect.x1 as usize).skip(x0 as usize))
+            .filter(|px| px.r.saturating_sub(px.g) > 40)
+            .count();
+        assert!(red > 100, "missing ink warning over {mode} {label}: {red}");
+    }
+}
+
 // ============================================================================
 // P3: Spread-spanning figures, Book structure plan & Running header fit
 // ============================================================================
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn p3_spread_spanning_figure_horizontal_ltr_and_vertical_rl() {
     let fonts = load_test_fonts();
@@ -926,6 +1085,52 @@ fn p4_japanese_index_gojuon_sorting_and_auto_group_headings() {
 // ============================================================================
 // P5: Visual revision diff & redline proof PDF
 // ============================================================================
+
+#[test]
+fn p5_diff_detects_visual_revisions_without_reclassifying_small_movements() {
+    let fonts = load_test_fonts();
+    let layout = |style: &str| {
+        let html = format!(
+            "<html lang='ja'><style>@page {{size:A5; margin:15mm}}p {{font-size:11pt;color:#243448}}{style}</style><p>確認期限は三十日以内とする。</p></html>"
+        );
+        paginate_document(&prepare_document(&html, &[]), &fonts).unwrap()
+    };
+    let base = layout("");
+    for css in [
+        "p{color:#dd2519}",
+        "p{text-decoration:underline}",
+        "p{letter-spacing:1.5pt}",
+        "@page{size:A4}",
+        "p{background-color:#eeeeee}",
+    ] {
+        let revised = layout(css);
+        for (before, after) in [(&base, &revised), (&revised, &base)] {
+            let report = diff_fragment_trees(before, after);
+            assert!(!report.identical, "{css}");
+            assert_eq!(report.changed_pages, [1], "{css}");
+            assert!(report.pages[0].modified > 0, "{css}");
+            assert!(
+                report
+                    .changes
+                    .iter()
+                    .all(|c| c.rect.w > 0.0 && c.rect.h > 0.0),
+                "{css}"
+            );
+        }
+    }
+    for (distance, expected) in [(0.0, 0), (1.0, 0), (2.0, 0), (3.0, 1)] {
+        let mut revised = base.clone();
+        for tagged in &mut revised.pages[0].items {
+            if let DrawItem::TextRun { x, .. } = &mut tagged.item {
+                *x += distance;
+            }
+        }
+        let report = diff_fragment_trees(&base, &revised);
+        assert_eq!(report.pages[0].moved, expected, "{distance}pt");
+        assert_eq!(report.identical, expected == 0, "{distance}pt");
+        assert_eq!(report.pages[0].modified, 0);
+    }
+}
 
 #[test]
 fn p5_visual_revision_diff_and_redline_proof_pdf() {

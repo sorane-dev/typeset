@@ -63,6 +63,10 @@ fn approx_eq(a: f32, b: f32) -> bool {
     (a - b).abs() < 2.0
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn phase2_horizontal_book_produces_deterministic_valid_pdf_with_pages_svg_and_outlines() {
     let fonts = load_test_fonts();
@@ -164,6 +168,10 @@ fn phase2_horizontal_book_produces_deterministic_valid_pdf_with_pages_svg_and_ou
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn phase2_soranedocs_compat_pdf_renders_watermark_classification_and_section_landscape() {
     let fonts = load_test_fonts();

@@ -62,7 +62,7 @@ jobs:
           cargo check --locked -p sorane-typeset --target wasm32-unknown-unknown --no-default-features --features wasm --lib
           cargo test --locked -p sorane-typeset
           cargo test --locked -p sorane-typeset --features cli
-          cargo test --locked -p sorane-typeset --no-default-features --test cli_and_wasm_surface
+          cargo test --locked -p sorane-typeset --no-default-features
           cargo package --locked -p sorane-typeset --all-features --no-verify
           node scripts/generate-sbom.mjs --package sorane-typeset "$RUNNER_TEMP/sorane-typeset.cdx.json"
       - name: Compare vertical table rules against published layouts

@@ -78,6 +78,7 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 
 - ページ制御: `page`, `size`（`A4`, `A5`, `B5`, `JIS-B5`, `JIS-B4`, `letter`, `landscape`, `portrait`, 任意長さ）, `bleed`, `marks`（Phase 5）
 - 分割制御: `break-before`, `break-after`, `break-inside`（および `page-break-before`, `page-break-after`, `page-break-inside` 互換エイリアス）, `orphans`, `widows`, `box-decoration-break`
+  - 通常フローのブロックに `break-inside: avoid` が指定され、現在の段・ページで分割が生じる場合は次の段・ページで一体配置を試す。そこでも分割が必要なときは元の位置から組み直し、子要素の分割回避と強制改ページを適用する。
 - 生成コンテンツ・カウンタ・しおり: `content`（文字列, `attr()`, `string()`, `counter()`, `counters()`, `target-counter()` [任意カウンタ対応・マルチパス収束], `target-counters()` [ネストカウンタ・マルチパス収束], `target-text()` [`content`/`before`/`after`/`first-letter`・マルチパス収束], `leader()` [横・縦両対応・上限4096], `element()`, `open-quote`/`close-quote`）, `string-set`, `counter-reset`, `counter-set`, `counter-increment`, `@counter-style`（`list-style-type` / `@page` マージンボックス連動）, `quotes`（`<q>` 入れ子・`lang` 既定引用符対応）, `bookmark-level`（`none` 除外・任意要素昇格）, `bookmark-label`（`content()`/`attr()`/文字列連結）, `bookmark-state`（`open`/`closed`）
 - HTML5 非表示・内蔵目次: UA スタイルシート `[hidden] { display: none; }`（author CSS 上書き可・採番/しおり/TOC 自動除外）、`<nav role="doc-toc" data-toc-auto [data-toc-depth="N"] [data-toc-leader="..."]>`（`<ul>`/`<ol>` 非包含時のみ多パス収束で自動展開）
 - 脚注・傍注・索引（Phase 3 / v0.6 / v0.8 / v1.1 / v1.2）: `float: footnote` / `float: footnote(<stream>)`（複数独立脚注ストリーム、`data-footnote-stream` / `--sorane-footnote-stream`、独立採番とページ下部グループ表示）/ `float: sidenote`（横組外余白配置・縦組天マージン頭注配置・衝突回避・狭余白時下部脚注フォールバック・縦書きインラインフローからの抽出対応）, `footnote-display`（`block`, `inline`, `compact`・横並びパッキング対応）, `footnote-policy`（`auto`, `line`）, 巻末索引生成（`data-index` / `data-index-sub` / `data-index-sort`, `role="doc-index"` / `data-index-target` / `.sorane-index`, 重複排除・ページ範囲圧縮・クリック可能リンク・マルチパス収束）
@@ -97,6 +98,14 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 ### 画面専用プロパティの扱い
 
 `assets/sorane-mark.css`（`BASE_CSS`）は Web プレビューと印刷の双方を担うため、画面専用プロパティ（例: `cursor`, `transition`, `user-select`, `overflow-x`, `overflow-y`, `scroll-margin-top`, `outline*`, `appearance`, `pointer-events`, `-webkit-overflow-scrolling`, `filter`, `fill`, `stroke` 等）を含む。印刷組版エンジンではこれらをエラーとせず、**安全に無視（graceful ignore）** する契約とする。`sorane-dev/mark` 側の `tests/typesetting_conformance.rs`（および本リポジトリの `crates/sorane-typeset/tests/phase1b_conformance.rs`）の静的検査では、`@media print` 内は厳格なサブセット許可リスト、`BASE_CSS` 全体は「サブセット許可リスト ∪ 画面専用無視リスト」で全プロパティの分類漏れを検知する。
+
+### `font` 省略記法と HTML の文書情報
+
+`font: italic 600 10pt/1.6 "IPAGothic", sans-serif` のように、サイズとファミリーを必須とし、行高を `/` の後に指定できる。サイズの前には `normal`、`italic`、`oblique`、`small-caps`、`bold`、1〜1000 の整数ウェイトを指定できる。行高には `normal`、正の数値・長さ・百分率を使う。システムフォント名だけの指定、角度付き `oblique`、幅キーワードには対応しない。
+
+カスタムプロパティを解決してから、指定された優先順位で各プロパティに展開する。省略したスタイル、ウェイト、行高などは初期値に戻る。構文が解釈できない場合は宣言全体を無視する。
+
+HTML から PDF を生成する場合、明示したタイトルと言語を優先し、未指定の項目を文書の `<title>` と言語から補う。`--strict-layout` の有無によってこの優先順位は変わらない。
 
 ### 明確な非目標（Out of Scope）
 
@@ -184,6 +193,12 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 | その他の生 HTML（`<b>`, `<i>`, `<u>`, `<sup>`, `<sub>`, `<ruby>`, `<nobr>`, `<span>`, `<div>`, `<center>`, `<details>` 等） | `src/render.rs` で XSS 防止のためプレーンテキストへエスケープ | `Gap (Phase 1)`（安全な許可リスト方式の導入要否を Phase 1 で判断。`<script>`/`<style>` 等は `Out of Scope`） |
 
 ※ 本仕様では、組版エンジンの入力 HTML としては `<br>`, `<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<del>`/`<s>`, `<ins>`, `<sup>`, `<sub>`, `<mark>`, `<kbd>`, `<ruby>`/`<rt>`/`<rp>`, `<nobr>`, `<a>`, `<img>`, `<span>`, `<div>`, `<center>`, `<details>`/`<summary>`, `<figure>`/`<figcaption>`, `<table>`, `<dl>`/`<dt>`/`<dd>`, `<section>`/`<article>`/`<aside>`/`<header>`/`<footer>`/`<nav>`/`<main>` を受け入れ対象とする。一方、現在の `sorane-mark` は生 HTML を原則エスケープするため、Markdown 入力では `sorane-mark` 固有記法（`{漢字|かんじ}`, `[25]{.tcy}`, `==...==`, `++...++`, `^...^`, `~...~`, `:::details` 等）の使用を基本とする。
+
+### 校正差分の判定範囲
+
+`--diff-against` は組版後の `FragmentTree` をページ単位で比較する。本文は行の文字列で対応付け、文字色、フォントID、サイズ、字形・送り、回転、可変軸の変更も報告する。対応する行・画像の位置だけが変わった場合は、2pt を超える移動を `Moved` とする。罫線、下線、背景、柱などの描画命令の変更はページごとにまとめ、用紙寸法、裁ち落とし、トンボの変更も `Modified` に含める。文字列のない変更では `old_text` と `new_text` を省略する。
+
+`identical` はこの比較で検出した差分がないことを示す。フォントファイルの実体、出力時の色変換やメタデータなど、組版後の描画命令に含まれない要素の検証には、最終成果物の比較を併用する。
 
 ## Phase 0 Conformance テスト体系と検証ゲート
 

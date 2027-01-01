@@ -15,6 +15,8 @@
 
 use std::fs;
 
+#[cfg(feature = "hyphenation")]
+use sorane_typeset::style::Hyphens;
 use sorane_typeset::{
     font::{FontBundle, FontRole},
     inline::{
@@ -25,8 +27,7 @@ use sorane_typeset::{
     pdf::PdfOptions,
     render_html_to_pdf,
     style::{
-        HangingPunctuation, Hyphens, LineBreak, RubyAlign, RubyPosition, TextAlign, TextAlignLast,
-        TextWrap,
+        HangingPunctuation, LineBreak, RubyAlign, RubyPosition, TextAlign, TextAlignLast, TextWrap,
     },
     vertical::{
         VerticalInlineItem, VerticalLayoutOptions, VerticalTextPolicy,

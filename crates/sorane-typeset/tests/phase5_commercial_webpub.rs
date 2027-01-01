@@ -150,6 +150,10 @@ fn commercial_print_bleed_and_marks_emit_pdf_boxes_and_rasterize() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn cmyk_spot_colors_pdfa2b_pdfua1_and_clickable_links() {
     let fonts = load_test_fonts();
@@ -291,6 +295,10 @@ fn cmyk_spot_colors_pdfa2b_pdfua1_and_clickable_links() {
     assert!(pdf_contains(&pdf_a, b"example.com"));
 }
 
+#[cfg_attr(
+    not(feature = "svg"),
+    ignore = "fixture requires embedded SVG rendering"
+)]
 #[test]
 fn multicolumn_pagination_rules_span_and_soranedocs_compat() {
     let fonts = load_test_fonts();

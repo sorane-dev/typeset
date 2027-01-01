@@ -3,6 +3,7 @@
 //! CSS cascade, logical-axis normalization, pseudo-element resolution, and `@page` master selection.
 
 mod cascade;
+mod font_shorthand;
 mod page;
 mod types;
 

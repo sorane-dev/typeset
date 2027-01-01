@@ -24,6 +24,12 @@ impl Paginator<'_> {
     }
 }
 
+// Upright vertical runs advance along Y with no rotation. A horizontal island
+// (for example a table or tate-chu-yoko) can share the same vertical page.
+pub(crate) fn vertical_advance(rotation_deg: f32, glyphs: &[crate::font::ShapedGlyph]) -> bool {
+    rotation_deg.abs() >= 0.5 || glyphs.iter().any(|g| g.y_advance_pt.abs() > f32::EPSILON)
+}
+
 /// Return bounding rectangles (`pt`, trim-relative) of non-artifact body items on `page`
 /// that overflow the page's content box (right edge or bottom margin).
 pub(crate) fn find_page_overflow_rects(page: &PageFragment) -> Vec<RectPt> {
@@ -42,13 +48,14 @@ pub(crate) fn find_page_overflow_rects(page: &PageFragment) -> Vec<RectPt> {
                 font_size_pt,
                 advance_pt,
                 rotation_deg,
+                glyphs,
                 text,
                 ..
             } => {
                 if text.trim().is_empty() {
                     continue;
                 }
-                if rotation_deg.abs() < 0.5 {
+                if !vertical_advance(*rotation_deg, glyphs) {
                     let right = x + advance_pt;
                     let h = (*font_size_pt * 1.15).max(4.0);
                     let top = baseline_y - *font_size_pt * 0.85;
@@ -133,7 +140,7 @@ pub(super) fn inspect(tree: &mut FragmentTree, fonts: &FontBundle) {
                 && !text.trim().is_empty()
             {
                 last_heading = matches!(item.tag, SemanticTag::Heading(_));
-                if rotation_deg.abs() < 0.5 {
+                if !vertical_advance(*rotation_deg, glyphs) {
                     let right = x + advance_pt;
                     if *x >= content_left - 2.0 && right > content_right + 2.0 {
                         horiz_overflow_count += 1;
@@ -163,6 +170,10 @@ pub(super) fn inspect(tree: &mut FragmentTree, fonts: &FontBundle) {
                             }
                         }
                     }
+                } else if baseline_y + advance_pt > content_bottom + 2.5 {
+                    page_bottom_overflow_count += 1;
+                    page_bottom_overflow_max_pt =
+                        page_bottom_overflow_max_pt.max(baseline_y + advance_pt - content_bottom);
                 }
             }
             for g in glyphs.iter().filter(|g| g.glyph_id == 0) {
@@ -254,4 +265,69 @@ pub(super) fn inspect(tree: &mut FragmentTree, fonts: &FontBundle) {
         }
     }
     tree.diagnostics.sort_by_key(|d| d.page);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{font::FontRole, prepare_document};
+
+    #[test]
+    fn vertical_diagnostics_and_overlays_use_the_run_advance_axis() {
+        let mut fonts = FontBundle::new();
+        let bytes = std::fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").unwrap();
+        fonts.add_font(FontRole::Regular, bytes, 0).unwrap();
+        let doc = prepare_document(
+            "<html lang='ja'><style>@page {size:A5;margin:15mm} html {writing-mode:vertical-rl}</style><p>縦組みの行が右端を越えたと判定されない。</p></html>",
+            &[],
+        );
+        let mut tree = paginate_document(&doc, &fonts).unwrap();
+        assert!(!tree.diagnostics.iter().any(|d| d.code.contains("overflow")));
+        assert!(find_page_overflow_rects(&tree.pages[0]).is_empty());
+        // Check both the upright run and a horizontal run on the same page.
+        for (vertical, code) in [
+            (true, "page-content-overflow"),
+            (false, "horizontal-line-overflow"),
+        ] {
+            let page = &mut tree.pages[0];
+            let run = page
+                .items
+                .iter_mut()
+                .find(|i| matches!(i.item, DrawItem::TextRun { .. }))
+                .unwrap();
+            if let DrawItem::TextRun {
+                x,
+                baseline_y,
+                advance_pt,
+                glyphs,
+                rotation_deg,
+                ..
+            } = &mut run.item
+            {
+                assert_eq!(*rotation_deg, 0.0);
+                *x = page.size.width_pt - page.margin_pt.right - 10.0;
+                *baseline_y = page.size.height_pt - page.margin_pt.bottom - 10.0;
+                *advance_pt = 30.0;
+                if !vertical {
+                    for g in glyphs.iter_mut() {
+                        g.x_advance_pt = -g.y_advance_pt;
+                        g.y_advance_pt = 0.0;
+                    }
+                }
+                assert_eq!(vertical_advance(*rotation_deg, glyphs), vertical);
+            }
+            let rects = find_page_overflow_rects(page);
+            assert_eq!(rects.len(), 1);
+            assert_eq!(rects[0].h > rects[0].w, vertical);
+            tree.diagnostics.clear();
+            inspect(&mut tree, &fonts);
+            let codes: Vec<_> = tree
+                .diagnostics
+                .iter()
+                .filter(|d| d.code.contains("overflow"))
+                .map(|d| d.code)
+                .collect();
+            assert_eq!(codes, [code]);
+        }
+    }
 }

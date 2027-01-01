@@ -110,11 +110,6 @@ pub(super) fn validate_cmyk_output_profile_for_pdfx(
     Ok(())
 }
 
-/// Validate CMYK ICC output profile for PDF/X-4 (`<= 4.2`).
-pub(super) fn validate_cmyk_output_profile(icc_bytes: &[u8]) -> Result<(), TypesetError> {
-    validate_cmyk_output_profile_for_pdfx(icc_bytes, false)
-}
-
 fn escape_pdf_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

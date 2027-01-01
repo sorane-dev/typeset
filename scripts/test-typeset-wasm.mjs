@@ -42,12 +42,21 @@ console.log(
     `gzip=${fmtKb(gzipSync(wasmBytes).length)}, brotli=${fmtKb(brotliCompressSync(wasmBytes).length)}`,
 );
 
+const api = await import(pathToFileURL(loaderPath).href);
+const declarations = readFileSync(resolve(buildDir, "loader.d.mts"), "utf8");
+for (const [, name] of declarations.matchAll(/export (?:async )?function (\w+)/g)) {
+  assert.equal(typeof api[name], "function", `Missing JS implementation for ${name}`);
+}
 const {
+  analyzeBookStructureToJson,
   createFontBundle,
+  diffHtmlToJson,
+  preflightHtmlToHtmlReport,
+  preflightHtmlToJson,
   renderHtmlToPdf,
   renderHtmlToFragmentJson,
   renderWebPubToPdf,
-} = await import(pathToFileURL(loaderPath).href);
+} = api;
 
 const FONT_SPECS = [
   { role: "regular", flag: "--font-regular", path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" },
@@ -153,6 +162,30 @@ try {
     `${variant} node WebPub PDF must be byte-identical across runs`,
   );
 
+  const draft = "<p>Draft</p><p>Second paragraph</p>";
+  const revised = draft.replace("Draft", "Final");
+  const extraCss = "p + p { break-before: page }";
+  const layoutOpts = { variant, extraCss };
+  const plan = JSON.parse(await analyzeBookStructureToJson(draft, bundle, 8, layoutOpts));
+  assert.equal(plan.signature_pages, 8);
+  assert.equal(plan.total_pages, 2);
+  const regular = [{ role: "regular", bytes: fontEntries[0].bytes }];
+  const defaults = JSON.parse(await analyzeBookStructureToJson(draft, regular, undefined, { variant }));
+  assert.equal(defaults.signature_pages, 16);
+  assert.equal(defaults.total_pages, 1);
+  assert.equal(JSON.parse(await diffHtmlToJson(draft, draft, bundle, layoutOpts)).identical, true);
+  assert.equal(JSON.parse(await diffHtmlToJson(draft, revised, bundle, layoutOpts)).identical, false);
+  const preflight = JSON.parse(await preflightHtmlToJson(draft, bundle, layoutOpts));
+  assert.equal(preflight.passed, true);
+  assert.equal(preflight.page_count, 2);
+  assert.match(await preflightHtmlToHtmlReport(draft, bundle, layoutOpts), /Certificate \(PASS\)/);
+  const missingIcc = { variant, standard: "pdf-x4" };
+  assert.match(await preflightHtmlToHtmlReport(draft, bundle, missingIcc), /X4-11/);
+  await assert.rejects(() => analyzeBookStructureToJson(draft, bundle, -1, layoutOpts), /signaturePages/);
+  await assert.rejects(() => diffHtmlToJson(draft, null, bundle, layoutOpts), /newHtml/);
+  await assert.rejects(() => preflightHtmlToHtmlReport(draft, bundle, { variant, extraCss: [] }), /extraCss/);
+  assert.equal(bundle.len(), FONT_SPECS.length);
+
   // Error handling assertions
   await assert.rejects(() => renderHtmlToPdf("<p>hi</p>", [], { variant }), /font bundle is empty/i);
   await assert.rejects(
@@ -164,15 +197,15 @@ try {
     /unknown PDF standard/i,
   );
   if (compact) {
-    await assert.rejects(
-      () =>
-        renderHtmlToPdf(
-          '<!doctype html><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>',
-          bundle,
-          { variant },
-        ),
-      /svg/i,
-    );
+    const svg = '<!doctype html><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>';
+    await assert.rejects(() => renderHtmlToPdf(svg, bundle, { variant }), /svg/i);
+    const failed = JSON.parse(await preflightHtmlToJson(svg, bundle, { variant }));
+    assert.equal(failed.passed, false);
+    assert.equal(failed.error_count, 1);
+    assert.ok(failed.findings.some((f) => f.code === "PF-11" && /svg/i.test(f.message)));
+    const report = await preflightHtmlToHtmlReport(svg, bundle, { variant });
+    assert.match(report, /Certificate \(FAIL\)/);
+    assert.match(report, /PF-11/);
   }
 } finally {
   bundle.free();
