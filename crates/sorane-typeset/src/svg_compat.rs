@@ -1197,6 +1197,7 @@ pub(crate) const MAX_RASTER_IMAGE_DIM: u32 = 16_384;
 pub(crate) const MAX_RASTER_IMAGE_PIXELS: u64 = 64_000_000;
 
 /// Parse raster image header dimensions `(width, height)` for PNG, JPEG, WebP, or GIF.
+#[cfg(feature = "svg")]
 pub(crate) fn parse_raster_dimensions_by_mime(
     bytes: &[u8],
     mime_lower: &str,
