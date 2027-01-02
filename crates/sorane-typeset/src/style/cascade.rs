@@ -52,6 +52,7 @@ struct MatchedDecl<'a> {
 struct IndexedSelector<'a> {
     rule: &'a StyleRule,
     sel: &'a ComplexSelector,
+    effective_decls_idx: usize,
     is_ua: bool,
     normal_layer_rank: usize,
     important_layer_rank: usize,
@@ -111,6 +112,7 @@ impl<'a> RuleBucket<'a> {
         dom: &Dom,
         sib_index: &DomSiblingIndex,
         node_id: NodeId,
+        rule_decls: &[Vec<&'a RawDeclaration>],
         matched: &mut Vec<MatchedDecl<'a>>,
     ) {
         const MAX_MATCHED_DECLS_PER_ELEMENT: usize = 2048;
@@ -156,22 +158,15 @@ impl<'a> RuleBucket<'a> {
             visit(&self.universal);
         }
 
-        // Keep the last normal and last important declaration per name in each rule.
-        // The font shorthand needs earlier candidates until variable substitution
-        // and grammar validation. They count against the same per-element limit.
+        // Emit pre-deduplicated effective declarations for each matched rule.
         let mut rules: Vec<IndexedSelector<'a>> = winning_rules.into_values().collect();
         rules.sort_by_key(|r| (r.is_ua, r.rule.source_order));
         for item in rules {
-            let mut last_idx_by_key: HashMap<(&str, bool), usize> = HashMap::new();
-            for (idx, decl) in item.rule.declarations.iter().enumerate() {
-                last_idx_by_key.insert((decl.name.as_str(), decl.important), idx);
-            }
-            for (idx, decl) in item.rule.declarations.iter().enumerate() {
-                if decl.name != "font"
-                    && last_idx_by_key.get(&(decl.name.as_str(), decl.important)) != Some(&idx)
-                {
-                    continue;
-                }
+            let decls = rule_decls
+                .get(item.effective_decls_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for &decl in decls {
                 if matched.len() >= MAX_MATCHED_DECLS_PER_ELEMENT {
                     return;
                 }
@@ -196,6 +191,32 @@ impl<'a> RuleBucket<'a> {
     }
 }
 
+/// Keep the last normal and last important declaration per name in each rule.
+/// The `font` shorthand needs earlier candidates until variable substitution and grammar validation.
+fn dedup_rule_declarations(declarations: &[RawDeclaration]) -> Vec<&RawDeclaration> {
+    if declarations.len() <= 1 {
+        return declarations.iter().collect();
+    }
+    let mut last_idx_by_key: HashMap<(&str, bool), usize> =
+        HashMap::with_capacity(declarations.len());
+    for (idx, decl) in declarations.iter().enumerate() {
+        last_idx_by_key.insert((decl.name.as_str(), decl.important), idx);
+    }
+    declarations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, decl)| {
+            if decl.name == "font"
+                || last_idx_by_key.get(&(decl.name.as_str(), decl.important)) == Some(&idx)
+            {
+                Some(decl)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 struct SelectorIndex<'a> {
     normal: RuleBucket<'a>,
     before: RuleBucket<'a>,
@@ -204,6 +225,7 @@ struct SelectorIndex<'a> {
     footnote_marker: RuleBucket<'a>,
     first_letter: RuleBucket<'a>,
     first_line: RuleBucket<'a>,
+    rule_decls: Vec<Vec<&'a RawDeclaration>>,
     author_layer_len: usize,
     author_rule_len: usize,
 }
@@ -218,14 +240,19 @@ impl<'a> SelectorIndex<'a> {
             footnote_marker: RuleBucket::default(),
             first_letter: RuleBucket::default(),
             first_line: RuleBucket::default(),
+            rule_decls: Vec::with_capacity(ua.style_rules.len() + author.style_rules.len()),
             author_layer_len: author.layer_order.len(),
             author_rule_len: author.style_rules.len(),
         };
         for rule in &ua.style_rules {
+            let effective_decls_idx = idx.rule_decls.len();
+            idx.rule_decls
+                .push(dedup_rule_declarations(&rule.declarations));
             for sel in &rule.selectors.0 {
                 idx.insert(IndexedSelector {
                     rule,
                     sel,
+                    effective_decls_idx,
                     is_ua: true,
                     normal_layer_rank: 0,
                     important_layer_rank: 0,
@@ -233,12 +260,16 @@ impl<'a> SelectorIndex<'a> {
             }
         }
         for rule in &author.style_rules {
+            let effective_decls_idx = idx.rule_decls.len();
+            idx.rule_decls
+                .push(dedup_rule_declarations(&rule.declarations));
             let normal_layer_rank = layer_rank(author, rule.layer.as_deref(), false);
             let important_layer_rank = layer_rank(author, rule.layer.as_deref(), true);
             for sel in &rule.selectors.0 {
                 idx.insert(IndexedSelector {
                     rule,
                     sel,
+                    effective_decls_idx,
                     is_ua: false,
                     normal_layer_rank,
                     important_layer_rank,
@@ -413,7 +444,7 @@ fn collect_matching_decls<'a>(
 ) -> Vec<MatchedDecl<'a>> {
     let mut matched = Vec::new();
     if let Some(bucket) = index.bucket(pseudo) {
-        bucket.collect_into(dom, sib_index, node_id, &mut matched);
+        bucket.collect_into(dom, sib_index, node_id, &index.rule_decls, &mut matched);
     }
 
     if pseudo.is_none() {

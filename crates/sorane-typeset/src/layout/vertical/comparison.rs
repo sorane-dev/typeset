@@ -539,7 +539,7 @@ impl Paginator<'_> {
         max_h: f32,
         line_idx: usize,
     ) -> Option<EmbeddedStrip> {
-        let b = self.tree.get(box_id).clone();
+        let b = self.tree.get(box_id);
         match kind {
             ReplacedKind::Svg { xml } => {
                 if xml.len() > crate::svg_compat::MAX_SVG_BYTES {
@@ -658,7 +658,7 @@ impl Paginator<'_> {
         max_h: f32,
         line_idx: usize,
     ) -> Option<EmbeddedStrip> {
-        let table = self.tree.get(table_id).clone();
+        let table = self.tree.get(table_id);
         let mut row_ids = Vec::new();
         for &cid in &table.children {
             let child = self.tree.get(cid);

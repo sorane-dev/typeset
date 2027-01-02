@@ -1423,7 +1423,7 @@ impl Paginator<'_> {
         box_id: BoxId,
         max_w: f32,
     ) -> PreparedFootnote {
-        let b = self.tree.get(box_id).clone();
+        let b = self.tree.get(box_id);
         let stream = b.style.footnote_stream.clone();
         let fn_font_size = b.style.font_size_pt.clamp(7.5, 9.5);
         let pseudo_has_counter = b.children.iter().any(|&cid| {
@@ -1436,7 +1436,7 @@ impl Paginator<'_> {
             )
         });
         let marker = self
-            .find_footnote_pseudo_text(&b, PseudoElement::FootnoteMarker, seq)
+            .find_footnote_pseudo_text(b, PseudoElement::FootnoteMarker, seq)
             .unwrap_or_else(|| {
                 if pseudo_has_counter {
                     String::new()

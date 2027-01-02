@@ -641,53 +641,9 @@ mod bindings {
         let (pdf_opts, pdf_meta, prepress) =
             parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
                 .map_err(|e| JsError::new(&e))?;
-        let manifest =
-            parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
-        if manifest.reading_order.len() > crate::webpub::MAX_WEBPUB_CHAPTERS {
-            return Err(JsError::new(&format!(
-                "publication readingOrder exceeds {} chapters",
-                crate::webpub::MAX_WEBPUB_CHAPTERS
-            )));
-        }
-        if manifest.resources.len() > crate::webpub::MAX_WEBPUB_RESOURCES {
-            return Err(JsError::new(&format!(
-                "publication resources exceed {} entries",
-                crate::webpub::MAX_WEBPUB_RESOURCES
-            )));
-        }
-        let resources: BTreeMap<String, String> = serde_json::from_str(resources_json)
-            .map_err(|e| JsError::new(&format!("invalid resources JSON: {e}")))?;
-
-        let lookup = |url: &str| -> Option<&String> {
-            let trimmed = url.trim();
-            let norm = trimmed.strip_prefix("./").unwrap_or(trimmed);
-            resources.get(trimmed).or_else(|| resources.get(norm))
-        };
-
-        let mut resource_css: Vec<&str> = Vec::new();
-        for res in &manifest.resources {
-            if !res.url.to_ascii_lowercase().ends_with(".css") {
-                continue;
-            }
-            let content = lookup(&res.url)
-                .ok_or_else(|| JsError::new(&format!("missing CSS resource: {}", res.url)))?;
-            resource_css.push(content.as_str());
-        }
-
-        let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
-        let mut total_chapter_bytes = 0usize;
-        for item in &manifest.reading_order {
-            let html = lookup(&item.url)
-                .ok_or_else(|| JsError::new(&format!("missing chapter resource: {}", item.url)))?;
-            total_chapter_bytes = total_chapter_bytes.saturating_add(html.len());
-            if total_chapter_bytes > crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES {
-                return Err(JsError::new(&format!(
-                    "publication chapters exceed {} byte cumulative limit",
-                    crate::webpub::MAX_WEBPUB_TOTAL_TEXT_BYTES
-                )));
-            }
-            chapters.push((item.url.clone(), html.clone()));
-        }
+        let (manifest, chapters, resource_css_owned) =
+            parse_webpub_inputs(manifest_json, resources_json)?;
+        let resource_css: Vec<&str> = resource_css_owned.iter().map(String::as_str).collect();
 
         let (_tree, pdf_bytes) = crate::webpub::render_webpub_chapters_to_pdf_with_prepress(
             &manifest,
@@ -729,6 +685,25 @@ mod bindings {
     ) -> Result<Vec<u8>, JsError> {
         let epub_opts =
             parse_epub_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
+        let (manifest, chapters, resource_css_owned) =
+            parse_webpub_inputs(manifest_json, resources_json)?;
+        let resource_css: Vec<&str> = resource_css_owned.iter().map(String::as_str).collect();
+
+        render_webpub_chapters_to_epub(&manifest, &chapters, &resource_css, &epub_opts)
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    fn parse_webpub_inputs(
+        manifest_json: &str,
+        resources_json: &str,
+    ) -> Result<
+        (
+            crate::webpub::WebPubManifest,
+            Vec<(String, String)>,
+            Vec<String>,
+        ),
+        JsError,
+    > {
         let manifest =
             parse_webpub_manifest(manifest_json).map_err(|e| JsError::new(&e.to_string()))?;
         if manifest.reading_order.len() > crate::webpub::MAX_WEBPUB_CHAPTERS {
@@ -752,14 +727,14 @@ mod bindings {
             resources.get(trimmed).or_else(|| resources.get(norm))
         };
 
-        let mut resource_css: Vec<&str> = Vec::new();
+        let mut resource_css: Vec<String> = Vec::new();
         for res in &manifest.resources {
             if !res.url.to_ascii_lowercase().ends_with(".css") {
                 continue;
             }
             let content = lookup(&res.url)
                 .ok_or_else(|| JsError::new(&format!("missing CSS resource: {}", res.url)))?;
-            resource_css.push(content.as_str());
+            resource_css.push(content.clone());
         }
 
         let mut chapters: Vec<(String, String)> = Vec::with_capacity(manifest.reading_order.len());
@@ -777,8 +752,7 @@ mod bindings {
             chapters.push((item.url.clone(), html.clone()));
         }
 
-        render_webpub_chapters_to_epub(&manifest, &chapters, &resource_css, &epub_opts)
-            .map_err(|e| JsError::new(&e.to_string()))
+        Ok((manifest, chapters, resource_css))
     }
 }
 

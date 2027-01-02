@@ -12,6 +12,18 @@ use crate::{
     font::{FontVariation, OpenTypeFeature, canonicalize_features},
 };
 
+/// Lowercase a short trimmed ASCII keyword into a fixed stack buffer without heap allocation.
+fn trimmed_ascii_lower_buf<'a>(raw: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let t = raw.trim();
+    if t.len() > buf.len() || !t.is_ascii() {
+        return None;
+    }
+    for (dst, &b) in buf.iter_mut().zip(t.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..t.len()]).ok()
+}
+
 /// Commercial prepress overprint mode (`-sorane-overprint: auto | none | fill | stroke | all`).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
@@ -50,7 +62,8 @@ impl OverprintMode {
 
     /// Parse a CSS `-sorane-overprint` value.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "auto" => Some(Self::Auto),
             "none" | "knockout" | "off" | "false" => Some(Self::None),
             "fill" => Some(Self::Fill),
@@ -2014,7 +2027,8 @@ pub enum BlendMode {
 impl BlendMode {
     /// Parse a CSS `mix-blend-mode` keyword (case-insensitive).
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "normal" => Some(Self::Normal),
             "multiply" => Some(Self::Multiply),
             "screen" => Some(Self::Screen),
@@ -2059,7 +2073,8 @@ pub enum ParagraphStartBracket {
 impl ParagraphStartBracket {
     /// Parse a CSS `-sorane-paragraph-start-bracket` keyword.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "auto" => Some(Self::Auto),
             "flush" | "ten-tsuki" => Some(Self::Flush),
             "half-width" | "half" => Some(Self::HalfWidth),
@@ -2099,7 +2114,8 @@ pub enum TextDecorationStyle {
 impl TextDecorationStyle {
     /// Parse a CSS `text-decoration-style` keyword.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "solid" => Some(Self::Solid),
             "double" => Some(Self::Double),
             "dotted" => Some(Self::Dotted),
@@ -2147,8 +2163,12 @@ impl TextUnderlinePosition {
         let mut has_left = false;
         let mut has_right = false;
         let mut matched = false;
+        let mut buf = [0u8; 32];
         for tok in raw.split_ascii_whitespace() {
-            match tok.to_ascii_lowercase().as_str() {
+            let Some(lower) = trimmed_ascii_lower_buf(tok, &mut buf) else {
+                continue;
+            };
+            match lower {
                 "auto" | "from-font" => {
                     matched = true;
                 }
@@ -2226,8 +2246,12 @@ impl TextEmphasisPosition {
         let mut is_under = false;
         let mut is_left = false;
         let mut matched = false;
+        let mut buf = [0u8; 32];
         for tok in raw.split_ascii_whitespace() {
-            match tok.to_ascii_lowercase().as_str() {
+            let Some(lower) = trimmed_ascii_lower_buf(tok, &mut buf) else {
+                continue;
+            };
+            match lower {
                 "over" => {
                     is_under = false;
                     matched = true;
@@ -2293,7 +2317,8 @@ pub enum RubyOverhang {
 impl RubyOverhang {
     /// Parse a CSS `ruby-overhang` value.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "auto" => Some(Self::Auto),
             "none" => Some(Self::None),
             _ => None,
@@ -2326,7 +2351,8 @@ pub enum RubyMerge {
 impl RubyMerge {
     /// Parse a CSS `ruby-merge` value.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "separate" => Some(Self::Separate),
             "collapse" => Some(Self::Collapse),
             "auto" => Some(Self::Auto),
@@ -2364,7 +2390,8 @@ pub enum MojigumiPreset {
 impl MojigumiPreset {
     /// Parse a CSS `-sorane-mojigumi-preset` keyword.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "standard" | "default" | "normal" => Some(Self::Standard),
             "yakumono-hankaku" | "hankaku" => Some(Self::YakumonoHankaku),
             "gyomatsu-hankaku" => Some(Self::GyomatsuHankaku),
@@ -2401,7 +2428,8 @@ pub enum RunningFit {
 impl RunningFit {
     /// Parse a CSS `-sorane-running-fit` keyword.
     pub fn parse_css(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
             "none" | "clip" => Some(Self::None),
             "shrink" | "scale" | "auto" => Some(Self::Shrink),
             "ellipsis" => Some(Self::Ellipsis),
