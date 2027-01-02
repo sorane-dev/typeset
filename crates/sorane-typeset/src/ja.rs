@@ -43,6 +43,17 @@ pub struct GraphemeCluster<'a> {
 ///
 /// Prevents IVS sequences (`葛\u{E0100}`, `渡邉\u{E0100}`) and NFD voiced/semi-voiced kana
 /// (`か\u{309A}`, `う\u{3099}`) from being split during font fallback selection or line breaking.
+///
+/// # Examples
+///
+/// ```
+/// use sorane_typeset::ja::iter_ivs_clusters;
+///
+/// let clusters = iter_ivs_clusters("葛\u{E0100}飾区");
+/// assert_eq!(clusters.len(), 3);
+/// assert_eq!(clusters[0].base, '葛');
+/// assert_eq!(clusters[0].selector, Some('\u{E0100}'));
+/// ```
 pub fn iter_ivs_clusters(text: &str) -> Vec<GraphemeCluster<'_>> {
     let mut out = Vec::new();
     let mut iter = text.char_indices().peekable();

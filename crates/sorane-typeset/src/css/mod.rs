@@ -226,6 +226,16 @@ impl Stylesheet {
 }
 
 /// Parse a CSS stylesheet string for print / Paged Media layout.
+///
+/// # Examples
+///
+/// ```
+/// use sorane_typeset::css::parse_stylesheet;
+///
+/// let sheet = parse_stylesheet("@page { size: A4; } h1 { break-after: avoid; }");
+/// assert_eq!(sheet.page_rules.len(), 1);
+/// assert_eq!(sheet.style_rules.len(), 1);
+/// ```
 pub fn parse_stylesheet(css: &str) -> Stylesheet {
     let mut sheet = Stylesheet::default();
     let mut seq = 0usize;

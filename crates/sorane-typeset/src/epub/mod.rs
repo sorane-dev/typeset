@@ -252,6 +252,20 @@ impl EpubOptions {
 }
 
 /// Convert a single HTML5 document and optional CSS stylesheets directly into EPUB 3.3 bytes.
+///
+/// # Examples
+///
+/// ```
+/// use sorane_typeset::epub::{EpubOptions, render_html_to_epub};
+///
+/// let html = r#"<!doctype html><html lang="en"><body><h1>Hello EPUB</h1><p>Body.</p></body></html>"#;
+/// let opts = EpubOptions::default();
+/// let epub_a = render_html_to_epub(html, &[], &opts)?;
+/// let epub_b = render_html_to_epub(html, &[], &opts)?;
+/// assert_eq!(&epub_a[..2], b"PK");
+/// assert_eq!(epub_a, epub_b);
+/// # Ok::<(), sorane_typeset::TypesetError>(())
+/// ```
 pub fn render_html_to_epub(
     html: &str,
     extra_css: &[&str],

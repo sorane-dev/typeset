@@ -122,6 +122,17 @@ pub fn parse_pdf_standard(raw: &str) -> Result<PdfStandard, String> {
 }
 
 /// Parse optional JSON [`WasmPdfOptions`] into [`PdfOptions`].
+///
+/// # Examples
+///
+/// ```
+/// use sorane_typeset::{pdf::PdfStandard, wasm::parse_pdf_options_json};
+///
+/// let opts = parse_pdf_options_json(Some(r#"{"title":"Spec","lang":"ja","standard":"pdf-a2b"}"#))
+///     .expect("valid PDF options JSON");
+/// assert_eq!(opts.title.as_deref(), Some("Spec"));
+/// assert_eq!(opts.standard, PdfStandard::PdfA2b);
+/// ```
 pub fn parse_pdf_options_json(json: Option<&str>) -> Result<PdfOptions, String> {
     parse_pdf_options_and_metadata_json(json).map(|(opts, _)| opts)
 }

@@ -71,6 +71,22 @@ pub struct WebPubManifest {
 }
 
 /// Parse a `publication.json` Web Publication Manifest string into a [`WebPubManifest`].
+///
+/// # Examples
+///
+/// ```
+/// use sorane_typeset::webpub::parse_webpub_manifest;
+///
+/// let manifest = parse_webpub_manifest(r#"{
+///     "name": "Sample Book",
+///     "inLanguage": "ja",
+///     "readingProgression": "rtl",
+///     "readingOrder": [{ "url": "ch01.html" }]
+/// }"#)?;
+/// assert_eq!(manifest.name.as_deref(), Some("Sample Book"));
+/// assert_eq!(manifest.reading_order.len(), 1);
+/// # Ok::<(), sorane_typeset::TypesetError>(())
+/// ```
 pub fn parse_webpub_manifest(json_str: &str) -> Result<WebPubManifest, TypesetError> {
     serde_json::from_str(json_str)
         .map_err(|e| TypesetError::WebPub(format!("failed to parse publication.json: {e}")))

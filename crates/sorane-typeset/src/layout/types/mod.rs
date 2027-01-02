@@ -28,6 +28,7 @@ pub(in crate::layout) use effects::*;
 pub(in crate::layout) use media::*;
 pub(crate) use media::{DecodedImageData, decode_image_data_uri};
 
+/// Axis-aligned rectangle in PDF points (`pt`) with top-left origin `(x, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RectPt {
     /// Left edge (`pt`).
