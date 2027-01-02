@@ -199,365 +199,333 @@ impl Paginator<'_> {
         self.inline_collect_depth -= 1;
     }
 
-    fn collect_inline_spans_styled_inner(
-        &mut self,
-        box_id: BoxId,
+    fn collect_inline_mathml_box(
+        &self,
+        b: &LayoutBox,
+        xml: &str,
         out: &mut Vec<InlineSpan>,
         ctx: &InlineStyleCtx,
     ) {
-        let tree = self.tree;
-        let b = tree.get(box_id);
-        if b.html_id.is_some() {
-            self.record_anchor(b);
-        }
-        self.record_index_marker(b);
-        if matches!(b.kind, BoxKind::Footnote | BoxKind::Sidenote) {
-            let stream = b.style.footnote_stream.as_deref();
-            let seq = self.next_footnote_seq(stream);
-            let call_text = self
-                .find_footnote_pseudo_text(b, PseudoElement::FootnoteCall, seq)
-                .unwrap_or_else(|| self.default_footnote_call_label(stream, seq));
-            out.push(InlineSpan {
-                font_features: b.style.resolved_font_features(),
-                superscript: true,
-                footnote_call: Some((seq, box_id)),
-                ..InlineSpan::plain(
-                    call_text,
-                    (b.style.font_size_pt * 0.72).max(6.5),
-                    false,
-                    false,
-                    ColorRgba::rgb(60, 60, 120),
-                )
-            });
-            return;
-        }
-        if matches!(b.kind, BoxKind::LineBreak) {
+        if let Some(math_node) = b
+            .dom_node
+            .and_then(|nid| parse_mathml_dom(&self.doc.dom, nid))
+            .or_else(|| parse_mathml_xml(xml))
+        {
+            let paint = b
+                .style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or(PaintColor::BLACK);
             out.push(InlineSpan {
                 italic: ctx.italic,
-                font_family: ctx.font_family.clone(),
+                font_family: b
+                    .style
+                    .font_family
+                    .clone()
+                    .or_else(|| ctx.font_family.clone()),
                 href: ctx.href.clone(),
-                preserve_whitespace: true,
                 superscript: ctx.superscript,
                 subscript: ctx.subscript,
-                ..InlineSpan::plain(
-                    "\n".to_owned(),
-                    b.style.font_size_pt,
+                inline_bg: ctx.inline_bg.clone(),
+                inline_border: ctx.inline_border.clone(),
+                inline_math: Some(math_node),
+                ..InlineSpan::plain_paint(
+                    String::new(),
+                    b.style.font_size_pt.clamp(6.5, 24.0),
+                    ctx.bold,
+                    false,
+                    paint,
+                )
+            });
+        }
+    }
+
+    fn collect_inline_generated_box(
+        &mut self,
+        b: &LayoutBox,
+        pseudo: PseudoElement,
+        content: &ContentValue,
+        out: &mut Vec<InlineSpan>,
+        ctx: &InlineStyleCtx,
+    ) {
+        if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
+            if b.style.content_raw().is_some() {
+                let mut depth = self.quote_depth;
+                let text = self.resolve_generated_quote_text(b, &mut depth);
+                self.quote_depth = depth;
+                if let Some(t) = text
+                    && !t.is_empty()
+                {
+                    let fs = b.style.font_size_pt.clamp(6.0, 48.0);
+                    let is_hidden = b.style.visibility() != Visibility::Visible;
+                    let paint = if is_hidden {
+                        PaintColor::Rgba(ColorRgba {
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                            a: 0,
+                        })
+                    } else {
+                        b.style
+                            .color
+                            .as_deref()
+                            .and_then(parse_css_paint_color)
+                            .unwrap_or(PaintColor::BLACK)
+                    };
+                    let t = apply_text_transform(&t, b.style.text_transform());
+                    out.push(InlineSpan {
+                        font_weight: if ctx.bold { 700 } else { b.style.font_weight },
+                        italic: ctx.italic,
+                        font_family: b
+                            .style
+                            .font_family
+                            .clone()
+                            .or_else(|| ctx.font_family.clone()),
+                        lang: b.style.lang.clone().or_else(|| ctx.lang.clone()),
+                        href: ctx.href.clone(),
+                        superscript: ctx.superscript,
+                        subscript: ctx.subscript,
+                        underline: !is_hidden && ctx.underline,
+                        line_through: !is_hidden && ctx.line_through,
+                        ..InlineSpan::plain_paint(t, fs, ctx.bold, ctx.mono, paint)
+                    });
+                }
+            } else {
+                self.collect_generated_spans_with_fn(
+                    b,
+                    content,
+                    out,
                     ctx.bold,
                     ctx.mono,
-                    ColorRgba::BLACK,
-                )
-            });
-            return;
-        }
-        if let BoxKind::Replaced(ReplacedKind::MathMl { ref xml }) = b.kind {
-            if let Some(math_node) = b
-                .dom_node
-                .and_then(|nid| parse_mathml_dom(&self.doc.dom, nid))
-                .or_else(|| parse_mathml_xml(xml))
-            {
-                let paint = b
-                    .style
-                    .color
-                    .as_deref()
-                    .and_then(parse_css_paint_color)
-                    .unwrap_or(PaintColor::BLACK);
-                out.push(InlineSpan {
-                    italic: ctx.italic,
-                    font_family: b
-                        .style
-                        .font_family
-                        .clone()
-                        .or_else(|| ctx.font_family.clone()),
-                    href: ctx.href.clone(),
-                    superscript: ctx.superscript,
-                    subscript: ctx.subscript,
-                    inline_bg: ctx.inline_bg.clone(),
-                    inline_border: ctx.inline_border.clone(),
-                    inline_math: Some(math_node),
-                    ..InlineSpan::plain_paint(
-                        String::new(),
-                        b.style.font_size_pt.clamp(6.5, 24.0),
-                        ctx.bold,
-                        false,
-                        paint,
-                    )
-                });
+                    ctx.href.clone(),
+                    ctx.superscript,
+                    ctx.footnote_seq,
+                );
             }
-            return;
         }
-        if let BoxKind::Generated {
-            pseudo,
-            ref content,
-        } = b.kind
-        {
-            if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
-                if b.style.content_raw().is_some() {
-                    let mut depth = self.quote_depth;
-                    let text = self.resolve_generated_quote_text(b, &mut depth);
-                    self.quote_depth = depth;
-                    if let Some(t) = text
-                        && !t.is_empty()
-                    {
-                        let fs = b.style.font_size_pt.clamp(6.0, 48.0);
-                        let is_hidden = b.style.visibility() != Visibility::Visible;
-                        let paint = if is_hidden {
-                            PaintColor::Rgba(ColorRgba {
-                                r: 0,
-                                g: 0,
-                                b: 0,
-                                a: 0,
-                            })
-                        } else {
-                            b.style
-                                .color
-                                .as_deref()
-                                .and_then(parse_css_paint_color)
-                                .unwrap_or(PaintColor::BLACK)
-                        };
-                        let t = apply_text_transform(&t, b.style.text_transform());
-                        out.push(InlineSpan {
-                            font_weight: if ctx.bold { 700 } else { b.style.font_weight },
-                            italic: ctx.italic,
-                            font_family: b
-                                .style
-                                .font_family
-                                .clone()
-                                .or_else(|| ctx.font_family.clone()),
-                            lang: b.style.lang.clone().or_else(|| ctx.lang.clone()),
-                            href: ctx.href.clone(),
-                            superscript: ctx.superscript,
-                            subscript: ctx.subscript,
-                            underline: !is_hidden && ctx.underline,
-                            line_through: !is_hidden && ctx.line_through,
-                            ..InlineSpan::plain_paint(t, fs, ctx.bold, ctx.mono, paint)
-                        });
-                    }
-                } else {
-                    self.collect_generated_spans_with_fn(
-                        b,
-                        content,
-                        out,
-                        ctx.bold,
-                        ctx.mono,
-                        ctx.href.clone(),
-                        ctx.superscript,
-                        ctx.footnote_seq,
-                    );
-                }
-            }
-            return;
-        }
-        if let BoxKind::Text(ref t) = b.kind {
-            let is_hidden = b.style.visibility() != Visibility::Visible;
-            let default_paint = if ctx.in_pre {
-                PaintColor::rgb(30, 35, 45)
-            } else {
-                PaintColor::BLACK
-            };
-            let paint = if is_hidden {
-                PaintColor::Rgba(ColorRgba {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 0,
-                })
-            } else {
+    }
+
+    fn collect_inline_text_box(
+        &self,
+        b: &LayoutBox,
+        t: &str,
+        out: &mut Vec<InlineSpan>,
+        ctx: &InlineStyleCtx,
+    ) {
+        let is_hidden = b.style.visibility() != Visibility::Visible;
+        let default_paint = if ctx.in_pre {
+            PaintColor::rgb(30, 35, 45)
+        } else {
+            PaintColor::BLACK
+        };
+        let paint = if is_hidden {
+            PaintColor::Rgba(ColorRgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            })
+        } else {
+            b.style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or(default_paint)
+        };
+        let preserve = ctx.in_pre || matches!(b.style.white_space.as_str(), "pre" | "pre-wrap");
+        let is_pre_line = !ctx.in_pre && b.style.white_space == "pre-line";
+        let no_wrap = !preserve && !is_pre_line && (ctx.no_wrap || b.style.white_space == "nowrap");
+        let transformed = apply_text_transform(t, b.style.text_transform());
+        let text = if ctx.in_pre && transformed.contains('\t') {
+            transformed.replace('\t', "    ")
+        } else {
+            transformed
+        };
+        let font_size_pt = if ctx.in_pre {
+            b.style.font_size_pt.clamp(6.0, 24.0)
+        } else {
+            b.style.font_size_pt.clamp(6.0, 48.0)
+        };
+        let own_features = b.style.resolved_font_features();
+        let font_features = if own_features.is_empty() {
+            ctx.font_features.clone()
+        } else {
+            own_features
+        };
+        let font_variations = if b.style.font_variation_settings.is_empty() {
+            ctx.font_variations.clone()
+        } else {
+            b.style.font_variation_settings.clone()
+        };
+        let lang = b.style.lang.clone().or_else(|| ctx.lang.clone());
+        let optical_sizing = if b.style.font_optical_sizing == FontOpticalSizing::None {
+            FontOpticalSizing::None
+        } else {
+            ctx.optical_sizing
+        };
+        let resolved_weight = if b.style.font_weight != 400 {
+            b.style.font_weight
+        } else if ctx.font_weight != 400 {
+            ctx.font_weight
+        } else if ctx.bold {
+            700
+        } else {
+            400
+        };
+        let direction = if b.style.direction == Direction::Rtl {
+            Direction::Rtl
+        } else {
+            ctx.direction
+        };
+        let unicode_bidi = if b.style.unicode_bidi != UnicodeBidi::Normal {
+            b.style.unicode_bidi
+        } else {
+            ctx.unicode_bidi
+        };
+        let font_family = b
+            .style
+            .font_family
+            .clone()
+            .or_else(|| ctx.font_family.clone());
+        let inline_bg = (!is_hidden).then(|| ctx.inline_bg.clone()).flatten();
+        let inline_border = (!is_hidden).then(|| ctx.inline_border.clone()).flatten();
+        let underline = !is_hidden && ctx.underline;
+        let line_through = !is_hidden && ctx.line_through;
+
+        let overprint = b.style.overprint();
+        let processing_step = b.style.processing_step();
+        let text_shadow = (!is_hidden)
+            .then(|| {
                 b.style
-                    .color
+                    .text_shadow()
+                    .map(str::to_owned)
+                    .or_else(|| ctx.text_shadow.clone())
+            })
+            .flatten();
+        let emphasis_mark = (!is_hidden)
+            .then(|| {
+                b.style
+                    .text_emphasis
                     .as_deref()
+                    .and_then(crate::ja::parse_emphasis_mark)
+                    .or(ctx.emphasis_mark)
+            })
+            .flatten();
+        let emphasis_position = b.style.text_emphasis_position();
+        let emphasis_color = (!is_hidden)
+            .then(|| {
+                b.style
+                    .text_emphasis_color()
                     .and_then(parse_css_paint_color)
-                    .unwrap_or(default_paint)
-            };
-            let preserve = ctx.in_pre || matches!(b.style.white_space.as_str(), "pre" | "pre-wrap");
-            let is_pre_line = !ctx.in_pre && b.style.white_space == "pre-line";
-            let no_wrap =
-                !preserve && !is_pre_line && (ctx.no_wrap || b.style.white_space == "nowrap");
-            let transformed = apply_text_transform(t, b.style.text_transform());
-            let text = if ctx.in_pre && transformed.contains('\t') {
-                transformed.replace('\t', "    ")
-            } else {
-                transformed
-            };
-            let font_size_pt = if ctx.in_pre {
-                b.style.font_size_pt.clamp(6.0, 24.0)
-            } else {
-                b.style.font_size_pt.clamp(6.0, 48.0)
-            };
-            let own_features = b.style.resolved_font_features();
-            let font_features = if own_features.is_empty() {
-                ctx.font_features.clone()
-            } else {
-                own_features
-            };
-            let font_variations = if b.style.font_variation_settings.is_empty() {
-                ctx.font_variations.clone()
-            } else {
-                b.style.font_variation_settings.clone()
-            };
-            let lang = b.style.lang.clone().or_else(|| ctx.lang.clone());
-            let optical_sizing = if b.style.font_optical_sizing == FontOpticalSizing::None {
-                FontOpticalSizing::None
-            } else {
-                ctx.optical_sizing
-            };
-            let resolved_weight = if b.style.font_weight != 400 {
-                b.style.font_weight
-            } else if ctx.font_weight != 400 {
-                ctx.font_weight
-            } else if ctx.bold {
-                700
-            } else {
-                400
-            };
-            let direction = if b.style.direction == Direction::Rtl {
-                Direction::Rtl
-            } else {
-                ctx.direction
-            };
-            let unicode_bidi = if b.style.unicode_bidi != UnicodeBidi::Normal {
-                b.style.unicode_bidi
-            } else {
-                ctx.unicode_bidi
-            };
-            let font_family = b
-                .style
-                .font_family
-                .clone()
-                .or_else(|| ctx.font_family.clone());
-            let inline_bg = (!is_hidden).then(|| ctx.inline_bg.clone()).flatten();
-            let inline_border = (!is_hidden).then(|| ctx.inline_border.clone()).flatten();
-            let underline = !is_hidden && ctx.underline;
-            let line_through = !is_hidden && ctx.line_through;
+                    .or_else(|| ctx.emphasis_color.clone())
+            })
+            .flatten();
+        let underline_position = b.style.text_underline_position();
 
-            let overprint = b.style.overprint();
-            let processing_step = b.style.processing_step();
-            let text_shadow = (!is_hidden)
-                .then(|| {
-                    b.style
-                        .text_shadow()
-                        .map(str::to_owned)
-                        .or_else(|| ctx.text_shadow.clone())
-                })
-                .flatten();
-            let emphasis_mark = (!is_hidden)
-                .then(|| {
-                    b.style
-                        .text_emphasis
-                        .as_deref()
-                        .and_then(crate::ja::parse_emphasis_mark)
-                        .or(ctx.emphasis_mark)
-                })
-                .flatten();
-            let emphasis_position = b.style.text_emphasis_position();
-            let emphasis_color = (!is_hidden)
-                .then(|| {
-                    b.style
-                        .text_emphasis_color()
-                        .and_then(parse_css_paint_color)
-                        .or_else(|| ctx.emphasis_color.clone())
-                })
-                .flatten();
-            let underline_position = b.style.text_underline_position();
-
-            if is_pre_line && text.contains('\n') {
-                let mut segs = text.split('\n').peekable();
-                while let Some(seg) = segs.next() {
-                    if !seg.is_empty() {
-                        out.push(InlineSpan {
-                            font_weight: resolved_weight,
-                            italic: ctx.italic,
-                            font_family: font_family.clone(),
-                            font_features: font_features.clone(),
-                            font_variations: font_variations.clone(),
-                            optical_sizing,
-                            direction,
-                            unicode_bidi,
-                            lang: lang.clone(),
-                            href: ctx.href.clone(),
-                            preserve_whitespace: false,
-                            no_wrap: false,
-                            superscript: ctx.superscript,
-                            subscript: ctx.subscript,
-                            underline,
-                            line_through,
-                            inline_bg: inline_bg.clone(),
-                            inline_border: inline_border.clone(),
-                            letter_spacing_pt: ctx.letter_spacing_pt,
-                            word_spacing_pt: ctx.word_spacing_pt,
-                            underline_offset_pt: ctx.underline_offset_pt,
-                            decoration_thickness_pt: ctx.decoration_thickness_pt,
-                            decoration_style: ctx.decoration_style,
-                            decoration_color: ctx.decoration_color.clone(),
-                            underline_position,
-                            emphasis_mark,
-                            emphasis_position,
-                            emphasis_color: emphasis_color.clone(),
-                            overprint,
-                            processing_step: processing_step.clone(),
-                            text_shadow: text_shadow.clone(),
-                            ..InlineSpan::plain_paint(
-                                seg.to_owned(),
-                                font_size_pt,
-                                ctx.bold,
-                                ctx.mono,
-                                paint.clone(),
-                            )
-                        });
-                    }
-                    if segs.peek().is_some() {
-                        out.push(InlineSpan {
-                            preserve_whitespace: true,
-                            ..InlineSpan::plain_paint(
-                                "\n".to_owned(),
-                                font_size_pt,
-                                ctx.bold,
-                                ctx.mono,
-                                paint.clone(),
-                            )
-                        });
-                    }
+        if is_pre_line && text.contains('\n') {
+            let mut segs = text.split('\n').peekable();
+            while let Some(seg) = segs.next() {
+                if !seg.is_empty() {
+                    out.push(InlineSpan {
+                        font_weight: resolved_weight,
+                        italic: ctx.italic,
+                        font_family: font_family.clone(),
+                        font_features: font_features.clone(),
+                        font_variations: font_variations.clone(),
+                        optical_sizing,
+                        direction,
+                        unicode_bidi,
+                        lang: lang.clone(),
+                        href: ctx.href.clone(),
+                        preserve_whitespace: false,
+                        no_wrap: false,
+                        superscript: ctx.superscript,
+                        subscript: ctx.subscript,
+                        underline,
+                        line_through,
+                        inline_bg: inline_bg.clone(),
+                        inline_border: inline_border.clone(),
+                        letter_spacing_pt: ctx.letter_spacing_pt,
+                        word_spacing_pt: ctx.word_spacing_pt,
+                        underline_offset_pt: ctx.underline_offset_pt,
+                        decoration_thickness_pt: ctx.decoration_thickness_pt,
+                        decoration_style: ctx.decoration_style,
+                        decoration_color: ctx.decoration_color.clone(),
+                        underline_position,
+                        emphasis_mark,
+                        emphasis_position,
+                        emphasis_color: emphasis_color.clone(),
+                        overprint,
+                        processing_step: processing_step.clone(),
+                        text_shadow: text_shadow.clone(),
+                        ..InlineSpan::plain_paint(
+                            seg.to_owned(),
+                            font_size_pt,
+                            ctx.bold,
+                            ctx.mono,
+                            paint.clone(),
+                        )
+                    });
                 }
-                return;
+                if segs.peek().is_some() {
+                    out.push(InlineSpan {
+                        preserve_whitespace: true,
+                        ..InlineSpan::plain_paint(
+                            "\n".to_owned(),
+                            font_size_pt,
+                            ctx.bold,
+                            ctx.mono,
+                            paint.clone(),
+                        )
+                    });
+                }
             }
-
-            out.push(InlineSpan {
-                font_weight: resolved_weight,
-                italic: ctx.italic,
-                font_family,
-                font_features,
-                font_variations,
-                optical_sizing,
-                direction,
-                unicode_bidi,
-                lang,
-                href: ctx.href.clone(),
-                preserve_whitespace: preserve,
-                no_wrap,
-                superscript: ctx.superscript,
-                subscript: ctx.subscript,
-                underline,
-                line_through,
-                inline_bg,
-                inline_border,
-                letter_spacing_pt: ctx.letter_spacing_pt,
-                word_spacing_pt: ctx.word_spacing_pt,
-                underline_offset_pt: ctx.underline_offset_pt,
-                decoration_thickness_pt: ctx.decoration_thickness_pt,
-                decoration_style: ctx.decoration_style,
-                decoration_color: ctx.decoration_color.clone(),
-                underline_position,
-                emphasis_mark,
-                emphasis_position,
-                emphasis_color,
-                overprint,
-                processing_step,
-                text_shadow,
-                ..InlineSpan::plain_paint(text, font_size_pt, ctx.bold, ctx.mono, paint)
-            });
             return;
         }
 
-        let tag = b.tag.as_deref().unwrap_or("");
+        out.push(InlineSpan {
+            font_weight: resolved_weight,
+            italic: ctx.italic,
+            font_family,
+            font_features,
+            font_variations,
+            optical_sizing,
+            direction,
+            unicode_bidi,
+            lang,
+            href: ctx.href.clone(),
+            preserve_whitespace: preserve,
+            no_wrap,
+            superscript: ctx.superscript,
+            subscript: ctx.subscript,
+            underline,
+            line_through,
+            inline_bg,
+            inline_border,
+            letter_spacing_pt: ctx.letter_spacing_pt,
+            word_spacing_pt: ctx.word_spacing_pt,
+            underline_offset_pt: ctx.underline_offset_pt,
+            decoration_thickness_pt: ctx.decoration_thickness_pt,
+            decoration_style: ctx.decoration_style,
+            decoration_color: ctx.decoration_color.clone(),
+            underline_position,
+            emphasis_mark,
+            emphasis_position,
+            emphasis_color,
+            overprint,
+            processing_step,
+            text_shadow,
+            ..InlineSpan::plain_paint(text, font_size_pt, ctx.bold, ctx.mono, paint)
+        });
+    }
+
+    fn build_child_inline_style_ctx(
+        &self,
+        b: &LayoutBox,
+        tag: &str,
+        ctx: &InlineStyleCtx,
+    ) -> InlineStyleCtx {
         let next_in_pre = ctx.in_pre || tag == "pre";
         let (chip_bg, chip_border) = if !next_in_pre && tag == "code" {
             (
@@ -602,7 +570,7 @@ impl Paginator<'_> {
         let next_features = b.style.resolved_font_features();
         let next_bold =
             ctx.bold || b.style.font_weight >= 600 || matches!(tag, "strong" | "b" | "th");
-        let next_ctx = InlineStyleCtx {
+        InlineStyleCtx {
             font_weight: if b.style.font_weight != 400 {
                 b.style.font_weight
             } else if next_bold {
@@ -707,7 +675,490 @@ impl Paginator<'_> {
                 .text_emphasis_color()
                 .and_then(parse_css_paint_color)
                 .or_else(|| ctx.emphasis_color.clone()),
-        };
+        }
+    }
+
+    fn collect_inline_warichu_box(
+        &self,
+        box_id: BoxId,
+        b: &LayoutBox,
+        out: &mut Vec<InlineSpan>,
+        next_ctx: &InlineStyleCtx,
+    ) {
+        let text = collect_plain_text(self.tree, box_id);
+        if !text.is_empty() {
+            let paint = b
+                .style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or(PaintColor::BLACK);
+            let is_hidden = b.style.visibility() == Visibility::Hidden;
+            let paint = if is_hidden {
+                PaintColor::Rgba(ColorRgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                })
+            } else {
+                paint
+            };
+            let add_brackets =
+                b.style.warichu_brackets() && !text.starts_with('（') && !text.starts_with('(');
+            let w_fs = b.style.font_size_pt.clamp(6.0, 36.0);
+            if add_brackets {
+                out.push(InlineSpan {
+                    font_weight: next_ctx.font_weight,
+                    italic: next_ctx.italic,
+                    font_family: next_ctx.font_family.clone(),
+                    lang: next_ctx.lang.clone(),
+                    overprint: b.style.overprint(),
+                    processing_step: b.style.processing_step(),
+                    ..InlineSpan::plain_paint(
+                        "（".to_owned(),
+                        w_fs,
+                        next_ctx.bold,
+                        next_ctx.mono,
+                        paint.clone(),
+                    )
+                });
+            }
+            out.push(InlineSpan {
+                font_weight: next_ctx.font_weight,
+                italic: next_ctx.italic,
+                font_family: next_ctx.font_family.clone(),
+                font_features: next_ctx.font_features.clone(),
+                font_variations: next_ctx.font_variations.clone(),
+                optical_sizing: next_ctx.optical_sizing,
+                direction: next_ctx.direction,
+                unicode_bidi: next_ctx.unicode_bidi,
+                lang: next_ctx.lang.clone(),
+                href: next_ctx.href.clone(),
+                underline: !is_hidden && next_ctx.underline,
+                line_through: !is_hidden && next_ctx.line_through,
+                inline_bg: (!is_hidden).then(|| next_ctx.inline_bg.clone()).flatten(),
+                inline_border: (!is_hidden)
+                    .then(|| next_ctx.inline_border.clone())
+                    .flatten(),
+                underline_offset_pt: next_ctx.underline_offset_pt,
+                decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                decoration_style: next_ctx.decoration_style,
+                decoration_color: next_ctx.decoration_color.clone(),
+                underline_position: next_ctx.underline_position,
+                overprint: b.style.overprint(),
+                processing_step: b.style.processing_step(),
+                inline_warichu: Some(InlineWarichu { text: text.clone() }),
+                ..InlineSpan::plain_paint(text, w_fs, next_ctx.bold, next_ctx.mono, paint.clone())
+            });
+            if add_brackets {
+                out.push(InlineSpan {
+                    font_weight: next_ctx.font_weight,
+                    italic: next_ctx.italic,
+                    font_family: next_ctx.font_family.clone(),
+                    lang: next_ctx.lang.clone(),
+                    overprint: b.style.overprint(),
+                    processing_step: b.style.processing_step(),
+                    ..InlineSpan::plain_paint(
+                        "）".to_owned(),
+                        w_fs,
+                        next_ctx.bold,
+                        next_ctx.mono,
+                        paint,
+                    )
+                });
+            }
+        }
+    }
+
+    fn collect_inline_ruby_box(
+        &self,
+        b: &LayoutBox,
+        out: &mut Vec<InlineSpan>,
+        next_ctx: &InlineStyleCtx,
+    ) {
+        let base_paint = b
+            .style
+            .color
+            .as_deref()
+            .and_then(parse_css_paint_color)
+            .unwrap_or(PaintColor::BLACK);
+
+        // Support both interleaved (`rb rt rb rt`) and grouped (`rb rb rt rt`) structures.
+        let mut bases: Vec<String> = Vec::new();
+        let mut rts: Vec<(String, PaintColor)> = Vec::new();
+        let mut rtcs: Vec<(String, PaintColor, crate::style::RubyPosition)> = Vec::new();
+        let mut pairs: Vec<(String, Option<(String, PaintColor)>)> = Vec::new();
+        let mut saw_rt_after_base = false;
+
+        let flush_pairs =
+            |bases: &mut Vec<String>,
+             rts: &mut Vec<(String, PaintColor)>,
+             pairs: &mut Vec<(String, Option<(String, PaintColor)>)>| {
+                if bases.is_empty() {
+                    if !rts.is_empty() {
+                        let joined_rt: String = rts.iter().map(|(t, _)| t.as_str()).collect();
+                        let rt_paint = rts[0].1.clone();
+                        rts.clear();
+                        pairs.push((String::new(), Some((joined_rt, rt_paint))));
+                    }
+                    return;
+                }
+                if bases.len() == rts.len() {
+                    for (bt, rt) in bases.drain(..).zip(rts.drain(..)) {
+                        pairs.push((bt, Some(rt)));
+                    }
+                } else if rts.is_empty() {
+                    for bt in bases.drain(..) {
+                        pairs.push((bt, None));
+                    }
+                } else {
+                    let joined_base: String = bases.drain(..).collect();
+                    let joined_rt: String = rts.iter().map(|(t, _)| t.as_str()).collect();
+                    let rt_paint = rts[0].1.clone();
+                    rts.clear();
+                    pairs.push((joined_base, Some((joined_rt, rt_paint))));
+                }
+            };
+
+        for &cid in &b.children {
+            let child = self.tree.get(cid);
+            match child.kind {
+                BoxKind::RubyText => {
+                    let txt = collect_plain_text(self.tree, cid);
+                    let rt_paint = child
+                        .style
+                        .color
+                        .as_deref()
+                        .and_then(parse_css_paint_color)
+                        .unwrap_or_else(|| base_paint.clone());
+                    rts.push((txt, rt_paint));
+                    if !bases.is_empty() {
+                        saw_rt_after_base = true;
+                    }
+                }
+                BoxKind::RubyTextContainer => {
+                    let txt = collect_plain_text(self.tree, cid);
+                    if !txt.trim().is_empty() {
+                        let rtc_paint = child
+                            .style
+                            .color
+                            .as_deref()
+                            .and_then(parse_css_paint_color)
+                            .unwrap_or_else(|| base_paint.clone());
+                        rtcs.push((txt, rtc_paint, child.style.ruby_position));
+                    }
+                }
+                _ => {
+                    if saw_rt_after_base {
+                        flush_pairs(&mut bases, &mut rts, &mut pairs);
+                        saw_rt_after_base = false;
+                    }
+                    let txt = collect_plain_text(self.tree, cid);
+                    if !txt.is_empty() {
+                        bases.push(txt);
+                    }
+                }
+            }
+        }
+        flush_pairs(&mut bases, &mut rts, &mut pairs);
+
+        // If `<rtc>` containers are present, pair them with the collected base/ruby group:
+        // - With existing `<rt>` (or 2 `<rtc>`s), emit a dual-sided ruby (`inline_ruby` + `secondary_ruby`).
+        // - With a single `<rtc>` and no `<rt>`, treat that `<rtc>` as the primary ruby annotation.
+        if !rtcs.is_empty() {
+            let full_base: String = pairs.iter().map(|(bt, _)| bt.as_str()).collect();
+            let existing_rt: Option<(String, PaintColor)> = {
+                let mut text = String::new();
+                let mut paint: Option<PaintColor> = None;
+                for (_, rt) in &pairs {
+                    if let Some((t, p)) = rt {
+                        text.push_str(t);
+                        if paint.is_none() {
+                            paint = Some(p.clone());
+                        }
+                    }
+                }
+                paint.filter(|_| !text.is_empty()).map(|p| (text, p))
+            };
+            let (primary, secondary) = if let Some((pt, pp)) = existing_rt {
+                let (st, sp, spos) = rtcs.remove(0);
+                let sec_pos = if spos == b.style.ruby_position {
+                    match b.style.ruby_position {
+                        crate::style::RubyPosition::Over => crate::style::RubyPosition::Under,
+                        crate::style::RubyPosition::Under => crate::style::RubyPosition::Over,
+                    }
+                } else {
+                    spos
+                };
+                (
+                    InlineRuby {
+                        base_text: full_base.clone(),
+                        ruby_text: pt,
+                        position: b.style.ruby_position,
+                        align: b.style.ruby_align,
+                        ruby_color: pp.to_rgba_fallback(),
+                        ruby_paint: Some(pp),
+                    },
+                    Some(InlineRuby {
+                        base_text: full_base.clone(),
+                        ruby_text: st,
+                        position: sec_pos,
+                        align: b.style.ruby_align,
+                        ruby_color: sp.to_rgba_fallback(),
+                        ruby_paint: Some(sp),
+                    }),
+                )
+            } else {
+                let (pt, pp, ppos) = rtcs.remove(0);
+                let sec = if !rtcs.is_empty() {
+                    let (st, sp, spos) = rtcs.remove(0);
+                    let sec_pos = if spos == ppos {
+                        match ppos {
+                            crate::style::RubyPosition::Over => crate::style::RubyPosition::Under,
+                            crate::style::RubyPosition::Under => crate::style::RubyPosition::Over,
+                        }
+                    } else {
+                        spos
+                    };
+                    Some(InlineRuby {
+                        base_text: full_base.clone(),
+                        ruby_text: st,
+                        position: sec_pos,
+                        align: b.style.ruby_align,
+                        ruby_color: sp.to_rgba_fallback(),
+                        ruby_paint: Some(sp),
+                    })
+                } else {
+                    None
+                };
+                (
+                    InlineRuby {
+                        base_text: full_base.clone(),
+                        ruby_text: pt,
+                        position: ppos,
+                        align: b.style.ruby_align,
+                        ruby_color: pp.to_rgba_fallback(),
+                        ruby_paint: Some(pp),
+                    },
+                    sec,
+                )
+            };
+            if !full_base.is_empty() {
+                out.push(InlineSpan {
+                    italic: next_ctx.italic,
+                    font_family: next_ctx.font_family.clone(),
+                    font_features: next_ctx.font_features.clone(),
+                    font_variations: next_ctx.font_variations.clone(),
+                    lang: next_ctx.lang.clone(),
+                    href: next_ctx.href.clone(),
+                    superscript: next_ctx.superscript,
+                    subscript: next_ctx.subscript,
+                    underline: next_ctx.underline,
+                    line_through: next_ctx.line_through,
+                    inline_bg: next_ctx.inline_bg.clone(),
+                    inline_border: next_ctx.inline_border.clone(),
+                    letter_spacing_pt: next_ctx.letter_spacing_pt,
+                    underline_offset_pt: next_ctx.underline_offset_pt,
+                    decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                    decoration_style: next_ctx.decoration_style,
+                    decoration_color: next_ctx.decoration_color.clone(),
+                    underline_position: next_ctx.underline_position,
+                    emphasis_mark: next_ctx.emphasis_mark,
+                    emphasis_position: next_ctx.emphasis_position,
+                    emphasis_color: next_ctx.emphasis_color.clone(),
+                    ruby_overhang: b.style.ruby_overhang(),
+                    inline_ruby: Some(primary),
+                    secondary_ruby: secondary,
+                    ..InlineSpan::plain_paint(
+                        full_base,
+                        b.style.font_size_pt,
+                        next_ctx.bold,
+                        next_ctx.mono,
+                        base_paint.clone(),
+                    )
+                });
+            }
+            return;
+        }
+
+        // CSS Ruby `ruby-merge` (JLREQ §3.3.5):
+        // - `separate`: keep 1-to-1 mono-ruby pairs separate
+        // - `collapse`: merge all pairs into a single group-ruby
+        // - `auto` (jukugo-ruby): merge into group-ruby when any pair's ruby overflows its base
+        let ruby_merge = b.style.ruby_merge();
+        if pairs.len() > 1
+            && pairs.iter().all(|(_, rt)| rt.is_some())
+            && (ruby_merge == crate::style::RubyMerge::Collapse
+                || (ruby_merge == crate::style::RubyMerge::Auto
+                    && pairs.iter().any(|(bt, rt)| {
+                        let b_chars = bt.chars().count().max(1);
+                        let r_chars = rt.as_ref().map_or(0, |(t, _)| t.chars().count());
+                        r_chars > b_chars * 2
+                    })))
+        {
+            let joined_base: String = pairs.iter().map(|(bt, _)| bt.as_str()).collect();
+            let joined_rt: String = pairs
+                .iter()
+                .filter_map(|(_, rt)| rt.as_ref().map(|(t, _)| t.as_str()))
+                .collect();
+            let rt_paint = pairs
+                .iter()
+                .find_map(|(_, rt)| rt.as_ref().map(|(_, p)| p.clone()))
+                .unwrap_or_else(|| base_paint.clone());
+            pairs = vec![(joined_base, Some((joined_rt, rt_paint)))];
+        }
+
+        for (base_text, rt_opt) in pairs {
+            let rt_opt = rt_opt.filter(|(t, _)| !t.is_empty());
+            if base_text.is_empty() && rt_opt.is_none() {
+                continue;
+            }
+            if let Some((ruby_text, rt_paint)) = rt_opt {
+                let ruby_color = rt_paint.to_rgba_fallback();
+                out.push(InlineSpan {
+                    italic: next_ctx.italic,
+                    font_family: next_ctx.font_family.clone(),
+                    font_features: next_ctx.font_features.clone(),
+                    font_variations: next_ctx.font_variations.clone(),
+                    lang: next_ctx.lang.clone(),
+                    href: next_ctx.href.clone(),
+                    superscript: next_ctx.superscript,
+                    subscript: next_ctx.subscript,
+                    underline: next_ctx.underline,
+                    line_through: next_ctx.line_through,
+                    inline_bg: next_ctx.inline_bg.clone(),
+                    inline_border: next_ctx.inline_border.clone(),
+                    letter_spacing_pt: next_ctx.letter_spacing_pt,
+                    underline_offset_pt: next_ctx.underline_offset_pt,
+                    decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                    decoration_style: next_ctx.decoration_style,
+                    decoration_color: next_ctx.decoration_color.clone(),
+                    underline_position: next_ctx.underline_position,
+                    emphasis_mark: next_ctx.emphasis_mark,
+                    emphasis_position: next_ctx.emphasis_position,
+                    emphasis_color: next_ctx.emphasis_color.clone(),
+                    ruby_overhang: b.style.ruby_overhang(),
+                    inline_ruby: Some(InlineRuby {
+                        base_text: base_text.clone(),
+                        ruby_text,
+                        position: b.style.ruby_position,
+                        align: b.style.ruby_align,
+                        ruby_color,
+                        ruby_paint: Some(rt_paint),
+                    }),
+                    ..InlineSpan::plain_paint(
+                        base_text,
+                        b.style.font_size_pt,
+                        next_ctx.bold,
+                        next_ctx.mono,
+                        base_paint.clone(),
+                    )
+                });
+            } else {
+                out.push(InlineSpan {
+                    italic: next_ctx.italic,
+                    font_family: next_ctx.font_family.clone(),
+                    font_features: next_ctx.font_features.clone(),
+                    font_variations: next_ctx.font_variations.clone(),
+                    lang: next_ctx.lang.clone(),
+                    href: next_ctx.href.clone(),
+                    superscript: next_ctx.superscript,
+                    subscript: next_ctx.subscript,
+                    underline: next_ctx.underline,
+                    line_through: next_ctx.line_through,
+                    inline_bg: next_ctx.inline_bg.clone(),
+                    inline_border: next_ctx.inline_border.clone(),
+                    letter_spacing_pt: next_ctx.letter_spacing_pt,
+                    underline_offset_pt: next_ctx.underline_offset_pt,
+                    decoration_thickness_pt: next_ctx.decoration_thickness_pt,
+                    decoration_style: next_ctx.decoration_style,
+                    decoration_color: next_ctx.decoration_color.clone(),
+                    underline_position: next_ctx.underline_position,
+                    emphasis_mark: next_ctx.emphasis_mark,
+                    emphasis_position: next_ctx.emphasis_position,
+                    emphasis_color: next_ctx.emphasis_color.clone(),
+                    ..InlineSpan::plain_paint(
+                        base_text,
+                        b.style.font_size_pt,
+                        next_ctx.bold,
+                        next_ctx.mono,
+                        base_paint.clone(),
+                    )
+                });
+            }
+        }
+    }
+
+    fn collect_inline_spans_styled_inner(
+        &mut self,
+        box_id: BoxId,
+        out: &mut Vec<InlineSpan>,
+        ctx: &InlineStyleCtx,
+    ) {
+        let tree = self.tree;
+        let b = tree.get(box_id);
+        if b.html_id.is_some() {
+            self.record_anchor(b);
+        }
+        self.record_index_marker(b);
+        if matches!(b.kind, BoxKind::Footnote | BoxKind::Sidenote) {
+            let stream = b.style.footnote_stream.as_deref();
+            let seq = self.next_footnote_seq(stream);
+            let call_text = self
+                .find_footnote_pseudo_text(b, PseudoElement::FootnoteCall, seq)
+                .unwrap_or_else(|| self.default_footnote_call_label(stream, seq));
+            out.push(InlineSpan {
+                font_features: b.style.resolved_font_features(),
+                superscript: true,
+                footnote_call: Some((seq, box_id)),
+                ..InlineSpan::plain(
+                    call_text,
+                    (b.style.font_size_pt * 0.72).max(6.5),
+                    false,
+                    false,
+                    ColorRgba::rgb(60, 60, 120),
+                )
+            });
+            return;
+        }
+        if matches!(b.kind, BoxKind::LineBreak) {
+            out.push(InlineSpan {
+                italic: ctx.italic,
+                font_family: ctx.font_family.clone(),
+                href: ctx.href.clone(),
+                preserve_whitespace: true,
+                superscript: ctx.superscript,
+                subscript: ctx.subscript,
+                ..InlineSpan::plain(
+                    "\n".to_owned(),
+                    b.style.font_size_pt,
+                    ctx.bold,
+                    ctx.mono,
+                    ColorRgba::BLACK,
+                )
+            });
+            return;
+        }
+        if let BoxKind::Replaced(ReplacedKind::MathMl { ref xml }) = b.kind {
+            self.collect_inline_mathml_box(b, xml, out, ctx);
+            return;
+        }
+        if let BoxKind::Generated {
+            pseudo,
+            ref content,
+        } = b.kind
+        {
+            self.collect_inline_generated_box(b, pseudo, content, out, ctx);
+            return;
+        }
+        if let BoxKind::Text(ref t) = b.kind {
+            self.collect_inline_text_box(b, t, out, ctx);
+            return;
+        }
+
+        let tag = b.tag.as_deref().unwrap_or("");
+        let next_ctx = self.build_child_inline_style_ctx(b, tag, ctx);
 
         if tag == "span"
             && b.dom_node.is_some_and(|id| {
@@ -716,415 +1167,11 @@ impl Paginator<'_> {
             })
             && is_horizontal_warichu_subtree(self.tree, box_id)
         {
-            let text = collect_plain_text(self.tree, box_id);
-            if !text.is_empty() {
-                let paint = b
-                    .style
-                    .color
-                    .as_deref()
-                    .and_then(parse_css_paint_color)
-                    .unwrap_or(PaintColor::BLACK);
-                let is_hidden = b.style.visibility() == Visibility::Hidden;
-                let paint = if is_hidden {
-                    PaintColor::Rgba(ColorRgba {
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                        a: 0,
-                    })
-                } else {
-                    paint
-                };
-                let add_brackets =
-                    b.style.warichu_brackets() && !text.starts_with('（') && !text.starts_with('(');
-                let w_fs = b.style.font_size_pt.clamp(6.0, 36.0);
-                if add_brackets {
-                    out.push(InlineSpan {
-                        font_weight: next_ctx.font_weight,
-                        italic: next_ctx.italic,
-                        font_family: next_ctx.font_family.clone(),
-                        lang: next_ctx.lang.clone(),
-                        overprint: b.style.overprint(),
-                        processing_step: b.style.processing_step(),
-                        ..InlineSpan::plain_paint(
-                            "（".to_owned(),
-                            w_fs,
-                            next_ctx.bold,
-                            next_ctx.mono,
-                            paint.clone(),
-                        )
-                    });
-                }
-                out.push(InlineSpan {
-                    font_weight: next_ctx.font_weight,
-                    italic: next_ctx.italic,
-                    font_family: next_ctx.font_family.clone(),
-                    font_features: next_ctx.font_features.clone(),
-                    font_variations: next_ctx.font_variations.clone(),
-                    optical_sizing: next_ctx.optical_sizing,
-                    direction: next_ctx.direction,
-                    unicode_bidi: next_ctx.unicode_bidi,
-                    lang: next_ctx.lang.clone(),
-                    href: next_ctx.href.clone(),
-                    underline: !is_hidden && next_ctx.underline,
-                    line_through: !is_hidden && next_ctx.line_through,
-                    inline_bg: (!is_hidden).then(|| next_ctx.inline_bg.clone()).flatten(),
-                    inline_border: (!is_hidden)
-                        .then(|| next_ctx.inline_border.clone())
-                        .flatten(),
-                    underline_offset_pt: next_ctx.underline_offset_pt,
-                    decoration_thickness_pt: next_ctx.decoration_thickness_pt,
-                    decoration_style: next_ctx.decoration_style,
-                    decoration_color: next_ctx.decoration_color.clone(),
-                    underline_position: next_ctx.underline_position,
-                    overprint: b.style.overprint(),
-                    processing_step: b.style.processing_step(),
-                    inline_warichu: Some(InlineWarichu { text: text.clone() }),
-                    ..InlineSpan::plain_paint(
-                        text,
-                        w_fs,
-                        next_ctx.bold,
-                        next_ctx.mono,
-                        paint.clone(),
-                    )
-                });
-                if add_brackets {
-                    out.push(InlineSpan {
-                        font_weight: next_ctx.font_weight,
-                        italic: next_ctx.italic,
-                        font_family: next_ctx.font_family.clone(),
-                        lang: next_ctx.lang.clone(),
-                        overprint: b.style.overprint(),
-                        processing_step: b.style.processing_step(),
-                        ..InlineSpan::plain_paint(
-                            "）".to_owned(),
-                            w_fs,
-                            next_ctx.bold,
-                            next_ctx.mono,
-                            paint,
-                        )
-                    });
-                }
-            }
+            self.collect_inline_warichu_box(box_id, b, out, &next_ctx);
             return;
         }
-
         if matches!(b.kind, BoxKind::Ruby) {
-            let base_paint = b
-                .style
-                .color
-                .as_deref()
-                .and_then(parse_css_paint_color)
-                .unwrap_or(PaintColor::BLACK);
-
-            // Support both interleaved (`rb rt rb rt`) and grouped (`rb rb rt rt`) structures.
-            let mut bases: Vec<String> = Vec::new();
-            let mut rts: Vec<(String, PaintColor)> = Vec::new();
-            let mut rtcs: Vec<(String, PaintColor, crate::style::RubyPosition)> = Vec::new();
-            let mut pairs: Vec<(String, Option<(String, PaintColor)>)> = Vec::new();
-            let mut saw_rt_after_base = false;
-
-            let flush_pairs =
-                |bases: &mut Vec<String>,
-                 rts: &mut Vec<(String, PaintColor)>,
-                 pairs: &mut Vec<(String, Option<(String, PaintColor)>)>| {
-                    if bases.is_empty() {
-                        if !rts.is_empty() {
-                            let joined_rt: String = rts.iter().map(|(t, _)| t.as_str()).collect();
-                            let rt_paint = rts[0].1.clone();
-                            rts.clear();
-                            pairs.push((String::new(), Some((joined_rt, rt_paint))));
-                        }
-                        return;
-                    }
-                    if bases.len() == rts.len() {
-                        for (bt, rt) in bases.drain(..).zip(rts.drain(..)) {
-                            pairs.push((bt, Some(rt)));
-                        }
-                    } else if rts.is_empty() {
-                        for bt in bases.drain(..) {
-                            pairs.push((bt, None));
-                        }
-                    } else {
-                        let joined_base: String = bases.drain(..).collect();
-                        let joined_rt: String = rts.iter().map(|(t, _)| t.as_str()).collect();
-                        let rt_paint = rts[0].1.clone();
-                        rts.clear();
-                        pairs.push((joined_base, Some((joined_rt, rt_paint))));
-                    }
-                };
-
-            for &cid in &b.children {
-                let child = self.tree.get(cid);
-                match child.kind {
-                    BoxKind::RubyText => {
-                        let txt = collect_plain_text(self.tree, cid);
-                        let rt_paint = child
-                            .style
-                            .color
-                            .as_deref()
-                            .and_then(parse_css_paint_color)
-                            .unwrap_or_else(|| base_paint.clone());
-                        rts.push((txt, rt_paint));
-                        if !bases.is_empty() {
-                            saw_rt_after_base = true;
-                        }
-                    }
-                    BoxKind::RubyTextContainer => {
-                        let txt = collect_plain_text(self.tree, cid);
-                        if !txt.trim().is_empty() {
-                            let rtc_paint = child
-                                .style
-                                .color
-                                .as_deref()
-                                .and_then(parse_css_paint_color)
-                                .unwrap_or_else(|| base_paint.clone());
-                            rtcs.push((txt, rtc_paint, child.style.ruby_position));
-                        }
-                    }
-                    _ => {
-                        if saw_rt_after_base {
-                            flush_pairs(&mut bases, &mut rts, &mut pairs);
-                            saw_rt_after_base = false;
-                        }
-                        let txt = collect_plain_text(self.tree, cid);
-                        if !txt.is_empty() {
-                            bases.push(txt);
-                        }
-                    }
-                }
-            }
-            flush_pairs(&mut bases, &mut rts, &mut pairs);
-
-            // If `<rtc>` containers are present, pair them with the collected base/ruby group:
-            // - With existing `<rt>` (or 2 `<rtc>`s), emit a dual-sided ruby (`inline_ruby` + `secondary_ruby`).
-            // - With a single `<rtc>` and no `<rt>`, treat that `<rtc>` as the primary ruby annotation.
-            if !rtcs.is_empty() {
-                let full_base: String = pairs.iter().map(|(bt, _)| bt.as_str()).collect();
-                let existing_rt: Option<(String, PaintColor)> = {
-                    let mut text = String::new();
-                    let mut paint: Option<PaintColor> = None;
-                    for (_, rt) in &pairs {
-                        if let Some((t, p)) = rt {
-                            text.push_str(t);
-                            if paint.is_none() {
-                                paint = Some(p.clone());
-                            }
-                        }
-                    }
-                    paint.filter(|_| !text.is_empty()).map(|p| (text, p))
-                };
-                let (primary, secondary) = if let Some((pt, pp)) = existing_rt {
-                    let (st, sp, spos) = rtcs.remove(0);
-                    let sec_pos = if spos == b.style.ruby_position {
-                        match b.style.ruby_position {
-                            crate::style::RubyPosition::Over => crate::style::RubyPosition::Under,
-                            crate::style::RubyPosition::Under => crate::style::RubyPosition::Over,
-                        }
-                    } else {
-                        spos
-                    };
-                    (
-                        InlineRuby {
-                            base_text: full_base.clone(),
-                            ruby_text: pt,
-                            position: b.style.ruby_position,
-                            align: b.style.ruby_align,
-                            ruby_color: pp.to_rgba_fallback(),
-                            ruby_paint: Some(pp),
-                        },
-                        Some(InlineRuby {
-                            base_text: full_base.clone(),
-                            ruby_text: st,
-                            position: sec_pos,
-                            align: b.style.ruby_align,
-                            ruby_color: sp.to_rgba_fallback(),
-                            ruby_paint: Some(sp),
-                        }),
-                    )
-                } else {
-                    let (pt, pp, ppos) = rtcs.remove(0);
-                    let sec = if !rtcs.is_empty() {
-                        let (st, sp, spos) = rtcs.remove(0);
-                        let sec_pos = if spos == ppos {
-                            match ppos {
-                                crate::style::RubyPosition::Over => {
-                                    crate::style::RubyPosition::Under
-                                }
-                                crate::style::RubyPosition::Under => {
-                                    crate::style::RubyPosition::Over
-                                }
-                            }
-                        } else {
-                            spos
-                        };
-                        Some(InlineRuby {
-                            base_text: full_base.clone(),
-                            ruby_text: st,
-                            position: sec_pos,
-                            align: b.style.ruby_align,
-                            ruby_color: sp.to_rgba_fallback(),
-                            ruby_paint: Some(sp),
-                        })
-                    } else {
-                        None
-                    };
-                    (
-                        InlineRuby {
-                            base_text: full_base.clone(),
-                            ruby_text: pt,
-                            position: ppos,
-                            align: b.style.ruby_align,
-                            ruby_color: pp.to_rgba_fallback(),
-                            ruby_paint: Some(pp),
-                        },
-                        sec,
-                    )
-                };
-                if !full_base.is_empty() {
-                    out.push(InlineSpan {
-                        italic: next_ctx.italic,
-                        font_family: next_ctx.font_family.clone(),
-                        font_features: next_ctx.font_features.clone(),
-                        font_variations: next_ctx.font_variations.clone(),
-                        lang: next_ctx.lang.clone(),
-                        href: next_ctx.href.clone(),
-                        superscript: next_ctx.superscript,
-                        subscript: next_ctx.subscript,
-                        underline: next_ctx.underline,
-                        line_through: next_ctx.line_through,
-                        inline_bg: next_ctx.inline_bg.clone(),
-                        inline_border: next_ctx.inline_border.clone(),
-                        letter_spacing_pt: next_ctx.letter_spacing_pt,
-                        underline_offset_pt: next_ctx.underline_offset_pt,
-                        decoration_thickness_pt: next_ctx.decoration_thickness_pt,
-                        decoration_style: next_ctx.decoration_style,
-                        decoration_color: next_ctx.decoration_color.clone(),
-                        underline_position: next_ctx.underline_position,
-                        emphasis_mark: next_ctx.emphasis_mark,
-                        emphasis_position: next_ctx.emphasis_position,
-                        emphasis_color: next_ctx.emphasis_color.clone(),
-                        ruby_overhang: b.style.ruby_overhang(),
-                        inline_ruby: Some(primary),
-                        secondary_ruby: secondary,
-                        ..InlineSpan::plain_paint(
-                            full_base,
-                            b.style.font_size_pt,
-                            next_ctx.bold,
-                            next_ctx.mono,
-                            base_paint.clone(),
-                        )
-                    });
-                }
-                return;
-            }
-
-            // CSS Ruby `ruby-merge` (JLREQ §3.3.5):
-            // - `separate`: keep 1-to-1 mono-ruby pairs separate
-            // - `collapse`: merge all pairs into a single group-ruby
-            // - `auto` (jukugo-ruby): merge into group-ruby when any pair's ruby overflows its base
-            let ruby_merge = b.style.ruby_merge();
-            if pairs.len() > 1
-                && pairs.iter().all(|(_, rt)| rt.is_some())
-                && (ruby_merge == crate::style::RubyMerge::Collapse
-                    || (ruby_merge == crate::style::RubyMerge::Auto
-                        && pairs.iter().any(|(bt, rt)| {
-                            let b_chars = bt.chars().count().max(1);
-                            let r_chars = rt.as_ref().map_or(0, |(t, _)| t.chars().count());
-                            r_chars > b_chars * 2
-                        })))
-            {
-                let joined_base: String = pairs.iter().map(|(bt, _)| bt.as_str()).collect();
-                let joined_rt: String = pairs
-                    .iter()
-                    .filter_map(|(_, rt)| rt.as_ref().map(|(t, _)| t.as_str()))
-                    .collect();
-                let rt_paint = pairs
-                    .iter()
-                    .find_map(|(_, rt)| rt.as_ref().map(|(_, p)| p.clone()))
-                    .unwrap_or_else(|| base_paint.clone());
-                pairs = vec![(joined_base, Some((joined_rt, rt_paint)))];
-            }
-
-            for (base_text, rt_opt) in pairs {
-                let rt_opt = rt_opt.filter(|(t, _)| !t.is_empty());
-                if base_text.is_empty() && rt_opt.is_none() {
-                    continue;
-                }
-                if let Some((ruby_text, rt_paint)) = rt_opt {
-                    let ruby_color = rt_paint.to_rgba_fallback();
-                    out.push(InlineSpan {
-                        italic: next_ctx.italic,
-                        font_family: next_ctx.font_family.clone(),
-                        font_features: next_ctx.font_features.clone(),
-                        font_variations: next_ctx.font_variations.clone(),
-                        lang: next_ctx.lang.clone(),
-                        href: next_ctx.href.clone(),
-                        superscript: next_ctx.superscript,
-                        subscript: next_ctx.subscript,
-                        underline: next_ctx.underline,
-                        line_through: next_ctx.line_through,
-                        inline_bg: next_ctx.inline_bg.clone(),
-                        inline_border: next_ctx.inline_border.clone(),
-                        letter_spacing_pt: next_ctx.letter_spacing_pt,
-                        underline_offset_pt: next_ctx.underline_offset_pt,
-                        decoration_thickness_pt: next_ctx.decoration_thickness_pt,
-                        decoration_style: next_ctx.decoration_style,
-                        decoration_color: next_ctx.decoration_color.clone(),
-                        underline_position: next_ctx.underline_position,
-                        emphasis_mark: next_ctx.emphasis_mark,
-                        emphasis_position: next_ctx.emphasis_position,
-                        emphasis_color: next_ctx.emphasis_color.clone(),
-                        ruby_overhang: b.style.ruby_overhang(),
-                        inline_ruby: Some(InlineRuby {
-                            base_text: base_text.clone(),
-                            ruby_text,
-                            position: b.style.ruby_position,
-                            align: b.style.ruby_align,
-                            ruby_color,
-                            ruby_paint: Some(rt_paint),
-                        }),
-                        ..InlineSpan::plain_paint(
-                            base_text,
-                            b.style.font_size_pt,
-                            next_ctx.bold,
-                            next_ctx.mono,
-                            base_paint.clone(),
-                        )
-                    });
-                } else {
-                    out.push(InlineSpan {
-                        italic: next_ctx.italic,
-                        font_family: next_ctx.font_family.clone(),
-                        font_features: next_ctx.font_features.clone(),
-                        font_variations: next_ctx.font_variations.clone(),
-                        lang: next_ctx.lang.clone(),
-                        href: next_ctx.href.clone(),
-                        superscript: next_ctx.superscript,
-                        subscript: next_ctx.subscript,
-                        underline: next_ctx.underline,
-                        line_through: next_ctx.line_through,
-                        inline_bg: next_ctx.inline_bg.clone(),
-                        inline_border: next_ctx.inline_border.clone(),
-                        letter_spacing_pt: next_ctx.letter_spacing_pt,
-                        underline_offset_pt: next_ctx.underline_offset_pt,
-                        decoration_thickness_pt: next_ctx.decoration_thickness_pt,
-                        decoration_style: next_ctx.decoration_style,
-                        decoration_color: next_ctx.decoration_color.clone(),
-                        underline_position: next_ctx.underline_position,
-                        emphasis_mark: next_ctx.emphasis_mark,
-                        emphasis_position: next_ctx.emphasis_position,
-                        emphasis_color: next_ctx.emphasis_color.clone(),
-                        ..InlineSpan::plain_paint(
-                            base_text,
-                            b.style.font_size_pt,
-                            next_ctx.bold,
-                            next_ctx.mono,
-                            base_paint.clone(),
-                        )
-                    });
-                }
-            }
+            self.collect_inline_ruby_box(b, out, &next_ctx);
             return;
         }
         for &cid in &b.children {
