@@ -298,53 +298,266 @@ fn parse_spot_color(inner: &str) -> Option<PaintColor> {
     })
 }
 
+/// 64-bit floating-point sRGBA `[r, g, b, a]` where `r, g, b` are in `0.0..=255.0` and `a` is
+/// in `0.0..=1.0`. Shared with `svg_compat::css_vars` for lossless CSS Color 5 interpolation.
+pub(crate) type RgbaF64 = [f64; 4];
+
+fn rgba_f64_to_u8(rgba: RgbaF64) -> ColorRgba {
+    ColorRgba {
+        r: rgba[0].round().clamp(0.0, 255.0) as u8,
+        g: rgba[1].round().clamp(0.0, 255.0) as u8,
+        b: rgba[2].round().clamp(0.0, 255.0) as u8,
+        a: (rgba[3].clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8,
+    }
+}
+
+/// Parse `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` (without leading `#`) into [`RgbaF64`].
+pub(crate) fn parse_hex_rgba_f64(hex: &str) -> Option<RgbaF64> {
+    let b = hex.as_bytes();
+    let hex_digit = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let pair = |hi: u8, lo: u8| Some((hex_digit(hi)? << 4) | hex_digit(lo)?);
+    match b.len() {
+        3 => Some([
+            f64::from(pair(b[0], b[0])?),
+            f64::from(pair(b[1], b[1])?),
+            f64::from(pair(b[2], b[2])?),
+            1.0,
+        ]),
+        4 => Some([
+            f64::from(pair(b[0], b[0])?),
+            f64::from(pair(b[1], b[1])?),
+            f64::from(pair(b[2], b[2])?),
+            f64::from(pair(b[3], b[3])?) / 255.0,
+        ]),
+        6 => Some([
+            f64::from(pair(b[0], b[1])?),
+            f64::from(pair(b[2], b[3])?),
+            f64::from(pair(b[4], b[5])?),
+            1.0,
+        ]),
+        8 => Some([
+            f64::from(pair(b[0], b[1])?),
+            f64::from(pair(b[2], b[3])?),
+            f64::from(pair(b[4], b[5])?),
+            f64::from(pair(b[6], b[7])?) / 255.0,
+        ]),
+        _ => None,
+    }
+}
+
+fn split_top_level_slash_local(s: &str) -> (&str, Option<&str>) {
+    let mut depth = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'/' if depth == 0 => return (&s[..idx], Some(&s[idx + 1..])),
+            _ => {}
+        }
+    }
+    (s, None)
+}
+
+fn parse_alpha_f64(tok: &str) -> Option<f64> {
+    let t = tok.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        let v = p.trim().parse::<f64>().ok()?;
+        v.is_finite().then(|| (v / 100.0).clamp(0.0, 1.0))
+    } else {
+        let v = t.parse::<f64>().ok()?;
+        v.is_finite().then(|| v.clamp(0.0, 1.0))
+    }
+}
+
+/// Parse the inner arguments of `rgb(...)` or `rgba(...)` (legacy comma or CSS Color 4 space/slash syntax).
+pub(crate) fn parse_rgb_fn_f64(inner: &str) -> Option<RgbaF64> {
+    let parse_ch = |tok: &str| -> Option<f64> {
+        let t = tok.trim();
+        if let Some(p) = t.strip_suffix('%') {
+            let v = p.trim().parse::<f64>().ok()?;
+            v.is_finite().then(|| (v * 2.55).clamp(0.0, 255.0))
+        } else {
+            let v = t.parse::<f64>().ok()?;
+            v.is_finite().then(|| v.clamp(0.0, 255.0))
+        }
+    };
+    if inner.contains(',') {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let a = if parts.len() == 4 {
+            parse_alpha_f64(parts[3])?
+        } else {
+            1.0
+        };
+        return Some([
+            parse_ch(parts[0])?,
+            parse_ch(parts[1])?,
+            parse_ch(parts[2])?,
+            a,
+        ]);
+    }
+    let (channels, alpha) = split_top_level_slash_local(inner);
+    let parts: Vec<&str> = channels.split_ascii_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let a = match alpha {
+        Some(tok) => parse_alpha_f64(tok)?,
+        None => 1.0,
+    };
+    Some([
+        parse_ch(parts[0])?,
+        parse_ch(parts[1])?,
+        parse_ch(parts[2])?,
+        a,
+    ])
+}
+
+/// Parse the inner arguments of `hsl(...)` or `hsla(...)` (legacy comma or CSS Color 4 space/slash syntax).
+pub(crate) fn parse_hsl_fn_f64(inner: &str) -> Option<RgbaF64> {
+    let parse_angle = |tok: &str| -> Option<f64> {
+        let t = tok.trim();
+        let num = t
+            .strip_suffix("deg")
+            .or_else(|| t.strip_suffix("DEG"))
+            .unwrap_or(t);
+        let v = num.trim().parse::<f64>().ok()?;
+        v.is_finite().then_some(v)
+    };
+    let parse_pct = |tok: &str| -> Option<f64> {
+        let t = tok.trim().strip_suffix('%').unwrap_or(tok.trim());
+        let v = t.trim().parse::<f64>().ok()?;
+        v.is_finite().then(|| v.clamp(0.0, 100.0))
+    };
+    if inner.contains(',') {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let a = if parts.len() == 4 {
+            parse_alpha_f64(parts[3])?
+        } else {
+            1.0
+        };
+        return Some(hsl_to_rgb_f64(
+            parse_angle(parts[0])?,
+            parse_pct(parts[1])?,
+            parse_pct(parts[2])?,
+            a,
+        ));
+    }
+    let (channels, alpha) = split_top_level_slash_local(inner);
+    let parts: Vec<&str> = channels.split_ascii_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let a = match alpha {
+        Some(tok) => parse_alpha_f64(tok)?,
+        None => 1.0,
+    };
+    Some(hsl_to_rgb_f64(
+        parse_angle(parts[0])?,
+        parse_pct(parts[1])?,
+        parse_pct(parts[2])?,
+        a,
+    ))
+}
+
+/// Convert [`RgbaF64`] to `(h_deg, s_pct, l_pct)`.
+pub(crate) fn rgb_to_hsl_f64(rgba: RgbaF64) -> (f64, f64, f64) {
+    let r = (rgba[0] / 255.0).clamp(0.0, 1.0);
+    let g = (rgba[1] / 255.0).clamp(0.0, 1.0);
+    let b = (rgba[2] / 255.0).clamp(0.0, 1.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) * 0.5;
+    if d <= 1e-12 {
+        return (0.0, 0.0, l * 100.0);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if (max - r).abs() <= 1e-12 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() <= 1e-12 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    ((h * 60.0).rem_euclid(360.0), s * 100.0, l * 100.0)
+}
+
+/// Convert HSL `(h_deg, s_pct, l_pct, alpha_0_1)` to [`RgbaF64`].
+pub(crate) fn hsl_to_rgb_f64(h: f64, s: f64, l: f64, a: f64) -> RgbaF64 {
+    let h = h.rem_euclid(360.0) / 360.0;
+    let s = (s / 100.0).clamp(0.0, 1.0);
+    let l = (l / 100.0).clamp(0.0, 1.0);
+    if s <= 1e-12 {
+        let v = l * 255.0;
+        return [v, v, v, a];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let hue2rgb = |mut t: f64| -> f64 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [
+        hue2rgb(h + 1.0 / 3.0) * 255.0,
+        hue2rgb(h) * 255.0,
+        hue2rgb(h - 1.0 / 3.0) * 255.0,
+        a,
+    ]
+}
+
 /// Non-recursive RGBA color parser used both directly and for `spot()` fallbacks.
 fn parse_css_rgba_color(raw: &str) -> Option<ColorRgba> {
     let lower = raw.trim().to_ascii_lowercase();
     if let Some(hex) = lower.strip_prefix('#') {
-        if !hex.is_ascii() {
-            return None;
-        }
-        return match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some(ColorRgba::rgb(r, g, b))
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some(ColorRgba::rgb(r, g, b))
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                Some(ColorRgba { r, g, b, a })
-            }
-            _ => None,
-        };
-    }
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
-        let mut parts = inner.split(',').map(|p| p.trim().parse::<u8>().ok());
-        let r = parts.next()??;
-        let g = parts.next()??;
-        let b = parts.next()??;
-        return Some(ColorRgba::rgb(r, g, b));
+        return parse_hex_rgba_f64(hex).map(rgba_f64_to_u8);
     }
     if let Some(inner) = lower
-        .strip_prefix("rgba(")
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        let mut parts = inner.split(',').map(str::trim);
-        let r = parts.next()?.parse::<u8>().ok()?;
-        let g = parts.next()?.parse::<u8>().ok()?;
-        let b = parts.next()?.parse::<u8>().ok()?;
-        let a = parts.next().and_then(parse_unit_or_pct_u8).unwrap_or(255);
-        return Some(ColorRgba { r, g, b, a });
+        return parse_rgb_fn_f64(inner).map(rgba_f64_to_u8);
+    }
+    if let Some(inner) = lower
+        .strip_prefix("hsl(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return parse_hsl_fn_f64(inner).map(rgba_f64_to_u8);
     }
     match lower.as_str() {
         "black" => Some(ColorRgba::rgb(0, 0, 0)),

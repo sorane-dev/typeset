@@ -5,6 +5,7 @@
 mod cascade;
 mod font_shorthand;
 mod page;
+mod properties;
 mod types;
 
 use crate::css::{Stylesheet, parse_stylesheet};
@@ -75,4 +76,87 @@ q::after { content: close-quote; }
 ",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{css::values::LengthPercentage, prepare_document};
+
+    #[test]
+    fn rem_resolves_against_document_root_font_size() {
+        let html = r#"<!doctype html>
+<html style="font-size: 10pt;">
+<head><style>
+@page { margin: 2rem; }
+p { margin-top: 1.5rem; padding-left: 0.5rem; width: 20rem; }
+</style></head>
+<body><p id="target">Hello</p></body>
+</html>"#;
+        let doc = prepare_document(html, &[]);
+        let master = doc.page_masters.resolve(None, 1, false, false);
+        assert!((master.margin_pt.top - 20.0).abs() < 1e-3);
+
+        let p_id = doc
+            .dom
+            .nodes
+            .iter()
+            .position(|n| matches!(&n.kind, crate::dom::NodeKind::Element(e) if e.id.as_deref() == Some("target")))
+            .expect("target paragraph");
+        let p_box = doc
+            .box_tree
+            .boxes
+            .iter()
+            .find(|b| b.dom_node == Some(crate::dom::NodeId(p_id)))
+            .expect("target box");
+        assert_eq!(p_box.style.margin.block_start, LengthPercentage::Pt(15.0));
+        assert_eq!(p_box.style.padding.inline_start, LengthPercentage::Pt(5.0));
+        assert_eq!(p_box.style.inline_size, LengthPercentage::Pt(200.0));
+        assert!((p_box.style.root_font_size_pt() - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn typed_ext_styles_do_not_pollute_custom_properties_and_respect_inheritance() {
+        let html = r#"<!doctype html>
+<html>
+<head><style>
+.parent {
+    text-transform: uppercase;
+    opacity: 0.5;
+    aspect-ratio: 16 / 9;
+    quotes: "<<" ">>";
+    -sorane-overprint: fill;
+    -sorane-gyodori: 3;
+}
+</style></head>
+<body><div class="parent"><span id="child">abc</span></div></body>
+</html>"#;
+        let doc = prepare_document(html, &[]);
+        let child_id = doc
+            .dom
+            .nodes
+            .iter()
+            .position(|n| matches!(&n.kind, crate::dom::NodeKind::Element(e) if e.id.as_deref() == Some("child")))
+            .expect("child span");
+        let child_box = doc
+            .box_tree
+            .boxes
+            .iter()
+            .find(|b| b.dom_node == Some(crate::dom::NodeId(child_id)))
+            .expect("child box");
+
+        // Inherited extended properties flow to descendants without touching custom_properties.
+        assert_eq!(child_box.style.text_transform(), TextTransform::Uppercase);
+        assert_eq!(child_box.style.overprint(), OverprintMode::Fill);
+        assert_eq!(
+            child_box.style.quotes(),
+            vec![("<<".to_owned(), ">>".to_owned())]
+        );
+        // Non-inherited local extended properties reset on descendants.
+        assert!((child_box.style.opacity() - 1.0).abs() < 1e-6);
+        assert_eq!(child_box.style.aspect_ratio(), None);
+        assert_eq!(child_box.style.gyodori(), None);
+        // No internal --sorane-* keys leak into custom_properties.
+        assert!(child_box.style.custom_properties.is_empty());
+    }
 }

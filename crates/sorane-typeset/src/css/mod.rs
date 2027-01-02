@@ -2,6 +2,7 @@
 
 //! CSS Paged Media / GCPM stylesheet parser built on `cssparser`.
 
+pub mod color;
 pub mod selector;
 pub mod values;
 

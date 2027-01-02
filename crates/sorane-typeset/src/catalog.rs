@@ -353,8 +353,7 @@ pub fn render_catalog_to_pdf(
 
 #[inline]
 fn is_variation_selector(ch: char) -> bool {
-    let cp = ch as u32;
-    (0xFE00..=0xFE0F).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp)
+    crate::ja::is_variation_selector(ch)
 }
 
 /// Split text into `(base, optional_vs, byte_start, byte_end)` grapheme clusters sufficient

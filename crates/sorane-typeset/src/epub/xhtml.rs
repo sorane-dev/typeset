@@ -815,19 +815,7 @@ fn canonical_tag_name(el: &ElementData) -> &str {
 
 /// Escape text or attribute values for strict XML 1.0 output, stripping disallowed control chars.
 pub(crate) fn push_xml_escaped(raw: &str, out: &mut String) {
-    for ch in raw.chars() {
-        if !crate::svg_compat::is_valid_xml_char(ch) {
-            continue;
-        }
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
+    crate::util::push_xml_escaped(raw, out);
 }
 
 fn rewrite_epub_href(
@@ -916,12 +904,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    crate::util::fnv1a_64(bytes)
 }
 
 fn collapse_ascii_whitespace(raw: &str) -> String {

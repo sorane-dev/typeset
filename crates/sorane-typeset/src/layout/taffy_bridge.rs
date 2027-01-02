@@ -1117,15 +1117,7 @@ pub(super) fn resolved_inner_padding_4(b: &LayoutBox, is_card: bool) -> (f32, f3
 }
 
 fn effective_replaced_radius(style: &crate::style::ComputedStyle) -> f32 {
-    if style.border_radii_pt.iter().any(|&r| r > 0.05) {
-        style
-            .border_radii_pt
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max)
-    } else {
-        style.border_radius_pt.max(0.0)
-    }
+    super::types::effective_replaced_radius(style)
 }
 
 fn fit_replaced_in_bounds(

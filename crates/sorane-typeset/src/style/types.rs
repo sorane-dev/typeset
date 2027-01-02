@@ -2,7 +2,7 @@
 
 //! Style enums, logical/physical edge containers, [`ComputedStyle`], and [`StyledTree`].
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -1092,6 +1092,182 @@ pub struct ComputedStyle {
 
     /// Inherited and declared CSS custom properties (`--*`).
     pub custom_properties: BTreeMap<String, String>,
+
+    /// Typed inherited extended properties (copy-on-write via `Arc` on inheritance).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_arc"
+    )]
+    pub(crate) inherited_ext: Option<Arc<InheritedExtStyle>>,
+
+    /// Typed non-inherited extended properties (lazily allocated; never inherited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_ext: Option<Box<LocalExtStyle>>,
+}
+
+fn serialize_opt_arc<T, S>(val: &Option<Arc<T>>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    T: Serialize,
+    S: serde::Serializer,
+{
+    match val {
+        Some(arc) => serializer.serialize_some(arc.as_ref()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Resolved CSS `quotes` declaration (`auto` | `none` | explicit pairs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) enum QuotesValue {
+    #[default]
+    Auto,
+    None,
+    Pairs(Vec<(String, String)>),
+}
+
+/// Typed inherited extended style properties (replaces internal `--sorane-*` smuggling in
+/// `custom_properties`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct InheritedExtStyle {
+    pub(crate) root_font_size_pt: f32,
+    pub(crate) caption_side: CaptionSide,
+    pub(crate) overflow_wrap: OverflowWrap,
+    pub(crate) border_collapse: BorderCollapse,
+    pub(crate) border_spacing_pt: (f32, f32),
+    pub(crate) text_transform: TextTransform,
+    pub(crate) visibility: Visibility,
+    pub(crate) overprint: OverprintMode,
+    pub(crate) processing_step: Option<ProcessingStep>,
+    pub(crate) line_snap: Option<LineSnap>,
+    pub(crate) word_spacing_pt: f32,
+    pub(crate) list_style_position: ListStylePosition,
+    pub(crate) text_shadow: Option<String>,
+    pub(crate) paragraph_start_bracket: ParagraphStartBracket,
+    pub(crate) text_underline_position: TextUnderlinePosition,
+    pub(crate) text_emphasis_position: TextEmphasisPosition,
+    pub(crate) text_emphasis_color: Option<String>,
+    pub(crate) ruby_overhang: RubyOverhang,
+    pub(crate) ruby_merge: RubyMerge,
+    pub(crate) warichu_brackets: bool,
+    pub(crate) widow_chars: u8,
+    pub(crate) mojigumi_preset: MojigumiPreset,
+    pub(crate) quotes: QuotesValue,
+}
+
+impl Default for InheritedExtStyle {
+    fn default() -> Self {
+        Self {
+            root_font_size_pt: 12.0,
+            caption_side: CaptionSide::Top,
+            overflow_wrap: OverflowWrap::Normal,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing_pt: (0.0, 0.0),
+            text_transform: TextTransform::None,
+            visibility: Visibility::Visible,
+            overprint: OverprintMode::Auto,
+            processing_step: None,
+            line_snap: None,
+            word_spacing_pt: 0.0,
+            list_style_position: ListStylePosition::Outside,
+            text_shadow: None,
+            paragraph_start_bracket: ParagraphStartBracket::Auto,
+            text_underline_position: TextUnderlinePosition::Auto,
+            text_emphasis_position: TextEmphasisPosition::OverRight,
+            text_emphasis_color: None,
+            ruby_overhang: RubyOverhang::Auto,
+            ruby_merge: RubyMerge::Separate,
+            warichu_brackets: false,
+            widow_chars: 0,
+            mojigumi_preset: MojigumiPreset::Standard,
+            quotes: QuotesValue::Auto,
+        }
+    }
+}
+
+/// Typed non-inherited extended style properties (replaces internal `--sorane-local-*` and
+/// non-inherited `--sorane-*` smuggling in `custom_properties`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct LocalExtStyle {
+    pub(crate) vertical_align: VerticalAlign,
+    pub(crate) table_layout: TableLayout,
+    pub(crate) aspect_ratio: Option<f32>,
+    pub(crate) content_raw: Option<String>,
+    pub(crate) gyodori: Option<u8>,
+    pub(crate) jidori: Option<u16>,
+    pub(crate) gyodori_trim: Option<bool>,
+    pub(crate) spread_span: bool,
+    pub(crate) explicit_border: bool,
+    pub(crate) explicit_font_size: bool,
+    /// Per-side border color overrides `[top, right, bottom, left]`.
+    pub(crate) side_border_colors: [Option<String>; 4],
+    /// Per-side border style overrides `[top, right, bottom, left]`.
+    pub(crate) side_border_styles: [Option<BorderStyle>; 4],
+    pub(crate) background_size: Option<String>,
+    pub(crate) background_position: Option<String>,
+    pub(crate) object_position: Option<String>,
+    pub(crate) opacity: f32,
+    pub(crate) z_index: Option<i32>,
+    pub(crate) line_grid: LineGrid,
+    pub(crate) overflow: Overflow,
+    pub(crate) box_shadow: Option<String>,
+    pub(crate) transform: Option<String>,
+    pub(crate) transform_origin: Option<String>,
+    pub(crate) bookmark_level: Option<BookmarkLevel>,
+    pub(crate) bookmark_label: Option<String>,
+    pub(crate) bookmark_state: Option<BookmarkState>,
+    pub(crate) column_width_pt: Option<f32>,
+    pub(crate) mix_blend_mode: BlendMode,
+    pub(crate) clip_path: Option<String>,
+    pub(crate) text_decoration_style: Option<TextDecorationStyle>,
+    pub(crate) text_decoration_color: Option<String>,
+}
+
+impl Default for LocalExtStyle {
+    fn default() -> Self {
+        Self {
+            vertical_align: VerticalAlign::Top,
+            table_layout: TableLayout::Auto,
+            aspect_ratio: None,
+            content_raw: None,
+            gyodori: None,
+            jidori: None,
+            gyodori_trim: None,
+            spread_span: false,
+            explicit_border: false,
+            explicit_font_size: false,
+            side_border_colors: [None, None, None, None],
+            side_border_styles: [None, None, None, None],
+            background_size: None,
+            background_position: None,
+            object_position: None,
+            opacity: 1.0,
+            z_index: None,
+            line_grid: LineGrid::MatchParent,
+            overflow: Overflow::Visible,
+            box_shadow: None,
+            transform: None,
+            transform_origin: None,
+            bookmark_level: None,
+            bookmark_label: None,
+            bookmark_state: None,
+            column_width_pt: None,
+            mix_blend_mode: BlendMode::Normal,
+            clip_path: None,
+            text_decoration_style: None,
+            text_decoration_color: None,
+        }
+    }
+}
+
+fn physical_side_index(side: &str) -> Option<usize> {
+    match side {
+        "top" => Some(0),
+        "right" => Some(1),
+        "bottom" => Some(2),
+        "left" => Some(3),
+        _ => None,
+    }
 }
 
 impl Default for ComputedStyle {
@@ -1189,79 +1365,94 @@ impl Default for ComputedStyle {
             margin_trim: MarginTrim::None,
             object_fit: ObjectFit::Fill,
             custom_properties: BTreeMap::new(),
+            inherited_ext: None,
+            local_ext: None,
         }
     }
 }
 
 impl ComputedStyle {
-    /// Return the resolved `caption-side` placement (inherited via internal `--sorane-caption-side`).
-    pub fn caption_side(&self) -> CaptionSide {
-        match self
-            .custom_properties
-            .get("--sorane-caption-side")
-            .map(|v| v.trim().to_ascii_lowercase())
+    pub(crate) fn inherited_ext_mut(&mut self) -> &mut InheritedExtStyle {
+        let arc = self
+            .inherited_ext
+            .get_or_insert_with(|| Arc::new(InheritedExtStyle::default()));
+        Arc::make_mut(arc)
+    }
+
+    pub(crate) fn local_ext_mut(&mut self) -> &mut LocalExtStyle {
+        self.local_ext
+            .get_or_insert_with(|| Box::new(LocalExtStyle::default()))
+    }
+
+    /// Resolved document root `font-size` in points (`rem` base; defaults to `12.0`).
+    pub(crate) fn root_font_size_pt(&self) -> f32 {
+        self.inherited_ext
             .as_deref()
+            .map_or(12.0, |e| e.root_font_size_pt)
+    }
+
+    /// Clear `text-transform` on a temporary cloned style (used when splitting pre-formatted runs).
+    pub(crate) fn clear_text_transform(&mut self) {
+        if self
+            .inherited_ext
+            .as_deref()
+            .is_some_and(|e| e.text_transform != TextTransform::None)
         {
-            Some("bottom" | "block-end") => CaptionSide::Bottom,
-            _ => CaptionSide::Top,
+            self.inherited_ext_mut().text_transform = TextTransform::None;
         }
+    }
+
+    /// Raw CSS `content` expression when it contains quote keywords (`open-quote`, etc.).
+    pub(crate) fn content_raw(&self) -> Option<&str> {
+        self.local_ext.as_deref()?.content_raw.as_deref()
+    }
+
+    /// Explicit `text-decoration-style` declared on this element, if any.
+    pub(crate) fn explicit_text_decoration_style(&self) -> Option<TextDecorationStyle> {
+        self.local_ext.as_deref()?.text_decoration_style
+    }
+
+    /// Return the resolved `caption-side` placement (inherited).
+    pub fn caption_side(&self) -> CaptionSide {
+        self.inherited_ext
+            .as_deref()
+            .map_or(CaptionSide::Top, |e| e.caption_side)
     }
 
     /// Resolved CSS `vertical-align` keyword for table cells and inline boxes.
     pub fn vertical_align(&self) -> VerticalAlign {
-        match self
-            .custom_properties
-            .get("--sorane-local-vertical-align")
-            .map(|v| v.trim().to_ascii_lowercase())
+        self.local_ext
             .as_deref()
-        {
-            Some("middle") => VerticalAlign::Middle,
-            Some("bottom" | "text-bottom") => VerticalAlign::Bottom,
-            Some("baseline") => VerticalAlign::Baseline,
-            _ => VerticalAlign::Top,
-        }
+            .map_or(VerticalAlign::Top, |e| e.vertical_align)
     }
 
     /// Resolved CSS `overflow-wrap` / `word-wrap` / `word-break` wrapping policy.
     pub fn overflow_wrap(&self) -> OverflowWrap {
-        match self
-            .custom_properties
-            .get("--sorane-overflow-wrap")
-            .map(|v| v.trim().to_ascii_lowercase())
+        self.inherited_ext
             .as_deref()
-        {
-            Some("anywhere") => OverflowWrap::Anywhere,
-            Some("break-word" | "break-all") => OverflowWrap::BreakWord,
-            _ => OverflowWrap::Normal,
-        }
+            .map_or(OverflowWrap::Normal, |e| e.overflow_wrap)
     }
 
     /// Whether the element declared any explicit `border*` CSS property.
     pub(crate) fn has_explicit_border(&self) -> bool {
-        self.custom_properties
-            .get("--sorane-local-border-explicit")
-            .is_some_and(|v| v == "1")
+        self.local_ext.as_deref().is_some_and(|e| e.explicit_border)
     }
 
     /// Whether the element declared an explicit `font-size` CSS property.
     pub(crate) fn has_explicit_font_size(&self) -> bool {
-        self.custom_properties
-            .get("--sorane-local-font-size-explicit")
-            .is_some_and(|v| v == "1")
+        self.local_ext
+            .as_deref()
+            .is_some_and(|e| e.explicit_font_size)
     }
 
     /// Per-side border color override (`top`, `right`, `bottom`, `left`), falling back to `self.border_color`.
     pub(crate) fn side_border_color(&self, side: &str) -> Option<&str> {
-        let key = match side {
-            "top" => "--sorane-local-border-top-color",
-            "right" => "--sorane-local-border-right-color",
-            "bottom" => "--sorane-local-border-bottom-color",
-            "left" => "--sorane-local-border-left-color",
-            _ => return self.border_color.as_deref(),
+        let Some(idx) = physical_side_index(side) else {
+            return self.border_color.as_deref();
         };
-        self.custom_properties
-            .get(key)
-            .map(String::as_str)
+        self.local_ext
+            .as_deref()
+            .and_then(|e| e.side_border_colors[idx].as_deref())
             .or_else(|| {
                 if (side == "left" && !self.writing_mode.is_vertical())
                     || (side == "top" && self.writing_mode.is_vertical())
@@ -1276,190 +1467,116 @@ impl ComputedStyle {
 
     /// Per-side border style override (`top`, `right`, `bottom`, `left`), falling back to `self.border_style`.
     pub(crate) fn side_border_style(&self, side: &str) -> BorderStyle {
-        let key = match side {
-            "top" => "--sorane-local-border-top-style",
-            "right" => "--sorane-local-border-right-style",
-            "bottom" => "--sorane-local-border-bottom-style",
-            "left" => "--sorane-local-border-left-style",
-            _ => return self.border_style,
+        let Some(idx) = physical_side_index(side) else {
+            return self.border_style;
         };
-        match self.custom_properties.get(key).map(String::as_str) {
-            Some("none" | "hidden") => BorderStyle::None,
-            Some("dashed") => BorderStyle::Dashed,
-            Some("dotted") => BorderStyle::Dotted,
-            Some("double") => BorderStyle::Double,
-            Some("solid") => BorderStyle::Solid,
-            _ => self.border_style,
+        self.local_ext
+            .as_deref()
+            .and_then(|e| e.side_border_styles[idx])
+            .unwrap_or(self.border_style)
+    }
+
+    pub(crate) fn set_side_border_color(&mut self, side: &str, color: String) {
+        if let Some(idx) = physical_side_index(side) {
+            self.local_ext_mut().side_border_colors[idx] = Some(color);
+        }
+    }
+
+    pub(crate) fn set_side_border_style(&mut self, side: &str, style: BorderStyle) {
+        if let Some(idx) = physical_side_index(side) {
+            self.local_ext_mut().side_border_styles[idx] = Some(style);
         }
     }
 
     /// Return the resolved `table-layout` mode (`auto` or `fixed`).
     pub fn table_layout(&self) -> TableLayout {
-        match self
-            .custom_properties
-            .get("--sorane-table-layout")
-            .map(|v| v.trim().to_ascii_lowercase())
+        self.local_ext
             .as_deref()
-        {
-            Some("fixed") => TableLayout::Fixed,
-            _ => TableLayout::Auto,
-        }
+            .map_or(TableLayout::Auto, |e| e.table_layout)
     }
 
     /// Return the resolved `border-collapse` model (`separate` or `collapse`).
     pub fn border_collapse(&self) -> BorderCollapse {
-        match self
-            .custom_properties
-            .get("--sorane-border-collapse")
-            .map(|v| v.trim().to_ascii_lowercase())
+        self.inherited_ext
             .as_deref()
-        {
-            Some("collapse") => BorderCollapse::Collapse,
-            _ => BorderCollapse::Separate,
-        }
+            .map_or(BorderCollapse::Separate, |e| e.border_collapse)
     }
 
     /// Return the resolved `border-spacing` `(horizontal_pt, vertical_pt)`.
     pub fn border_spacing_pt(&self) -> (f32, f32) {
-        let Some(raw) = self.custom_properties.get("--sorane-border-spacing") else {
-            return (0.0, 0.0);
-        };
-        let mut parts = raw.split_ascii_whitespace();
-        let h = parts
-            .next()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 72.0);
-        let v = parts
-            .next()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(h)
-            .clamp(0.0, 72.0);
-        (h, v)
+        self.inherited_ext
+            .as_deref()
+            .map_or((0.0, 0.0), |e| e.border_spacing_pt)
     }
 
     /// Return the resolved `text-transform` mode.
     pub fn text_transform(&self) -> TextTransform {
-        match self
-            .custom_properties
-            .get("--sorane-text-transform")
-            .map(|v| v.trim().to_ascii_lowercase())
+        self.inherited_ext
             .as_deref()
-        {
-            Some("uppercase") => TextTransform::Uppercase,
-            Some("lowercase") => TextTransform::Lowercase,
-            Some("capitalize") => TextTransform::Capitalize,
-            Some("full-width") => TextTransform::FullWidth,
-            _ => TextTransform::None,
-        }
+            .map_or(TextTransform::None, |e| e.text_transform)
     }
 
     /// Return the resolved `visibility` mode.
     pub fn visibility(&self) -> Visibility {
-        match self
-            .custom_properties
-            .get("--sorane-visibility")
-            .map(|v| v.trim().to_ascii_lowercase())
+        self.inherited_ext
             .as_deref()
-        {
-            Some("hidden") => Visibility::Hidden,
-            Some("collapse") => Visibility::Collapse,
-            _ => Visibility::Visible,
-        }
+            .map_or(Visibility::Visible, |e| e.visibility)
     }
 
     /// Return the resolved `aspect-ratio` (`width / height`), if explicitly set.
     pub fn aspect_ratio(&self) -> Option<f32> {
-        self.custom_properties
-            .get("--sorane-aspect-ratio")
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.clamp(0.01, 100.0))
+        self.local_ext.as_deref()?.aspect_ratio
     }
 
     /// Return the resolved `background-size` declaration value, if explicitly set.
     pub fn background_size(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-background-size")
-            .map(String::as_str)
+        self.local_ext.as_deref()?.background_size.as_deref()
     }
 
     /// Return the resolved `background-position` declaration value, if explicitly set.
     pub fn background_position(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-background-position")
-            .map(String::as_str)
+        self.local_ext.as_deref()?.background_position.as_deref()
     }
 
     /// Return the resolved `object-position` declaration value, if explicitly set.
     pub fn object_position(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-object-position")
-            .map(String::as_str)
+        self.local_ext.as_deref()?.object_position.as_deref()
     }
 
     /// Return the resolved element `opacity` clamped to `[0.0, 1.0]` (defaults to `1.0`).
     pub fn opacity(&self) -> f32 {
-        self.custom_properties
-            .get("--sorane-local-opacity")
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 1.0))
-            .unwrap_or(1.0)
+        self.local_ext.as_deref().map_or(1.0, |e| e.opacity)
     }
 
     /// Return the resolved integer `z-index`, if explicitly set.
     pub fn z_index(&self) -> Option<i32> {
-        self.custom_properties
-            .get("--sorane-local-z-index")
-            .and_then(|s| s.trim().parse::<i32>().ok())
+        self.local_ext.as_deref()?.z_index
     }
 
     /// Return the resolved commercial prepress overprint mode (`-sorane-overprint`).
     pub fn overprint(&self) -> OverprintMode {
-        self.custom_properties
-            .get("--sorane-overprint")
-            .and_then(|s| OverprintMode::parse_css(s))
-            .unwrap_or(OverprintMode::Auto)
+        self.inherited_ext
+            .as_deref()
+            .map_or(OverprintMode::Auto, |e| e.overprint)
     }
 
     /// Return the resolved ISO 19593-1 PDF Processing Steps layer (`-sorane-processing-step`).
     pub fn processing_step(&self) -> Option<ProcessingStep> {
-        self.custom_properties
-            .get("--sorane-processing-step")
-            .and_then(|s| ProcessingStep::parse_css(s))
+        self.inherited_ext.as_deref()?.processing_step.clone()
     }
 
     /// Return the resolved CSS Line Grid Mode (`line-grid: match-parent | create`).
     pub fn line_grid(&self) -> LineGrid {
-        match self
-            .custom_properties
-            .get("--sorane-local-line-grid")
-            .map(|s| s.trim().to_ascii_lowercase())
+        self.local_ext
             .as_deref()
-        {
-            Some("create") => LineGrid::Create,
-            _ => LineGrid::MatchParent,
-        }
+            .map_or(LineGrid::MatchParent, |e| e.line_grid)
     }
 
     /// Return the resolved CSS Line Snap mode (`line-snap: none | baseline | contain`).
     ///
     /// Returns `None` when `line-snap` was not explicitly specified on this element or its ancestors.
     pub fn explicit_line_snap(&self) -> Option<LineSnap> {
-        match self
-            .custom_properties
-            .get("--sorane-line-snap")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("none") => Some(LineSnap::None),
-            Some("baseline") => Some(LineSnap::Baseline),
-            Some("contain") => Some(LineSnap::Contain),
-            _ => None,
-        }
+        self.inherited_ext.as_deref()?.line_snap
     }
 
     /// Return the effective CSS `line-snap` mode (defaults to `LineSnap::None`).
@@ -1474,166 +1591,101 @@ impl ComputedStyle {
             return None;
         }
         crate::css::values::parse_length_percentage(raw)
-            .and_then(|l| l.to_pt(self.font_size_pt, 12.0, None))
+            .and_then(|l| l.to_pt(self.font_size_pt, self.root_font_size_pt(), None))
             .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 144.0)
     }
 
     /// Return the resolved CSS `overflow` policy (`visible`, `hidden`, `clip`).
     pub fn overflow(&self) -> Overflow {
-        match self
-            .custom_properties
-            .get("--sorane-local-overflow")
-            .map(|s| s.trim().to_ascii_lowercase())
+        self.local_ext
             .as_deref()
-        {
-            Some("hidden") => Overflow::Hidden,
-            Some("clip") => Overflow::Clip,
-            _ => Overflow::Visible,
-        }
+            .map_or(Overflow::Visible, |e| e.overflow)
     }
 
     /// Return the resolved CSS `word-spacing` adjustment in points (`pt`, default `0.0`).
     pub fn word_spacing_pt(&self) -> f32 {
-        self.custom_properties
-            .get("--sorane-word-spacing-pt")
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
+        self.inherited_ext
+            .as_deref()
+            .map_or(0.0, |e| e.word_spacing_pt)
     }
 
     /// Return the raw resolved CSS `box-shadow` declaration value, if active.
     pub fn box_shadow(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-box-shadow")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+        self.local_ext.as_deref()?.box_shadow.as_deref()
     }
 
     /// Return the raw resolved CSS 2D `transform` declaration value, if active.
     pub fn transform(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-transform")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+        self.local_ext.as_deref()?.transform.as_deref()
     }
 
     /// Return the raw resolved CSS `transform-origin` declaration value, if explicitly set.
     pub fn transform_origin(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-transform-origin")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
+        self.local_ext.as_deref()?.transform_origin.as_deref()
     }
 
     /// Return the resolved CSS GCPM `bookmark-level` (`none` or `1..=6`), if explicitly declared.
     pub fn bookmark_level(&self) -> Option<BookmarkLevel> {
-        let raw = self
-            .custom_properties
-            .get("--sorane-local-bookmark-level")?
-            .trim();
-        if raw.eq_ignore_ascii_case("none") {
-            return Some(BookmarkLevel::None);
-        }
-        raw.parse::<u8>()
-            .ok()
-            .filter(|&n| (1..=6).contains(&n))
-            .map(BookmarkLevel::Level)
+        self.local_ext.as_deref()?.bookmark_level
     }
 
     /// Return the resolved CSS GCPM `bookmark-label` expression, if explicitly declared.
     pub fn bookmark_label(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-bookmark-label")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
+        self.local_ext.as_deref()?.bookmark_label.as_deref()
     }
 
     /// Return the resolved CSS GCPM `bookmark-state` (`open` or `closed`), if explicitly declared.
     pub fn bookmark_state(&self) -> Option<BookmarkState> {
-        match self
-            .custom_properties
-            .get("--sorane-local-bookmark-state")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("open") => Some(BookmarkState::Open),
-            Some("closed") => Some(BookmarkState::Closed),
-            _ => None,
-        }
+        self.local_ext.as_deref()?.bookmark_state
     }
 
     /// Return the resolved CSS `list-style-position` (`outside` or `inside`, inherited).
     pub fn list_style_position(&self) -> ListStylePosition {
-        match self
-            .custom_properties
-            .get("--sorane-list-style-position")
-            .map(|s| s.trim().to_ascii_lowercase())
+        self.inherited_ext
             .as_deref()
-        {
-            Some("inside") => ListStylePosition::Inside,
-            _ => ListStylePosition::Outside,
-        }
+            .map_or(ListStylePosition::Outside, |e| e.list_style_position)
     }
 
     /// Return the resolved CSS `column-width` in points (`pt`), if explicitly specified.
     pub fn column_width_pt(&self) -> Option<f32> {
-        self.custom_properties
-            .get("--sorane-local-column-width-pt")
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 24.0)
+        self.local_ext.as_deref()?.column_width_pt
     }
 
     /// Return the resolved CSS Compositing `mix-blend-mode` (default `BlendMode::Normal`).
     pub fn mix_blend_mode(&self) -> BlendMode {
-        self.custom_properties
-            .get("--sorane-local-mix-blend-mode")
-            .and_then(|s| BlendMode::parse_css(s))
-            .unwrap_or(BlendMode::Normal)
+        self.local_ext
+            .as_deref()
+            .map_or(BlendMode::Normal, |e| e.mix_blend_mode)
     }
 
     /// Return the raw resolved CSS `clip-path` basic shape expression, if active.
     pub fn clip_path(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-clip-path")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+        self.local_ext.as_deref()?.clip_path.as_deref()
     }
 
     /// Return the raw resolved CSS `text-shadow` declaration value (inherited), if active.
     pub fn text_shadow(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-text-shadow")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+        self.inherited_ext.as_deref()?.text_shadow.as_deref()
     }
 
     /// Return the resolved JLREQ §3.1.5 paragraph-start opening bracket alignment mode
     /// (`-sorane-paragraph-start-bracket: auto | flush | half-width | full-width`, inherited).
     pub fn paragraph_start_bracket(&self) -> ParagraphStartBracket {
-        self.custom_properties
-            .get("--sorane-paragraph-start-bracket")
-            .and_then(|s| ParagraphStartBracket::parse_css(s))
-            .unwrap_or(ParagraphStartBracket::Auto)
+        self.inherited_ext
+            .as_deref()
+            .map_or(ParagraphStartBracket::Auto, |e| e.paragraph_start_bracket)
     }
 
     /// Return the JLREQ §4.1.6 heading N-line gyodori allocation (`-sorane-gyodori: <integer>`,
     /// clamped to `1..=16`, non-inherited).
     pub fn gyodori(&self) -> Option<u8> {
-        self.custom_properties
-            .get("--sorane-gyodori")
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .filter(|&n| n >= 1)
-            .map(|n| n.min(16))
+        self.local_ext.as_deref()?.gyodori
     }
 
     /// Return the JLREQ §4.1.7 jidori fixed-character-width justification target
     /// (`-sorane-jidori: <integer>`, clamped to `2..=64`, non-inherited).
     pub fn jidori(&self) -> Option<u16> {
-        self.custom_properties
-            .get("--sorane-jidori")
-            .and_then(|s| s.trim().parse::<u16>().ok())
-            .filter(|&n| n >= 2)
-            .map(|n| n.min(64))
+        self.local_ext.as_deref()?.jidori
     }
 
     /// Return whether a `-sorane-gyodori` heading trims its leading blank grid lines when placed
@@ -1642,122 +1694,97 @@ impl ComputedStyle {
     /// Enabled by `-sorane-gyodori-trim: auto | start` or CSS `margin-trim: block | block-start`;
     /// defaults to `false` to preserve symmetric N-line centered allocation unless requested.
     pub fn gyodori_trim(&self) -> bool {
-        if let Some(raw) = self.custom_properties.get("--sorane-local-gyodori-trim") {
-            let t = raw.trim();
-            return t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("start");
+        if let Some(explicit) = self.local_ext.as_deref().and_then(|e| e.gyodori_trim) {
+            return explicit;
         }
         matches!(self.margin_trim, MarginTrim::Block | MarginTrim::BlockStart)
     }
 
     /// Return the resolved CSS `text-decoration-style` (`solid` | `double` | `dotted` | `dashed` | `wavy`).
     pub fn text_decoration_style(&self) -> TextDecorationStyle {
-        self.custom_properties
-            .get("--sorane-local-text-decoration-style")
-            .and_then(|s| TextDecorationStyle::parse_css(s))
+        self.local_ext
+            .as_deref()
+            .and_then(|e| e.text_decoration_style)
             .unwrap_or(TextDecorationStyle::Solid)
     }
 
     /// Return the resolved CSS `text-decoration-color` raw CSS color string, if explicitly set.
     pub fn text_decoration_color(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-local-text-decoration-color")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("currentcolor"))
+        self.local_ext.as_deref()?.text_decoration_color.as_deref()
     }
 
     /// Return the resolved CSS `text-underline-position` (`auto` | `under` | `left` | `right` | `under left` | `under right`, inherited).
     pub fn text_underline_position(&self) -> TextUnderlinePosition {
-        self.custom_properties
-            .get("--sorane-text-underline-position")
-            .and_then(|s| TextUnderlinePosition::parse_css(s))
-            .unwrap_or(TextUnderlinePosition::Auto)
+        self.inherited_ext
+            .as_deref()
+            .map_or(TextUnderlinePosition::Auto, |e| e.text_underline_position)
     }
 
     /// Return the resolved CSS `text-emphasis-position` (`over right` | `over left` | `under right` | `under left`, inherited).
     pub fn text_emphasis_position(&self) -> TextEmphasisPosition {
-        self.custom_properties
-            .get("--sorane-text-emphasis-position")
-            .and_then(|s| TextEmphasisPosition::parse_css(s))
-            .unwrap_or(TextEmphasisPosition::OverRight)
+        self.inherited_ext
+            .as_deref()
+            .map_or(TextEmphasisPosition::OverRight, |e| {
+                e.text_emphasis_position
+            })
     }
 
     /// Return the resolved CSS `text-emphasis-color` raw CSS color string (inherited), if explicitly set.
     pub fn text_emphasis_color(&self) -> Option<&str> {
-        self.custom_properties
-            .get("--sorane-text-emphasis-color")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("currentcolor"))
+        self.inherited_ext
+            .as_deref()?
+            .text_emphasis_color
+            .as_deref()
     }
 
     /// Return the resolved CSS Ruby `ruby-overhang` mode (`auto` | `none`, inherited).
     pub fn ruby_overhang(&self) -> RubyOverhang {
-        self.custom_properties
-            .get("--sorane-ruby-overhang")
-            .and_then(|s| RubyOverhang::parse_css(s))
-            .unwrap_or(RubyOverhang::Auto)
+        self.inherited_ext
+            .as_deref()
+            .map_or(RubyOverhang::Auto, |e| e.ruby_overhang)
     }
 
     /// Return the resolved CSS Ruby `ruby-merge` mode (`separate` | `collapse` | `auto`, inherited).
     pub fn ruby_merge(&self) -> RubyMerge {
-        self.custom_properties
-            .get("--sorane-ruby-merge")
-            .and_then(|s| RubyMerge::parse_css(s))
-            .unwrap_or(RubyMerge::Separate)
+        self.inherited_ext
+            .as_deref()
+            .map_or(RubyMerge::Separate, |e| e.ruby_merge)
     }
 
     /// Return whether automatic warichu surrounding brackets (`（` / `）`, JLREQ §3.4.3) are
     /// enabled via `-sorane-warichu-brackets: auto` (inherited, default `false`).
     pub fn warichu_brackets(&self) -> bool {
-        self.custom_properties
-            .get("--sorane-warichu-brackets")
-            .is_some_and(|s| {
-                let t = s.trim();
-                t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("always")
-            })
+        self.inherited_ext
+            .as_deref()
+            .is_some_and(|e| e.warichu_brackets)
     }
 
     /// Return the minimum character count for a paragraph's final line (`-sorane-widow-chars`,
     /// clamped to `2..=6`, or `0` when disabled, inherited).
     pub fn widow_chars(&self) -> u8 {
-        self.custom_properties
-            .get("--sorane-widow-chars")
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .filter(|&n| n >= 2)
-            .map(|n| n.min(6))
-            .unwrap_or(0)
+        self.inherited_ext.as_deref().map_or(0, |e| e.widow_chars)
     }
 
     /// Return the resolved Japanese punctuation spacing preset (`-sorane-mojigumi-preset`, inherited).
     pub fn mojigumi_preset(&self) -> MojigumiPreset {
-        self.custom_properties
-            .get("--sorane-mojigumi-preset")
-            .and_then(|s| MojigumiPreset::parse_css(s))
-            .unwrap_or(MojigumiPreset::Standard)
+        self.inherited_ext
+            .as_deref()
+            .map_or(MojigumiPreset::Standard, |e| e.mojigumi_preset)
     }
 
     /// Return whether this block/figure spans across both facing pages of a spread
     /// (`-sorane-spread-span: both`, non-inherited).
     pub fn spread_span(&self) -> bool {
-        self.custom_properties
-            .get("--sorane-local-spread-span")
-            .is_some_and(|s| {
-                let t = s.trim();
-                t.eq_ignore_ascii_case("both") || t.eq_ignore_ascii_case("spread")
-            })
+        self.local_ext.as_deref().is_some_and(|e| e.spread_span)
     }
 
     /// Return the resolved `quotes` pairs for `open-quote` / `close-quote`.
     pub fn quotes(&self) -> Vec<(String, String)> {
-        if let Some(raw) = self.custom_properties.get("--sorane-quotes") {
-            let t = raw.trim();
-            if t.eq_ignore_ascii_case("none") {
-                return Vec::new();
-            }
-            if !t.eq_ignore_ascii_case("auto")
-                && let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(t)
-                && !pairs.is_empty()
-            {
-                return pairs;
+        if let Some(ext) = self.inherited_ext.as_deref() {
+            match &ext.quotes {
+                QuotesValue::None => return Vec::new(),
+                QuotesValue::Pairs(pairs) if !pairs.is_empty() => return pairs.clone(),
+                QuotesValue::Auto | QuotesValue::Pairs(_) => {}
             }
         }
         let is_ja = self.lang.as_deref().is_some_and(|l| {
@@ -1802,23 +1829,6 @@ impl ComputedStyle {
     }
 
     pub(crate) fn inherit_from(parent: &Self) -> Self {
-        let inherited_custom = parent
-            .custom_properties
-            .iter()
-            .filter(|(k, _)| {
-                !k.starts_with("--sorane-local-")
-                    && !matches!(
-                        k.as_str(),
-                        "--sorane-table-layout"
-                            | "--sorane-vertical-align"
-                            | "--sorane-aspect-ratio"
-                            | "--sorane-content-raw"
-                            | "--sorane-gyodori"
-                            | "--sorane-jidori"
-                    )
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         Self {
             writing_mode: parent.writing_mode,
             direction: parent.direction,
@@ -1858,7 +1868,8 @@ impl ComputedStyle {
             list_style_type: parent.list_style_type.clone(),
             orphans: parent.orphans,
             widows: parent.widows,
-            custom_properties: inherited_custom,
+            custom_properties: parent.custom_properties.clone(),
+            inherited_ext: parent.inherited_ext.clone(),
             ..Self::default()
         }
     }

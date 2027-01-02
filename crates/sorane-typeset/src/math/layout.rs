@@ -29,7 +29,9 @@ fn active_math_table(
     fonts: &FontBundle,
 ) -> (Option<FontId>, Option<Arc<OpenTypeMathTable>>) {
     let fid = fonts.preferred_math_font_id(env.font_family.as_deref());
-    let table = fid.and_then(|id| fonts.cached_math_table(id));
+    let table = fid.and_then(|id| {
+        fonts.get_or_init_table_cache(id, || OpenTypeMathTable::from_font(fonts, id))
+    });
     (fid, table)
 }
 

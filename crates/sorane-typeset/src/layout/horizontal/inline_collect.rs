@@ -291,10 +291,7 @@ impl Paginator<'_> {
         } = b.kind
         {
             if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
-                if b.style
-                    .custom_properties
-                    .contains_key("--sorane-content-raw")
-                {
+                if b.style.content_raw().is_some() {
                     let mut depth = self.quote_depth;
                     let text = self.resolve_generated_quote_text(b, &mut depth);
                     self.quote_depth = depth;
@@ -685,15 +682,10 @@ impl Paginator<'_> {
                 .style
                 .text_decoration_thickness_pt
                 .or(ctx.decoration_thickness_pt),
-            decoration_style: if b
+            decoration_style: b
                 .style
-                .custom_properties
-                .contains_key("--sorane-local-text-decoration-style")
-            {
-                b.style.text_decoration_style()
-            } else {
-                ctx.decoration_style
-            },
+                .explicit_text_decoration_style()
+                .unwrap_or(ctx.decoration_style),
             decoration_color: b
                 .style
                 .text_decoration_color()

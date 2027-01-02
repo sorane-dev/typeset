@@ -21,7 +21,7 @@ fn parse_page_length_pt(val: &str, fs: f32, root_fs: f32) -> Option<f32> {
 }
 
 use super::{
-    cascade::{extract_border_style_token, extract_color_token, parse_border_width_pt},
+    properties::{extract_border_style_token, extract_color_token, parse_border_width_pt},
     types::{
         BorderStyle, PhysicalEdges, RunningFit, TextAlign, TextCombineUpright, TextOrientation,
         VerticalAlign, WritingMode,
@@ -285,22 +285,40 @@ impl ResolvedPageMaster {
 }
 
 /// Collection of parsed `@page` rules supporting CSS Paged Media master resolution.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PageMasterSet {
     /// All `@page` rules in source order.
     pub rules: Vec<PageRule>,
     /// Inherited `:root` / `html` custom properties visible inside `@page` declarations.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub root_custom_properties: BTreeMap<String, String>,
+    /// Document root `font-size` in millipoints (`12_000` = `12.0pt`) for `@page` `rem` resolution.
+    #[serde(skip)]
+    root_font_size_milli_pt: u32,
+}
+
+impl Default for PageMasterSet {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            root_custom_properties: BTreeMap::new(),
+            root_font_size_milli_pt: 12_000,
+        }
+    }
 }
 
 impl PageMasterSet {
+    pub(crate) fn root_font_size_pt(&self) -> f32 {
+        if self.root_font_size_milli_pt == 0 {
+            12.0
+        } else {
+            self.root_font_size_milli_pt as f32 / 1000.0
+        }
+    }
+
     /// Construct a [`PageMasterSet`] from a parsed [`Stylesheet`].
     pub fn from_stylesheet(sheet: &Stylesheet) -> Self {
-        Self {
-            rules: sheet.page_rules.clone(),
-            root_custom_properties: BTreeMap::new(),
-        }
+        Self::from_stylesheet_with_root_context(sheet, BTreeMap::new(), 12.0)
     }
 
     /// Construct a [`PageMasterSet`] with `:root` / `html` custom properties for `var()` resolution.
@@ -308,9 +326,25 @@ impl PageMasterSet {
         sheet: &Stylesheet,
         root_custom_properties: BTreeMap<String, String>,
     ) -> Self {
+        Self::from_stylesheet_with_root_context(sheet, root_custom_properties, 12.0)
+    }
+
+    /// Construct a [`PageMasterSet`] with `:root` / `html` custom properties and resolved root
+    /// `font-size` (`pt`) for `var()` and `rem` resolution inside `@page` rules.
+    pub fn from_stylesheet_with_root_context(
+        sheet: &Stylesheet,
+        root_custom_properties: BTreeMap<String, String>,
+        root_font_size_pt: f32,
+    ) -> Self {
+        let clamped_pt = if root_font_size_pt.is_finite() && root_font_size_pt > 0.0 {
+            root_font_size_pt.clamp(0.5, 1000.0)
+        } else {
+            12.0
+        };
         Self {
             rules: sheet.page_rules.clone(),
             root_custom_properties,
+            root_font_size_milli_pt: (clamped_pt * 1000.0).round() as u32,
         }
     }
 
@@ -444,26 +478,27 @@ impl PageMasterSet {
                         }
                     }
                     "margin" => {
+                        let root_fs = self.root_font_size_pt();
                         if let Some([t, r, b, l]) = parse_box_shorthand_4(&val) {
                             margin_pt = PhysicalEdges {
                                 top: t
-                                    .to_pt(12.0, 12.0, None)
+                                    .to_pt(root_fs, root_fs, None)
                                     .map(|p| p.clamp(-1000.0, 7200.0))
                                     .unwrap_or(margin_pt.top),
                                 right: r
-                                    .to_pt(12.0, 12.0, None)
+                                    .to_pt(root_fs, root_fs, None)
                                     .map(|p| p.clamp(-1000.0, 7200.0))
                                     .unwrap_or(margin_pt.right),
                                 bottom: b
-                                    .to_pt(12.0, 12.0, None)
+                                    .to_pt(root_fs, root_fs, None)
                                     .map(|p| p.clamp(-1000.0, 7200.0))
                                     .unwrap_or(margin_pt.bottom),
                                 left: l
-                                    .to_pt(12.0, 12.0, None)
+                                    .to_pt(root_fs, root_fs, None)
                                     .map(|p| p.clamp(-1000.0, 7200.0))
                                     .unwrap_or(margin_pt.left),
                             };
-                        } else if let Some(pt) = parse_page_length_pt(&val, 12.0, 12.0) {
+                        } else if let Some(pt) = parse_page_length_pt(&val, root_fs, root_fs) {
                             let pt = pt.clamp(-1000.0, 7200.0);
                             margin_pt = PhysicalEdges {
                                 top: pt,
@@ -839,23 +874,27 @@ impl PageMasterSet {
                             }
                         }
                         "padding" => {
+                            let root_fs = self.root_font_size_pt();
                             if let Some([t, r, b, l]) = parse_box_shorthand_4(trimmed) {
                                 entry.padding_pt = PhysicalEdges {
-                                    top: t.to_pt(9.0, 12.0, None).unwrap_or(0.0).clamp(0.0, 1000.0),
+                                    top: t
+                                        .to_pt(9.0, root_fs, None)
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1000.0),
                                     right: r
-                                        .to_pt(9.0, 12.0, None)
+                                        .to_pt(9.0, root_fs, None)
                                         .unwrap_or(0.0)
                                         .clamp(0.0, 1000.0),
                                     bottom: b
-                                        .to_pt(9.0, 12.0, None)
+                                        .to_pt(9.0, root_fs, None)
                                         .unwrap_or(0.0)
                                         .clamp(0.0, 1000.0),
                                     left: l
-                                        .to_pt(9.0, 12.0, None)
+                                        .to_pt(9.0, root_fs, None)
                                         .unwrap_or(0.0)
                                         .clamp(0.0, 1000.0),
                                 };
-                            } else if let Some(pt) = parse_page_length_pt(trimmed, 9.0, 12.0) {
+                            } else if let Some(pt) = parse_page_length_pt(trimmed, 9.0, root_fs) {
                                 let p = pt.clamp(0.0, 1000.0);
                                 entry.padding_pt = PhysicalEdges {
                                     top: p,

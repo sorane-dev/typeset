@@ -223,10 +223,12 @@ fn spec_documented_css_properties_are_accounted_for() {
     let default_set: BTreeSet<&str> = GRACEFUL_DEFAULT_PROPERTIES.iter().copied().collect();
 
     let cascade_src = include_str!("../src/style/cascade.rs");
+    let properties_src = include_str!("../src/style/properties.rs");
     let page_src = include_str!("../src/style/page.rs");
     let css_mod_src = include_str!("../src/css/mod.rs");
     let css_values_src = include_str!("../src/css/values.rs");
-    let parser_src = format!("{cascade_src}\n{page_src}\n{css_mod_src}\n{css_values_src}");
+    let parser_src =
+        format!("{cascade_src}\n{properties_src}\n{page_src}\n{css_mod_src}\n{css_values_src}");
 
     // Ensure every implemented property is actually matched in cascade/css parsers.
     for prop in &impl_set {

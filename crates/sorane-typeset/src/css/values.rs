@@ -664,39 +664,7 @@ fn parse_content_items_from_parser(parser: &mut Parser<'_>) -> Vec<ContentItem> 
 }
 
 fn split_top_level_commas(raw: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-    let mut start = 0usize;
-
-    for (idx, ch) in raw.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(raw[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = raw[start..].trim();
-    if !tail.is_empty() || !parts.is_empty() {
-        parts.push(tail);
-    }
-    parts
+    crate::util::split_top_level_commas(raw)
 }
 
 fn unquote_css_str(raw: &str) -> String {
@@ -1048,41 +1016,9 @@ fn resolve_vars_inner<'a>(
 
 /// ASCII case-insensitive substring search returning the byte offset of the first match.
 pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    let nb = needle.as_bytes();
-    let hb = haystack.as_bytes();
-    if nb.is_empty() || hb.len() < nb.len() {
-        return None;
-    }
-    hb.windows(nb.len())
-        .position(|w| w.eq_ignore_ascii_case(nb))
+    crate::util::find_ascii_ci(haystack, needle)
 }
 
 fn find_matching_paren(raw: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-    for (idx, ch) in raw.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::util::find_matching_paren(raw)
 }

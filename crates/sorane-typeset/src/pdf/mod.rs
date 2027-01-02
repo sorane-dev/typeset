@@ -9,13 +9,21 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
-    num::{NonZeroU16, NonZeroU32},
+    num::NonZeroU32,
     sync::Arc,
 };
 
 mod cmm;
+mod marks;
 mod pdfx4;
 mod preflight;
+mod raw_pdf;
+mod tagging;
+
+use marks::{
+    collect_document_spots, draw_layout_debug_overlay, draw_print_marks, draw_tac_heatmap_overlay,
+};
+use tagging::{TaggedList, TaggedTable, make_tag_group, run_lang_override};
 
 pub use cmm::{IccCmykTransform, RenderingIntent, SeparationPlate};
 pub use preflight::{
@@ -45,13 +53,10 @@ use krilla::{
     page::{NumberingStyle, PageLabel, PageSettings},
     paint::{
         Fill, FillRule, LineCap, LineJoin, LinearGradient, RadialGradient, SpreadMethod, Stop,
-        Stroke, StrokeDash,
+        Stroke,
     },
     surface::Surface,
-    tagging::{
-        Artifact, ArtifactType, ContentTag, Identifier, ListNumbering, TableHeaderScope, Tag,
-        TagGroup, TagTree,
-    },
+    tagging::{Artifact, ArtifactType, ContentTag, Tag, TagGroup, TagTree},
     text::{Font, GlyphId, KrillaGlyph, Tag as FontTag},
 };
 #[cfg(feature = "svg")]
@@ -62,25 +67,25 @@ use crate::{
     font::{FontBundle, FontVariation, ShapedGlyph},
     inline::PaintColor,
     layout::{
-        DrawItem, FragmentTree, HeaderScope, ImageFormat, ImpositionMode, ImpositionOptions,
-        OutlineEntry, PageFragment, PathCommand, SemanticTag, TableCellTag, impose_fragment_tree,
+        DrawItem, FragmentTree, ImageFormat, ImpositionMode, ImpositionOptions, OutlineEntry,
+        PageFragment, PathCommand, SemanticTag, TableCellTag, impose_fragment_tree,
         vertical_advance,
     },
     style::{BlendMode, MarkStyle, OverprintMode, ProcessingStep},
 };
 
 /// Conversion factor from millimeters to PDF points (`72 / 25.4`).
-const MM_TO_PT: f32 = 72.0 / 25.4;
+pub(super) const MM_TO_PT: f32 = 72.0 / 25.4;
 /// Margin reserved around the bleed box when Western crop/registration marks are enabled (`pt`).
 const MARKS_PAD_PT: f32 = 18.0;
 /// Japanese double tonbo stroke extension beyond the bleed box (`9.0 mm` in `pt`).
-const JP_TONBO_LEN_PT: f32 = 9.0 * MM_TO_PT;
+pub(super) const JP_TONBO_LEN_PT: f32 = 9.0 * MM_TO_PT;
 /// Outer white safety margin beyond Japanese tonbo tips (`3.0 mm` in `pt`).
 const JP_TONBO_OUTER_MARGIN_PT: f32 = 3.0 * MM_TO_PT;
 /// Total margin reserved around the bleed box for Japanese double tonbo (`12.0 mm` in `pt`).
 const JP_MARKS_PAD_PT: f32 = JP_TONBO_LEN_PT + JP_TONBO_OUTER_MARGIN_PT;
 /// Stroke weight for Japanese tonbo (`0.3 pt`, ~0.106 mm).
-const JP_TONBO_STROKE_PT: f32 = 0.3;
+pub(super) const JP_TONBO_STROKE_PT: f32 = 0.3;
 
 /// PDF conformance standard enforced by `krilla` validators and prepress output intent export.
 #[non_exhaustive]
@@ -122,6 +127,33 @@ impl PdfStandard {
 
     fn is_pdfx6(self) -> bool {
         matches!(self, Self::PdfX6)
+    }
+
+    /// Parse a PDF conformance standard identifier (case-insensitive, e.g. `"pdf-a2b"`,
+    /// `"pdf-x4"`, `"pdf-x6"`, `"pdf-ua1"`, `"pdf-a2b-ua1"`, `"pdf-a3b-ua1"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "default" => Ok(Self::Default),
+            "pdf-a2b" | "pdf/a-2b" | "pdfa2b" => Ok(Self::PdfA2b),
+            "pdf-a3b" | "pdf/a-3b" | "pdfa3b" => Ok(Self::PdfA3b),
+            "pdf-a4" | "pdf/a-4" | "pdfa4" => Ok(Self::PdfA4),
+            "pdf-x4" | "pdf/x-4" | "pdfx4" => Ok(Self::PdfX4),
+            "pdf-x6" | "pdf/x-6" | "pdfx6" => Ok(Self::PdfX6),
+            "pdf-ua1" | "pdf/ua-1" | "pdfua1" => Ok(Self::PdfUa1),
+            "pdf-a2b-ua1" | "pdf/a-2b+ua-1" | "pdfa2b-ua1" | "pdfa2bua1" => Ok(Self::PdfA2bUa1),
+            "pdf-a3b-ua1" | "pdf/a-3b+ua-1" | "pdfa3b-ua1" | "pdfa3bua1" => Ok(Self::PdfA3bUa1),
+            other => Err(format!(
+                "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a3b, pdf-a4, pdf-x4, pdf-x6, pdf-ua1, pdf-a2b-ua1, or pdf-a3b-ua1"
+            )),
+        }
+    }
+}
+
+impl std::str::FromStr for PdfStandard {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
@@ -880,7 +912,7 @@ fn item_draws_content(item: &DrawItem) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ColorRenderContext<'a> {
+pub(super) struct ColorRenderContext<'a> {
     is_pdfx4: bool,
     cmyk_capable: bool,
     convert_neutral_black_to_k: bool,
@@ -935,7 +967,7 @@ impl<'a> ColorRenderContext<'a> {
     }
 }
 
-fn effective_page_marks(
+pub(super) fn effective_page_marks(
     page: &PageFragment,
     prepress: &PrepressOptions,
 ) -> (crate::style::PageMarks, MarkStyle) {
@@ -951,7 +983,7 @@ fn effective_page_marks(
     (marks, style)
 }
 
-fn page_trim_offset(page: &PageFragment, prepress: &PrepressOptions) -> f32 {
+pub(super) fn page_trim_offset(page: &PageFragment, prepress: &PrepressOptions) -> f32 {
     let bleed = page.bleed_pt.max(0.0);
     let (marks, style) = effective_page_marks(page, prepress);
     let needs_slug = prepress.color_bars || prepress.page_info;
@@ -987,7 +1019,7 @@ fn page_label_for_fragment(page: &PageFragment) -> PageLabel {
 }
 
 /// Build PDF `Separation /All` registration color so printer marks appear on every separation plate.
-fn registration_krilla_color(cmyk_capable: bool) -> Color {
+pub(super) fn registration_krilla_color(cmyk_capable: bool) -> Color {
     let fallback = if cmyk_capable {
         cmyk::Color::new(255, 255, 255, 255).into()
     } else {
@@ -998,7 +1030,7 @@ fn registration_krilla_color(cmyk_capable: bool) -> Color {
 }
 
 /// Resolve an effective 8-bit `[c, m, y, k]` separation for `c` under `ctx`.
-fn resolve_cmyk_channels(c: &PaintColor, ctx: ColorRenderContext<'_>) -> [u8; 4] {
+pub(super) fn resolve_cmyk_channels(c: &PaintColor, ctx: ColorRenderContext<'_>) -> [u8; 4] {
     match c {
         PaintColor::Cmyk { c, m, y, k, .. } => [*c, *m, *y, *k],
         PaintColor::Rgba(rgba) => {
@@ -1044,7 +1076,7 @@ fn resolve_cmyk_channels(c: &PaintColor, ctx: ColorRenderContext<'_>) -> [u8; 4]
     }
 }
 
-fn to_krilla_color(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Color {
+pub(super) fn to_krilla_color(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Color {
     if let Some(plate) = ctx.separation_plate {
         let cmyk = resolve_cmyk_channels(c, ctx);
         let ink = plate.extract(cmyk);
@@ -1088,7 +1120,7 @@ fn to_krilla_color(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Color {
     }
 }
 
-fn to_krilla_fill(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Fill {
+pub(super) fn to_krilla_fill(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Fill {
     Fill {
         paint: to_krilla_color(c, ctx).into(),
         opacity: NormalizedF32::new(f32::from(c.alpha()) / 255.0).unwrap_or(NormalizedF32::ONE),
@@ -1096,7 +1128,11 @@ fn to_krilla_fill(c: &PaintColor, ctx: ColorRenderContext<'_>) -> Fill {
     }
 }
 
-fn to_krilla_stroke(c: &PaintColor, width_pt: f32, ctx: ColorRenderContext<'_>) -> Stroke {
+pub(super) fn to_krilla_stroke(
+    c: &PaintColor,
+    width_pt: f32,
+    ctx: ColorRenderContext<'_>,
+) -> Stroke {
     let width = if width_pt.is_finite() {
         width_pt.clamp(0.1, 1000.0)
     } else {
@@ -1110,266 +1146,7 @@ fn to_krilla_stroke(c: &PaintColor, width_pt: f32, ctx: ColorRenderContext<'_>) 
     }
 }
 
-fn run_lang_override<'a>(item: &'a DrawItem, doc_lang: Option<&str>) -> Option<&'a str> {
-    let DrawItem::TextRun {
-        lang: Some(run_lang),
-        ..
-    } = item
-    else {
-        return None;
-    };
-    let trimmed = run_lang.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if doc_lang.is_some_and(|dl| dl.eq_ignore_ascii_case(trimmed)) {
-        return None;
-    }
-    Some(trimmed)
-}
-
-fn wrap_ident_with_lang(ident: Identifier, lang: Option<&str>, target: &mut TagGroup) {
-    if let Some(lang) = lang {
-        let mut span = TagGroup::new(Tag::Span);
-        span.tag.set_lang(Some(lang.to_owned()));
-        span.push(ident);
-        target.push(span);
-    } else {
-        target.push(ident);
-    }
-}
-
-fn make_tag_group(tag: &SemanticTag, item: &DrawItem, is_ua1: bool) -> TagGroup {
-    match tag {
-        SemanticTag::Heading(level) => {
-            let lvl = NonZeroU16::new(u16::from((*level).clamp(1, 6))).unwrap_or(NonZeroU16::MIN);
-            let title = match item {
-                DrawItem::TextRun { text, .. } if !text.trim().is_empty() => {
-                    Some(text.trim().to_owned())
-                }
-                _ if is_ua1 => Some("Heading".to_owned()),
-                _ => None,
-            };
-            TagGroup::new(Tag::Hn(lvl, title))
-        }
-        SemanticTag::Paragraph => TagGroup::new(Tag::P),
-        SemanticTag::BlockQuote => TagGroup::new(Tag::BlockQuote),
-        SemanticTag::Code => TagGroup::new(Tag::Code),
-        SemanticTag::ListItem => TagGroup::new(Tag::LI),
-        SemanticTag::ListLabel => TagGroup::new(Tag::Lbl),
-        SemanticTag::ListBody => TagGroup::new(Tag::LBody),
-        SemanticTag::Formula { alt } => {
-            let alt_opt = if !alt.trim().is_empty() {
-                Some(alt.clone())
-            } else if is_ua1 {
-                Some("Formula".to_owned())
-            } else {
-                None
-            };
-            TagGroup::new(Tag::Formula(alt_opt))
-        }
-        SemanticTag::Table => TagGroup::new(Tag::Table),
-        SemanticTag::TableRow => TagGroup::new(Tag::TR),
-        SemanticTag::TableHeaderCell => TagGroup::new(Tag::TH(TableHeaderScope::Column)),
-        SemanticTag::TableDataCell => TagGroup::new(Tag::TD),
-        SemanticTag::StructuredTableCell(cell) => table_cell_group(cell),
-        SemanticTag::TableCaption { .. } => TagGroup::new(Tag::Caption),
-        SemanticTag::TableFooterBackground { .. } => TagGroup::new(Tag::Section),
-        SemanticTag::Figure { alt } => {
-            let alt_opt = if !alt.trim().is_empty() {
-                Some(alt.clone())
-            } else if is_ua1 {
-                Some("Figure".to_owned())
-            } else {
-                None
-            };
-            TagGroup::new(Tag::Figure(alt_opt))
-        }
-        SemanticTag::Footnote => TagGroup::new(Tag::Note),
-        SemanticTag::List
-        | SemanticTag::Section
-        | SemanticTag::Document
-        | SemanticTag::Artifact => TagGroup::new(Tag::Section),
-    }
-}
-
-fn span_attr(span: usize) -> Option<NonZeroU32> {
-    let span = u32::try_from(span).ok()?;
-    NonZeroU32::new(span).filter(|value| value.get() > 1)
-}
-
-fn table_cell_group(cell: &TableCellTag) -> TagGroup {
-    let rows = span_attr(cell.rowspan);
-    let columns = span_attr(cell.colspan);
-    if cell.header {
-        let scope = match cell.header_scope {
-            HeaderScope::Row => TableHeaderScope::Row,
-            HeaderScope::Column => TableHeaderScope::Column,
-        };
-        TagGroup::new(Tag::TH(scope).with_row_span(rows).with_col_span(columns))
-    } else {
-        TagGroup::new(Tag::TD.with_row_span(rows).with_col_span(columns))
-    }
-}
-
-struct TaggedTableRow {
-    cells: BTreeMap<usize, TagGroup>,
-    all_col_header: bool,
-}
-
-struct TaggedTable {
-    id: usize,
-    caption: Option<TagGroup>,
-    rows: BTreeMap<usize, TaggedTableRow>,
-}
-
-impl TaggedTable {
-    fn new(id: usize) -> Self {
-        Self {
-            id,
-            caption: None,
-            rows: BTreeMap::new(),
-        }
-    }
-
-    fn push_caption(&mut self, content: Identifier, lang: Option<&str>) {
-        let cap = self
-            .caption
-            .get_or_insert_with(|| TagGroup::new(Tag::Caption));
-        wrap_ident_with_lang(content, lang, cap);
-    }
-
-    fn push(&mut self, cell: &TableCellTag, content: Identifier, lang: Option<&str>) {
-        let row = self.rows.entry(cell.row).or_insert_with(|| TaggedTableRow {
-            cells: BTreeMap::new(),
-            all_col_header: true,
-        });
-        row.all_col_header &= cell.header && cell.header_scope == HeaderScope::Column;
-        let cell_group = row
-            .cells
-            .entry(cell.column)
-            .or_insert_with(|| table_cell_group(cell));
-        wrap_ident_with_lang(content, lang, cell_group);
-    }
-
-    fn finish(self, footer_rows: &BTreeSet<(usize, usize)>) -> TagGroup {
-        let mut table = TagGroup::new(Tag::Table);
-        // ISO 32000-1 Table 337 & PDF/UA-1 Clause 7.5 require Caption first inside Table.
-        if let Some(cap) = self.caption {
-            table.push(cap);
-        }
-        let mut thead_rows = Vec::new();
-        let mut tbody_rows = Vec::new();
-        let mut tfoot_rows = Vec::new();
-        let mut in_leading_header = true;
-        for (row_idx, row_data) in self.rows {
-            let mut tr = TagGroup::new(Tag::TR);
-            for cell in row_data.cells.into_values() {
-                tr.push(cell);
-            }
-            if footer_rows.contains(&(self.id, row_idx)) {
-                in_leading_header = false;
-                tfoot_rows.push(tr);
-            } else if in_leading_header && row_data.all_col_header {
-                thead_rows.push(tr);
-            } else {
-                in_leading_header = false;
-                tbody_rows.push(tr);
-            }
-        }
-        if tbody_rows.is_empty() && tfoot_rows.is_empty() {
-            for tr in thead_rows {
-                table.push(tr);
-            }
-        } else if !thead_rows.is_empty() || !tfoot_rows.is_empty() {
-            if !thead_rows.is_empty() {
-                let mut thead = TagGroup::new(Tag::THead);
-                for tr in thead_rows {
-                    thead.push(tr);
-                }
-                table.push(thead);
-            }
-            if !tbody_rows.is_empty() {
-                let mut tbody = TagGroup::new(Tag::TBody);
-                for tr in tbody_rows {
-                    tbody.push(tr);
-                }
-                table.push(tbody);
-            }
-            if !tfoot_rows.is_empty() {
-                let mut tfoot = TagGroup::new(Tag::TFoot);
-                for tr in tfoot_rows {
-                    tfoot.push(tr);
-                }
-                table.push(tfoot);
-            }
-        } else {
-            for tr in tbody_rows {
-                table.push(tr);
-            }
-        }
-        table
-    }
-}
-
-/// Accumulates contiguous list labels/bodies into a proper PDF/UA-1 `L -> LI -> (Lbl, LBody)` tree.
-struct TaggedList {
-    items: Vec<TagGroup>,
-    current_li: Option<(Option<TagGroup>, Option<TagGroup>)>,
-}
-
-impl TaggedList {
-    fn new() -> Self {
-        Self {
-            items: Vec::new(),
-            current_li: None,
-        }
-    }
-
-    fn flush_current_li(&mut self) {
-        if let Some((lbl, lbody)) = self.current_li.take() {
-            let mut li = TagGroup::new(Tag::LI);
-            if let Some(lbl) = lbl {
-                li.push(lbl);
-            }
-            if let Some(lbody) = lbody {
-                li.push(lbody);
-            }
-            self.items.push(li);
-        }
-    }
-
-    fn push_label(&mut self, ident: Identifier, lang: Option<&str>) {
-        self.flush_current_li();
-        let mut lbl = TagGroup::new(Tag::Lbl);
-        wrap_ident_with_lang(ident, lang, &mut lbl);
-        self.current_li = Some((Some(lbl), None));
-    }
-
-    fn push_body(&mut self, ident: Identifier, lang: Option<&str>) {
-        let entry = self.current_li.get_or_insert((None, None));
-        let lbody = entry.1.get_or_insert_with(|| TagGroup::new(Tag::LBody));
-        wrap_ident_with_lang(ident, lang, lbody);
-    }
-
-    fn push_legacy_item(&mut self, ident: Identifier, lang: Option<&str>) {
-        self.flush_current_li();
-        let mut li = TagGroup::new(Tag::LI);
-        wrap_ident_with_lang(ident, lang, &mut li);
-        self.items.push(li);
-    }
-
-    fn finish(mut self) -> TagGroup {
-        self.flush_current_li();
-        let mut list = TagGroup::new(Tag::L(ListNumbering::None));
-        for li in self.items {
-            list.push(li);
-        }
-        list
-    }
-}
-
-fn build_krilla_glyphs(
+pub(super) fn build_krilla_glyphs(
     glyphs: &[ShapedGlyph],
     text: &str,
     font_size_pt: f32,
@@ -1424,7 +1201,7 @@ fn build_krilla_glyphs(
         .collect()
 }
 
-fn push_circle_path(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
+pub(super) fn push_circle_path(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
     // 4-segment cubic Bezier approximation of a circle.
     const K: f32 = 0.552_284_8;
     let kr = K * r;
@@ -1436,7 +1213,11 @@ fn push_circle_path(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
     pb.close();
 }
 
-fn push_rounded_rect_path(pb: &mut PathBuilder, rect: crate::layout::RectPt, radius_pt: f32) {
+pub(super) fn push_rounded_rect_path(
+    pb: &mut PathBuilder,
+    rect: crate::layout::RectPt,
+    radius_pt: f32,
+) {
     let r = radius_pt.max(0.0).min(rect.w * 0.5).min(rect.h * 0.5);
     if r <= 0.05 {
         if let Some(rr) = Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
@@ -1464,399 +1245,6 @@ fn push_rounded_rect_path(pb: &mut PathBuilder, rect: crate::layout::RectPt, rad
 }
 
 /// Specification of a single spot color patch for commercial color bars.
-struct SpotSwatch {
-    name: String,
-    fallback_rgb: crate::inline::ColorRgba,
-    fallback_cmyk: Option<[u8; 4]>,
-}
-
-fn collect_document_spots(tree: &FragmentTree) -> Vec<SpotSwatch> {
-    let mut map: BTreeMap<String, (crate::inline::ColorRgba, Option<[u8; 4]>)> = BTreeMap::new();
-    let mut visit = |c: &PaintColor| {
-        if let PaintColor::Spot {
-            name,
-            fallback,
-            fallback_cmyk,
-            ..
-        } = c
-        {
-            map.entry(name.clone())
-                .or_insert((*fallback, *fallback_cmyk));
-        }
-    };
-    for page in &tree.pages {
-        for ti in &page.items {
-            match &ti.item {
-                DrawItem::Rect { fill, stroke, .. }
-                | DrawItem::RoundedRect { fill, stroke, .. }
-                | DrawItem::Path { fill, stroke, .. } => {
-                    if let Some(f) = fill {
-                        visit(f);
-                    }
-                    if let Some((s, _)) = stroke {
-                        visit(s);
-                    }
-                }
-                DrawItem::Line { color, .. } | DrawItem::TextRun { color, .. } => visit(color),
-                _ => {}
-            }
-        }
-    }
-    map.into_iter()
-        .map(|(name, (fallback_rgb, fallback_cmyk))| SpotSwatch {
-            name,
-            fallback_rgb,
-            fallback_cmyk,
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_print_marks(
-    surface: &mut Surface<'_>,
-    marks: crate::style::PageMarks,
-    style: MarkStyle,
-    fold_marks_x: &[f32],
-    offset: f32,
-    bleed: f32,
-    trim_w: f32,
-    trim_h: f32,
-    media_w: f32,
-    media_h: f32,
-    ctx: ColorRenderContext<'_>,
-    prepress: &PrepressOptions,
-    spots: &[SpotSwatch],
-    page_info_text: Option<&str>,
-    fonts: &FontBundle,
-    krilla_fonts: &[Font],
-    is_validated: bool,
-) {
-    let reg_color = registration_krilla_color(ctx.cmyk_capable);
-    let stroke_w = match style {
-        MarkStyle::Japanese => JP_TONBO_STROKE_PT,
-        MarkStyle::Western => 0.35,
-    };
-    let stroke = Stroke {
-        paint: reg_color.clone().into(),
-        width: stroke_w,
-        opacity: NormalizedF32::ONE,
-        line_cap: LineCap::Butt,
-        ..Default::default()
-    };
-
-    let x0 = offset;
-    let x1 = offset + trim_w;
-    let y0 = offset;
-    let y1 = offset + trim_h;
-    let mut pb = PathBuilder::new();
-
-    match style {
-        MarkStyle::Western => {
-            if marks.crop {
-                let gap = bleed + 2.0;
-                let len = 12.0_f32;
-
-                // Top-left
-                pb.move_to(x0 - gap - len, y0);
-                pb.line_to(x0 - gap, y0);
-                pb.move_to(x0, y0 - gap - len);
-                pb.line_to(x0, y0 - gap);
-
-                // Top-right
-                pb.move_to(x1 + gap, y0);
-                pb.line_to(x1 + gap + len, y0);
-                pb.move_to(x1, y0 - gap - len);
-                pb.line_to(x1, y0 - gap);
-
-                // Bottom-left
-                pb.move_to(x0 - gap - len, y1);
-                pb.line_to(x0 - gap, y1);
-                pb.move_to(x0, y1 + gap);
-                pb.line_to(x0, y1 + gap + len);
-
-                // Bottom-right
-                pb.move_to(x1 + gap, y1);
-                pb.line_to(x1 + gap + len, y1);
-                pb.move_to(x1, y1 + gap);
-                pb.line_to(x1, y1 + gap + len);
-            }
-
-            if marks.cross {
-                let r = 3.0_f32;
-                let arm = 5.0_f32;
-                let pad_half = (offset - bleed) * 0.5;
-                let centers = [
-                    (media_w * 0.5, pad_half),
-                    (media_w * 0.5, media_h - pad_half),
-                    (pad_half, media_h * 0.5),
-                    (media_w - pad_half, media_h * 0.5),
-                ];
-                for (cx, cy) in centers {
-                    push_circle_path(&mut pb, cx, cy, r);
-                    pb.move_to(cx - arm, cy);
-                    pb.line_to(cx + arm, cy);
-                    pb.move_to(cx, cy - arm);
-                    pb.line_to(cx, cy + arm);
-                }
-            }
-        }
-        MarkStyle::Japanese => {
-            let len = JP_TONBO_LEN_PT;
-            if marks.crop {
-                if bleed > 0.01 {
-                    let b = bleed;
-                    // Top-left double L-shaped corner tonbo (inner trim + outer bleed)
-                    pb.move_to(x0 - b - len, y0);
-                    pb.line_to(x0 - b, y0);
-                    pb.move_to(x0 - b, y0 - b - len);
-                    pb.line_to(x0 - b, y0);
-                    pb.move_to(x0, y0 - b - len);
-                    pb.line_to(x0, y0 - b);
-                    pb.move_to(x0 - b - len, y0 - b);
-                    pb.line_to(x0, y0 - b);
-
-                    // Top-right
-                    pb.move_to(x1 + b, y0);
-                    pb.line_to(x1 + b + len, y0);
-                    pb.move_to(x1 + b, y0 - b - len);
-                    pb.line_to(x1 + b, y0);
-                    pb.move_to(x1, y0 - b - len);
-                    pb.line_to(x1, y0 - b);
-                    pb.move_to(x1, y0 - b);
-                    pb.line_to(x1 + b + len, y0 - b);
-
-                    // Bottom-left
-                    pb.move_to(x0 - b - len, y1);
-                    pb.line_to(x0 - b, y1);
-                    pb.move_to(x0 - b, y1);
-                    pb.line_to(x0 - b, y1 + b + len);
-                    pb.move_to(x0, y1 + b);
-                    pb.line_to(x0, y1 + b + len);
-                    pb.move_to(x0 - b - len, y1 + b);
-                    pb.line_to(x0, y1 + b);
-
-                    // Bottom-right
-                    pb.move_to(x1 + b, y1);
-                    pb.line_to(x1 + b + len, y1);
-                    pb.move_to(x1 + b, y1);
-                    pb.line_to(x1 + b, y1 + b + len);
-                    pb.move_to(x1, y1 + b);
-                    pb.line_to(x1, y1 + b + len);
-                    pb.move_to(x1, y1 + b);
-                    pb.line_to(x1 + b + len, y1 + b);
-                } else {
-                    // Bleed == 0 fallback: single-line corner marks offset 3mm outside trim box.
-                    let gap = 3.0 * MM_TO_PT;
-                    let slen = len - gap;
-                    // Top-left
-                    pb.move_to(x0 - gap - slen, y0);
-                    pb.line_to(x0 - gap, y0);
-                    pb.move_to(x0, y0 - gap - slen);
-                    pb.line_to(x0, y0 - gap);
-                    // Top-right
-                    pb.move_to(x1 + gap, y0);
-                    pb.line_to(x1 + gap + slen, y0);
-                    pb.move_to(x1, y0 - gap - slen);
-                    pb.line_to(x1, y0 - gap);
-                    // Bottom-left
-                    pb.move_to(x0 - gap - slen, y1);
-                    pb.line_to(x0 - gap, y1);
-                    pb.move_to(x0, y1 + gap);
-                    pb.line_to(x0, y1 + gap + slen);
-                    // Bottom-right
-                    pb.move_to(x1 + gap, y1);
-                    pb.line_to(x1 + gap + slen, y1);
-                    pb.move_to(x1, y1 + gap);
-                    pb.line_to(x1, y1 + gap + slen);
-                }
-            }
-
-            if marks.cross {
-                let b = bleed;
-                let d_c = b + len * 0.5;
-                let s_long_h = (12.0 * MM_TO_PT).min((trim_w * 0.25).max(3.0 * MM_TO_PT));
-                let s_long_v = (12.0 * MM_TO_PT).min((trim_h * 0.25).max(3.0 * MM_TO_PT));
-                let r_c = 1.5 * MM_TO_PT;
-                let mx = x0 + trim_w * 0.5;
-                let my = y0 + trim_h * 0.5;
-                let center_has_fold = fold_marks_x
-                    .iter()
-                    .any(|&fx| (fx - trim_w * 0.5).abs() < 0.5);
-
-                // Top center tonbo
-                let tc_y = y0 - d_c;
-                pb.move_to(mx - s_long_h, tc_y);
-                pb.line_to(mx + s_long_h, tc_y);
-                if !center_has_fold {
-                    pb.move_to(mx, y0 - b - len);
-                    pb.line_to(mx, y0 - b);
-                }
-                push_circle_path(&mut pb, mx, tc_y, r_c);
-
-                // Bottom center tonbo
-                let bc_y = y1 + d_c;
-                pb.move_to(mx - s_long_h, bc_y);
-                pb.line_to(mx + s_long_h, bc_y);
-                if !center_has_fold {
-                    pb.move_to(mx, y1 + b);
-                    pb.line_to(mx, y1 + b + len);
-                }
-                push_circle_path(&mut pb, mx, bc_y, r_c);
-
-                // Left center tonbo
-                let lc_x = x0 - d_c;
-                pb.move_to(lc_x, my - s_long_v);
-                pb.line_to(lc_x, my + s_long_v);
-                pb.move_to(x0 - b - len, my);
-                pb.line_to(x0 - b, my);
-                push_circle_path(&mut pb, lc_x, my, r_c);
-
-                // Right center tonbo
-                let rc_x = x1 + d_c;
-                pb.move_to(rc_x, my - s_long_v);
-                pb.line_to(rc_x, my + s_long_v);
-                pb.move_to(x1 + b, my);
-                pb.line_to(x1 + b + len, my);
-                push_circle_path(&mut pb, rc_x, my, r_c);
-            }
-        }
-    }
-
-    if let Some(path) = pb.finish() {
-        surface.set_fill(None);
-        surface.set_stroke(Some(stroke));
-        surface.draw_path(&path);
-    }
-
-    // Registration-color dashed spine fold/crease marks (折りトンボ) strictly outside /BleedBox.
-    if !fold_marks_x.is_empty() && offset > bleed + 2.0 {
-        let mut fold_pb = PathBuilder::new();
-        let (gap, len) = match style {
-            MarkStyle::Japanese => (bleed, JP_TONBO_LEN_PT.min((offset - bleed).max(0.0))),
-            MarkStyle::Western => (bleed + 2.0, 12.0_f32.min((offset - bleed - 2.0).max(0.0))),
-        };
-        if len > 0.5 {
-            for &fx in fold_marks_x {
-                if fx > 0.0 && fx < trim_w {
-                    let x = x0 + fx;
-                    fold_pb.move_to(x, y0 - gap - len);
-                    fold_pb.line_to(x, y0 - gap);
-                    fold_pb.move_to(x, y1 + gap);
-                    fold_pb.line_to(x, y1 + gap + len);
-                }
-            }
-        }
-        if let Some(path) = fold_pb.finish() {
-            let fold_stroke = Stroke {
-                paint: reg_color.clone().into(),
-                width: stroke_w,
-                opacity: NormalizedF32::ONE,
-                line_cap: LineCap::Butt,
-                dash: Some(StrokeDash {
-                    array: vec![3.0, 2.0],
-                    offset: 0.0,
-                }),
-                ..Default::default()
-            };
-            surface.set_fill(None);
-            surface.set_stroke(Some(fold_stroke));
-            surface.draw_path(&path);
-        }
-    }
-
-    // Optional CMYK + spot color bars placed in the top mark margin left of center tonbo.
-    if prepress.color_bars {
-        let patch = 3.5 * MM_TO_PT;
-        let start_x = x0 + 2.0 * MM_TO_PT;
-        let max_x = x0 + trim_w * 0.5 - 15.0 * MM_TO_PT;
-        let bar_y = (y0 - bleed - 6.5 * MM_TO_PT).max(1.5 * MM_TO_PT);
-        let mut swatches: Vec<Color> = if ctx.cmyk_capable {
-            vec![
-                cmyk::Color::new(255, 0, 0, 0).into(),
-                cmyk::Color::new(0, 255, 0, 0).into(),
-                cmyk::Color::new(0, 0, 255, 0).into(),
-                cmyk::Color::new(0, 0, 0, 255).into(),
-                cmyk::Color::new(128, 0, 0, 0).into(),
-                cmyk::Color::new(0, 128, 0, 0).into(),
-                cmyk::Color::new(0, 0, 128, 0).into(),
-                cmyk::Color::new(0, 0, 0, 128).into(),
-            ]
-        } else {
-            vec![
-                rgb::Color::new(0, 174, 239).into(),
-                rgb::Color::new(236, 0, 140).into(),
-                rgb::Color::new(255, 242, 0).into(),
-                rgb::Color::new(0, 0, 0).into(),
-            ]
-        };
-        for sp in spots {
-            let alt = if ctx.cmyk_capable
-                && let Some([c, m, y, k]) = sp.fallback_cmyk
-            {
-                cmyk::Color::new(c, m, y, k).into()
-            } else {
-                rgb::Color::new(sp.fallback_rgb.r, sp.fallback_rgb.g, sp.fallback_rgb.b).into()
-            };
-            let space = SeparationSpace::new(SeparationColorant::Custom(sp.name.clone()), alt);
-            swatches.push(separation::Color::new(255, space).into());
-        }
-        let border_stroke = Stroke {
-            paint: reg_color.clone().into(),
-            width: 0.25,
-            opacity: NormalizedF32::ONE,
-            ..Default::default()
-        };
-        for (i, swatch_col) in swatches.into_iter().enumerate() {
-            let px = start_x + (i as f32) * patch;
-            if px + patch > max_x {
-                break;
-            }
-            if let Some(r) = Rect::from_xywh(px, bar_y, patch, patch) {
-                let mut spb = PathBuilder::new();
-                spb.push_rect(r);
-                if let Some(path) = spb.finish() {
-                    surface.set_fill(Some(Fill {
-                        paint: swatch_col.into(),
-                        opacity: NormalizedF32::ONE,
-                        rule: FillRule::NonZero,
-                    }));
-                    surface.set_stroke(Some(border_stroke.clone()));
-                    surface.draw_path(&path);
-                }
-            }
-        }
-    }
-
-    // Optional registration-color page info slug in the bottom mark margin.
-    if prepress.page_info
-        && let Some(info_text) = page_info_text
-        && !info_text.is_empty()
-        && let Some(font) = krilla_fonts.first()
-    {
-        let slug_size = 5.5_f32;
-        let run = fonts.shape_run(crate::font::FontId(0), info_text, slug_size);
-        let kg = build_krilla_glyphs(&run.glyphs, info_text, slug_size, is_validated);
-        if !kg.is_empty() {
-            let slug_x = x0 + 2.0 * MM_TO_PT;
-            let slug_y = (y1 + bleed + 7.0 * MM_TO_PT).min(media_h - 1.5 * MM_TO_PT);
-            surface.set_fill(Some(Fill {
-                paint: reg_color.into(),
-                opacity: NormalizedF32::ONE,
-                rule: FillRule::NonZero,
-            }));
-            surface.set_stroke(None);
-            surface.draw_glyphs(
-                Point::from_xy(slug_x, slug_y),
-                &kg,
-                font.clone(),
-                info_text,
-                slug_size,
-                false,
-            );
-        }
-    }
-}
-
 fn build_configuration(standard: PdfStandard) -> Result<Configuration, TypesetError> {
     let builder = match standard {
         PdfStandard::Default => return Ok(Configuration::default()),
@@ -3481,349 +2869,6 @@ fn build_krilla_gradient_stops(
             }
         })
         .collect()
-}
-
-fn draw_layout_debug_overlay(
-    surface: &mut Surface<'_>,
-    page_frag: &crate::layout::PageFragment,
-    trim_w: f32,
-    trim_h: f32,
-    color_ctx: ColorRenderContext<'_>,
-) {
-    use crate::{inline::ColorRgba, layout::RectPt};
-    let cyan_guide = if color_ctx.cmyk_capable {
-        PaintColor::Cmyk {
-            c: 255,
-            m: 0,
-            y: 0,
-            k: 0,
-            a: 180,
-        }
-    } else {
-        PaintColor::Rgba(ColorRgba {
-            r: 0,
-            g: 170,
-            b: 220,
-            a: 180,
-        })
-    };
-    let cyan_grid = if color_ctx.cmyk_capable {
-        PaintColor::Cmyk {
-            c: 255,
-            m: 0,
-            y: 0,
-            k: 0,
-            a: 90,
-        }
-    } else {
-        PaintColor::Rgba(ColorRgba {
-            r: 0,
-            g: 170,
-            b: 220,
-            a: 90,
-        })
-    };
-    let overflow_fill = if color_ctx.cmyk_capable {
-        PaintColor::Cmyk {
-            c: 0,
-            m: 255,
-            y: 0,
-            k: 0,
-            a: 46,
-        }
-    } else {
-        PaintColor::Rgba(ColorRgba {
-            r: 230,
-            g: 20,
-            b: 90,
-            a: 46,
-        })
-    };
-    let overflow_stroke = if color_ctx.cmyk_capable {
-        PaintColor::Cmyk {
-            c: 0,
-            m: 255,
-            y: 0,
-            k: 0,
-            a: 230,
-        }
-    } else {
-        PaintColor::Rgba(ColorRgba {
-            r: 220,
-            g: 10,
-            b: 80,
-            a: 230,
-        })
-    };
-
-    let content_x = page_frag.margin_pt.left;
-    let content_y = page_frag.margin_pt.top;
-    let content_w = (trim_w - page_frag.margin_pt.left - page_frag.margin_pt.right).max(1.0);
-    let content_h = (trim_h - page_frag.margin_pt.top - page_frag.margin_pt.bottom).max(1.0);
-
-    // 1. Margin / content area dashed frame.
-    let mut frame_pb = PathBuilder::new();
-    push_rounded_rect_path(
-        &mut frame_pb,
-        RectPt {
-            x: content_x,
-            y: content_y,
-            w: content_w,
-            h: content_h,
-        },
-        0.0,
-    );
-    if let Some(path) = frame_pb.finish() {
-        let mut stroke = to_krilla_stroke(&cyan_guide, 0.4, color_ctx);
-        stroke.dash = Some(StrokeDash {
-            array: vec![3.0, 2.0],
-            offset: 0.0,
-        });
-        surface.set_fill(None);
-        surface.set_stroke(Some(stroke));
-        surface.draw_path(&path);
-    }
-
-    // 2. Active baseline grid hairlines.
-    if let Some(pitch) = page_frag.baseline_grid_pt.filter(|p| *p >= 4.0) {
-        let mut grid_pb = PathBuilder::new();
-        let bottom = content_y + content_h;
-        let mut y = content_y + pitch * 0.75;
-        let mut guard = 0usize;
-        while y <= bottom + 0.25 && guard < 400 {
-            grid_pb.move_to(content_x, y);
-            grid_pb.line_to(content_x + content_w, y);
-            y += pitch;
-            guard += 1;
-        }
-        if let Some(path) = grid_pb.finish() {
-            surface.set_fill(None);
-            surface.set_stroke(Some(to_krilla_stroke(&cyan_grid, 0.25, color_ctx)));
-            surface.draw_path(&path);
-        }
-    }
-
-    // 3. Overflow highlight markers.
-    for rect in crate::layout::find_page_overflow_rects(page_frag) {
-        let mut pb = PathBuilder::new();
-        push_rounded_rect_path(&mut pb, rect, 0.0);
-        if let Some(path) = pb.finish() {
-            surface.set_fill(Some(to_krilla_fill(&overflow_fill, color_ctx)));
-            surface.set_stroke(Some(to_krilla_stroke(&overflow_stroke, 0.75, color_ctx)));
-            surface.draw_path(&path);
-        }
-    }
-}
-
-/// Draw a non-destructive Total Area Coverage (TAC) & overprint visual proof heatmap overlay.
-#[allow(clippy::too_many_arguments)]
-fn draw_tac_heatmap_overlay(
-    surface: &mut Surface<'_>,
-    page_frag: &crate::layout::PageFragment,
-    trim_w: f32,
-    color_ctx: ColorRenderContext<'_>,
-    prepress: &PrepressOptions,
-    fonts: &FontBundle,
-    krilla_fonts: &[Font],
-    is_validated: bool,
-) {
-    use crate::{inline::ColorRgba, layout::RectPt};
-
-    let overlay_ctx = ColorRenderContext {
-        separation_plate: None,
-        ..color_ctx
-    };
-    let warn_fill = PaintColor::Rgba(ColorRgba {
-        r: 245,
-        g: 165,
-        b: 0,
-        a: 85,
-    });
-    let warn_stroke = PaintColor::Rgba(ColorRgba {
-        r: 215,
-        g: 120,
-        b: 0,
-        a: 230,
-    });
-    let err_fill = PaintColor::Rgba(ColorRgba {
-        r: 220,
-        g: 20,
-        b: 20,
-        a: 95,
-    });
-    let err_stroke = PaintColor::Rgba(ColorRgba {
-        r: 190,
-        g: 0,
-        b: 0,
-        a: 245,
-    });
-    let op_stroke = PaintColor::Rgba(ColorRgba {
-        r: 0,
-        g: 155,
-        b: 75,
-        a: 210,
-    });
-
-    let paint_tac_pct = |p: &PaintColor| -> u16 {
-        let [c, m, y, k] = resolve_cmyk_channels(p, color_ctx);
-        let sum = u32::from(c) + u32::from(m) + u32::from(y) + u32::from(k);
-        ((sum as f32 / 255.0) * 100.0).round() as u16
-    };
-
-    let mut page_max_tac: u16 = 0;
-    let mut op_stack: Vec<OverprintMode> = Vec::new();
-
-    for tagged in &page_frag.items {
-        if let DrawItem::PrepressPush { overprint, .. } = &tagged.item {
-            op_stack.push(*overprint);
-            continue;
-        }
-        if matches!(&tagged.item, DrawItem::PrepressPop) {
-            op_stack.pop();
-            continue;
-        }
-        let cur_op = op_stack.last().copied().unwrap_or(OverprintMode::Auto);
-        let (bbox, max_item_tac) = match &tagged.item {
-            DrawItem::Rect { rect, fill, stroke }
-            | DrawItem::RoundedRect {
-                rect, fill, stroke, ..
-            } => {
-                let mut t = 0u16;
-                if let Some(f) = fill {
-                    t = t.max(paint_tac_pct(f));
-                }
-                if let Some((sc, _)) = stroke {
-                    t = t.max(paint_tac_pct(sc));
-                }
-                (Some(*rect), t)
-            }
-            DrawItem::TextRun {
-                x,
-                baseline_y,
-                font_size_pt,
-                advance_pt,
-                color,
-                rotation_deg,
-                glyphs,
-                ..
-            } => {
-                let t = paint_tac_pct(color);
-                let rect = if vertical_advance(*rotation_deg, glyphs) {
-                    RectPt {
-                        x: *x - *font_size_pt * 0.5,
-                        y: *baseline_y,
-                        w: *font_size_pt,
-                        h: advance_pt.max(*font_size_pt),
-                    }
-                } else {
-                    RectPt {
-                        x: *x,
-                        y: *baseline_y - *font_size_pt * 0.85,
-                        w: advance_pt.max(*font_size_pt * 0.5),
-                        h: *font_size_pt * 1.1,
-                    }
-                };
-                (Some(rect), t)
-            }
-            DrawItem::LinearGradient { rect, stops, .. }
-            | DrawItem::RadialGradient { rect, stops, .. } => {
-                let t = stops
-                    .iter()
-                    .map(|s| paint_tac_pct(&s.effective_paint()))
-                    .max()
-                    .unwrap_or(0);
-                (Some(*rect), t)
-            }
-            _ => (None, 0),
-        };
-        page_max_tac = page_max_tac.max(max_item_tac);
-        if let Some(rect) = bbox
-            && rect.w > 0.0
-            && rect.h > 0.0
-        {
-            if max_item_tac > prepress.tac_error_pct {
-                let mut pb = PathBuilder::new();
-                push_rounded_rect_path(&mut pb, rect, 0.0);
-                if let Some(path) = pb.finish() {
-                    surface.set_fill(Some(to_krilla_fill(&err_fill, overlay_ctx)));
-                    surface.set_stroke(Some(to_krilla_stroke(&err_stroke, 0.9, overlay_ctx)));
-                    surface.draw_path(&path);
-                }
-            } else if max_item_tac > prepress.tac_warning_pct {
-                let mut pb = PathBuilder::new();
-                push_rounded_rect_path(&mut pb, rect, 0.0);
-                if let Some(path) = pb.finish() {
-                    surface.set_fill(Some(to_krilla_fill(&warn_fill, overlay_ctx)));
-                    surface.set_stroke(Some(to_krilla_stroke(&warn_stroke, 0.75, overlay_ctx)));
-                    surface.draw_path(&path);
-                }
-            }
-            if matches!(
-                cur_op,
-                OverprintMode::Fill | OverprintMode::Stroke | OverprintMode::All
-            ) {
-                let mut pb = PathBuilder::new();
-                push_rounded_rect_path(&mut pb, rect, 0.0);
-                if let Some(path) = pb.finish() {
-                    let mut st = to_krilla_stroke(&op_stroke, 0.6, overlay_ctx);
-                    st.dash = Some(StrokeDash {
-                        array: vec![2.5, 1.5],
-                        offset: 0.0,
-                    });
-                    surface.set_fill(None);
-                    surface.set_stroke(Some(st));
-                    surface.draw_path(&path);
-                }
-            }
-        }
-    }
-
-    // Legend banner in top trim margin.
-    let legend = format!(
-        "TAC HEATMAP  Warn >{}% (Amber)  Err >{}% (Red)  Overprint (Green)  Page Max: {}%",
-        prepress.tac_warning_pct, prepress.tac_error_pct, page_max_tac
-    );
-    let banner_rect = RectPt {
-        x: 6.0,
-        y: 4.0,
-        w: (trim_w - 12.0).max(40.0),
-        h: 11.0,
-    };
-    let mut pb = PathBuilder::new();
-    push_rounded_rect_path(&mut pb, banner_rect, 2.0);
-    if let Some(path) = pb.finish() {
-        let bg = PaintColor::Rgba(ColorRgba {
-            r: 25,
-            g: 25,
-            b: 28,
-            a: 215,
-        });
-        surface.set_fill(Some(to_krilla_fill(&bg, overlay_ctx)));
-        surface.set_stroke(None);
-        surface.draw_path(&path);
-    }
-    if let Some(fid) = fonts.select_font_for_char_family('A', None, false, false, false)
-        && let Some(kfont) = krilla_fonts.get(fid.0)
-    {
-        let shaped = fonts.shape_run(fid, &legend, 6.5);
-        let glyphs = build_krilla_glyphs(&shaped.glyphs, &legend, 6.5, is_validated);
-        let white = PaintColor::Rgba(ColorRgba {
-            r: 255,
-            g: 255,
-            b: 255,
-            a: 255,
-        });
-        surface.set_fill(Some(to_krilla_fill(&white, overlay_ctx)));
-        surface.set_stroke(None);
-        surface.draw_glyphs(
-            Point::from_xy(10.0, 11.8),
-            &glyphs,
-            kfont.clone(),
-            &legend,
-            6.5,
-            false,
-        );
-    }
 }
 
 fn build_hierarchical_outline(

@@ -35,6 +35,7 @@ pub mod math;
 pub mod pdf;
 pub mod style;
 pub(crate) mod svg_compat;
+pub(crate) mod util;
 pub mod vertical;
 pub mod wasm;
 pub mod webpub;
@@ -135,11 +136,15 @@ pub fn prepare_document(html: &str, extra_css: &[&str]) -> TypesetDocument {
             .filter(|wm| wm.is_vertical())
             .unwrap_or(doc_wm)
     };
-    let root_vars = dom
+    let (root_vars, root_fs) = dom
         .document_element()
-        .map(|id| styled.style(id).custom_properties.clone())
-        .unwrap_or_default();
-    let page_masters = PageMasterSet::from_stylesheet_with_root_vars(&stylesheet, root_vars);
+        .map(|id| {
+            let st = styled.style(id);
+            (st.custom_properties.clone(), st.font_size_pt)
+        })
+        .unwrap_or_else(|| (std::collections::BTreeMap::new(), 12.0));
+    let page_masters =
+        PageMasterSet::from_stylesheet_with_root_context(&stylesheet, root_vars, root_fs);
     let box_tree = build_box_tree(&dom, &styled);
 
     TypesetDocument {

@@ -86,6 +86,29 @@ impl EpubWritingMode {
             Self::HorizontalLtr | Self::HorizontalRtl | Self::Auto => None,
         }
     }
+
+    /// Parse a case-insensitive EPUB writing-mode identifier (`auto`, `horizontal`,
+    /// `horizontal-rtl`, `vertical-rl`, or `vertical-lr`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "horizontal" | "horizontal-ltr" | "horizontal-tb" | "ltr" => Ok(Self::HorizontalLtr),
+            "horizontal-rtl" | "rtl" => Ok(Self::HorizontalRtl),
+            "vertical" | "vertical-rl" | "vrtl" => Ok(Self::VerticalRl),
+            "vertical-lr" | "vltr" => Ok(Self::VerticalLr),
+            other => Err(format!(
+                "unknown EPUB writing mode {other:?}; expected auto, horizontal, vertical-rl, vertical-lr, or horizontal-rtl"
+            )),
+        }
+    }
+}
+
+impl std::str::FromStr for EpubWritingMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
 }
 
 /// Binary asset packaged inside `OEBPS/` (e.g. cover image, diagram image, or embedded font).

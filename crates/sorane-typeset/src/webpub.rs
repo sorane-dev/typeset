@@ -91,18 +91,7 @@ pub fn parse_webpub_manifest(json_str: &str) -> Result<WebPubManifest, TypesetEr
 }
 
 fn escape_html_attr(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    crate::util::escape_html_text(raw)
 }
 
 fn extract_body_inner_html(html: &str) -> &str {
@@ -264,22 +253,8 @@ fn scoped_dup_id(chapter_idx: usize, id: &str) -> String {
 }
 
 fn find_start_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(i + 1);
-        }
-        i += 1;
-    }
-    None
+    let tail = std::str::from_utf8(bytes.get(start + 1..)?).ok()?;
+    crate::util::find_html_tag_end(tail).map(|rel| start + 1 + rel + 1)
 }
 
 fn rewrite_start_tag_attrs(
@@ -1080,17 +1055,7 @@ pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Pat
 }
 
 pub(crate) fn find_html_tag_end(s: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (i, b) in s.bytes().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i),
-            None => {}
-        }
-    }
-    None
+    crate::util::find_html_tag_end(s)
 }
 
 fn rewrite_img_src_tag(

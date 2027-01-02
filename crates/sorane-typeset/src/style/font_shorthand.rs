@@ -4,7 +4,7 @@
 
 use cssparser::{Parser, Token};
 
-use super::cascade::resolve_font_size_pt;
+use super::properties::resolve_font_size_pt;
 use crate::css::values::parse_length_percentage;
 
 /// Keep quoted families, embedded slashes and math expressions intact.
