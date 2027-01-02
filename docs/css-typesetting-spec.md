@@ -154,21 +154,22 @@ HTML から PDF を生成する場合、明示したタイトルと言語を優�
 
 | Markdown 記法 | `sorane-mark` 出力 HTML/CSS 契約 | CSS 組版マッピング | ステータス |
 | --- | --- | --- | --- |
-| `{漢字\|かんじ}`, `漢字《かんじ》`, `｜親文字《よみ》` | `<ruby>親文字<rt>よみ</rt></ruby>` | ルビ組版（肩付き/中付き/はみ出し制御） | `Supported` |
-| `《《傍点》》`, `[傍点]{.em}`, `[傍点]{.emphasis}` | `<span class="sorane-emphasis">` | `text-emphasis: filled dot` | `Supported` |
+| `{漢字\|かんじ}`, `{親\|上\|下}`（青空文庫 `漢字《かんじ》` / `｜親文字《よみ》` は `--dialect aozora`） | `<ruby>親文字<rt>よみ</rt></ruby>`（両面ルビ `<rtc>` 対応） | ルビ組版（肩付き/中付き/はみ出し制御・`vertical-rl` 反対側 `<rtc>`） | `Supported` |
+| `[傍点]{.em}`, `[傍点]{.emphasis}`（青空文庫 `《《傍点》》` は `--dialect aozora`） | `<span class="sorane-emphasis">` | `text-emphasis: filled dot` | `Supported` |
 | `[25]{.tcy}` | `<span class="sorane-tcy">` | `text-combine-upright: all` | `Supported` |
+| `[割注]{.warichu}`, `[頭]{.dropcap}`, `[SC]{.smallcaps}`, `[レ]{.kaeriten}`, `[ク]{.okurigana}`, `[―]{.tateten}`, `[保持]{.nobr}`, `[123]{.horizontal}` | `.sorane-warichu`, `.sorane-dropcap`, `.sorane-smallcaps`, `.sorane-*` | 縦組二行割注・先頭ドロップキャップ回り込み・漢文/組版装飾 | `Supported` |
 | IVS 異体字シーケンス（`U+E0100`〜`U+E01EF`） | UTF-8 非破壊保持（ルビ親文字内も含む） | `harfrust` / `skrifa` OpenType cmap Format 14 そのまま描画 | `Supported` |
 
 ### 見出し・目次・脚注・参照・引用
 
 | Markdown 記法 | `sorane-mark` 出力 HTML/CSS 契約 | CSS 組版マッピング | ステータス |
 | --- | --- | --- | --- |
-| `[TOC]` / `::: toc` | `<nav class="table-of-contents" role="doc-toc">` | `leader('.') target-counter(attr(href url), page)` | `Supported` |
+| `:::toc` / `::: toc`（`[TOC]` は `--dialect vfm`） | `<nav class="table-of-contents" role="doc-toc">` | `leader('.') target-counter(attr(href url), page)` | `Supported` |
 | `::: bibliography` | `<section class="sorane-bibliography" role="doc-bibliography">` | 参考文献ブロック | `Supported` |
-| `[^id]` 脚注 | `InlinePaged`: `<span class="footnote" role="doc-footnote">` / `Endnotes`: 文末リスト | `float: footnote`, `@footnote`, `::footnote-call`, `::footnote-marker` | `Supported` |
+| `[^id]` 脚注・インライン脚注 `^[...]` | `InlinePaged`: `<span class="footnote" role="doc-footnote">` / `Endnotes`: 文末リスト | `float: footnote`, `@footnote`, `::footnote-call`, `::footnote-marker` | `Supported` |
 | `[^en-...]` 文末注の自動分離 | 脚注と独立採番し、`InlinePaged` 時も `<section class="sorane-endnotes" role="doc-endnotes">` へ分離（`id="sorane-en-N"` / `role="doc-endnote"`） | 文末注セクション | `Supported` |
 | `{#fig:id}` / `{#tbl:id}` / `{#eq:id}` / `{#sec:id}` + `@fig:id` 等 | `<a class="sorane-xref" href="#...">`（`sectionize: true` 時） | `target-counter(attr(href url), page)` | `Supported` |
-| `[@key]`, `{{cite:...}}`, 型付き参照 `[[req:...]]`, Obsidian `[[...]]` / `![[...]]`, `[[term:...]]` | アンカーリンク・引用リスト整形 | 相互参照・文献リスト | `Supported` |
+| `[@key]`, `{{cite:...}}`, 型付き参照 `[[req:...]]`, `[[term:...]]`（Obsidian `[[...]]` / `![[...]]` は `--dialect obsidian`） | アンカーリンク・引用リスト整形 | 相互参照・文献リスト | `Supported` |
 | 段落属性 `{#id align=left\|center\|right\|justify\|both\|distribute}`（`text-align=` 含む） | `<p id="..." class="sorane-align-...">`（`{{seq:...}}` 段落は既存の `align="..."` 互換維持） | `id` 属性と `text-align` / `text-align-last` | `Supported` |
 | `::: bibliography <locale>` | `<ol class="bibliography ..." lang="..." data-locale="...">`（BCP 47 / Word LCID `1041`→`ja-JP` 等対応） | ロケール指定付き参考文献 | `Supported` |
 
@@ -176,10 +177,10 @@ HTML から PDF を生成する場合、明示したタイトルと言語を優�
 
 | Markdown 記法 | `sorane-mark` 出力 HTML/CSS 契約 | CSS 組版マッピング | ステータス |
 | --- | --- | --- | --- |
-| `:::info`, `:::note`, `:::tip`, `:::warning`, `:::caution`, `:::danger`, `:::message`, `> [!NOTE\|+\|-]` | `<aside class="callout ...">` / `<details class="callout ...">` | `break-inside: avoid` | `Supported` |
-| `:::details`, `:::tabs`/`:::tab`, `:::steps`, `:::columns`/`:::column`, `:::cards`/`:::card`, `:::lead`, `:::center`, `:::align`, `:::requirement` | 各種セマンティックコンテナ（印刷時 `tabs` は全パネル展開） | Block / Grid / `break-inside: avoid` | `Supported` |
+| `:::note`, `:::tip`, `:::important`, `:::warning`, `:::caution`, `:::details`（`+`/`-` 折りたたみ対応。旧 `:::info`/`:::message`/`:::danger`/`> [!NOTE]` は `--dialect`） | `<aside class="callout callout-*">` / `<details class="callout callout-*">` | 5 トーン既定色・縦組 `<details>` クローム・`break-inside: avoid` | `Supported` |
+| `:::theorem`, `:::lemma`, `:::proposition`, `:::corollary`, `:::proof`, `:::epigraph`, `:::frontmatter`〜`:::backmatter`, `:::tabs`/`:::tab`, `:::steps`, `:::columns`/`:::column`, `:::cards`/`:::card`, `:::lead`, `:::center`, `:::align`, `:::requirement` | 各種セマンティックコンテナ（`.sorane-qed`, `data-matter`, 印刷時 `tabs` は全パネル展開） | Block / Grid / 右寄せ `.sorane-qed` フロート・`break-inside: avoid` | `Supported` |
 | エディション制御（`:::internal-only`, `:::redacted`, `:::answer`, `:::instructor-only`, `:::only`, `:::exclude`, `:::include`, `:::handout`, `:::notes`） | 前処理で選択・伏せ字化 | 選択済み本文を組版 | `Supported` |
-| 定義リスト（`<dl><dt><dd>`）、MyST ディレクティブ | 標準 HTML 要素出力 | Block / `break-after: avoid`（`<dt>`） | `Supported` |
+| 定義リスト（`<dl><dt><dd>`）、`:::figure`（`:float: snap-block` 含む）・`:::math`（MyST `{...}` 記法は `--dialect myst`） | 標準 HTML 要素・フロートヒント出力 | Block / `break-after: avoid`（`<dt>`）・ページ端スナップ | `Supported` |
 | GFM テーブル + `<!-- colspan:N -->` + `<!-- vmerge:start/continue -->` + `<!-- nested-table -->` | `<table>` + `colspan`/`rowspan` + ネスト表 | `display: table`, `thead { display: table-header-group; }`, `tr { break-inside: avoid; }` | `Supported` |
 | 数式（`$...$`, `$$...$$`） / 図表 `svg` フェンス | MathML / `<figure class="diagram diagram--svg"><img src="data:image/svg+xml;base64,..."></figure>` | `krilla-svg` によるベクター埋め込み | `Supported` |
 | セキュリティブロック（`:::finding-summary`, `:::ioc`, `:::timeline`） | `<section class="sorane-finding-summary\|sorane-ioc\|sorane-timeline">` + IoC 表・時系列リスト（AI 出力時は平文ラベル整形） | `break-inside: avoid`・表/リスト組版 | `Supported` |
