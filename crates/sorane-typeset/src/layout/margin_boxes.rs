@@ -638,9 +638,12 @@ fn emit_page_backgrounds(page: &mut PageFragment, master: &ResolvedPageMaster) {
                 &mut bg_draw_items,
                 page_bg_rect,
                 0.0,
-                bg,
-                master.background_size.as_deref(),
-                master.background_position.as_deref(),
+                super::types::BgImageSpec {
+                    image: bg,
+                    size: master.background_size.as_deref(),
+                    position: master.background_position.as_deref(),
+                    repeat: None,
+                },
             );
             for item in bg_draw_items {
                 prefix_items.push(TaggedDrawItem {

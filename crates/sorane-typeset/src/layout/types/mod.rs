@@ -16,11 +16,19 @@ use crate::{
     style::{ComputedStyle, FootnoteDisplay, FootnotePolicy, MarkStyle, PageMarks, PhysicalEdges},
 };
 
-mod css_helpers;
+mod backgrounds;
+mod decorated_run;
+mod effects;
+mod media;
 
-pub(in crate::layout) use css_helpers::*;
-pub(crate) use css_helpers::{DecodedImageData, decode_image_data_uri};
+pub(in crate::layout) use crate::util::find_matching_paren_at as find_matching_paren;
+pub(in crate::layout) use backgrounds::*;
+pub(in crate::layout) use decorated_run::*;
+pub(in crate::layout) use effects::*;
+pub(in crate::layout) use media::*;
+pub(crate) use media::{DecodedImageData, decode_image_data_uri};
 
+/// Axis-aligned rectangle in PDF points (`pt`) with top-left origin `(x, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RectPt {
     /// Left edge (`pt`).
@@ -872,6 +880,7 @@ pub(super) struct ContainerChromeSpec {
     pub(super) background_image: Option<String>,
     pub(super) background_size: Option<String>,
     pub(super) background_position: Option<String>,
+    pub(super) background_repeat: Option<String>,
     pub(super) box_shadow: Option<String>,
     pub(super) stroke: Option<(PaintColor, f32)>,
     pub(super) border_style: crate::style::BorderStyle,
@@ -907,7 +916,7 @@ pub(super) struct ActiveContainerFrame {
 }
 
 /// Resolve a block/replaced box's horizontal `(box_x, box_w)` within `[avail_x, avail_x + avail_w]`,
-/// honoring `width` (`inline_size`), `min-width`, `max-width`, and `margin-left`/`margin-right` (`auto` centering).
+/// honoring `width` (`inline_size`), `min-width`, `max-width`, `box-sizing`, and `margin-left`/`margin-right` (`auto` centering).
 pub(super) fn resolve_horizontal_box_bounds(
     style: &ComputedStyle,
     avail_x: f32,
@@ -931,21 +940,43 @@ pub(super) fn resolve_horizontal_box_bounds(
         .unwrap_or(0.0)
         .max(0.0);
 
+    let extra_inline_pt = if style.box_sizing() == crate::style::BoxSizing::ContentBox {
+        let pad_l = style
+            .padding
+            .inline_start
+            .to_pt(fs, root_fs, Some(safe_avail))
+            .unwrap_or(0.0)
+            .max(0.0);
+        let pad_r = style
+            .padding
+            .inline_end
+            .to_pt(fs, root_fs, Some(safe_avail))
+            .unwrap_or(0.0)
+            .max(0.0);
+        pad_l
+            + pad_r
+            + style.border_width.inline_start.max(0.0)
+            + style.border_width.inline_end.max(0.0)
+    } else {
+        0.0
+    };
+
     let mut w = style
         .inline_size
         .to_pt(fs, root_fs, Some(safe_avail))
+        .map(|v| v + extra_inline_pt)
         .unwrap_or_else(|| (safe_avail - ml_pt - mr_pt).max(24.0));
     if let Some(max_w) = style
         .max_inline_size
         .and_then(|lp| lp.to_pt(fs, root_fs, Some(safe_avail)))
     {
-        w = w.min(max_w);
+        w = w.min(max_w + extra_inline_pt);
     }
     if let Some(min_w) = style
         .min_inline_size
         .and_then(|lp| lp.to_pt(fs, root_fs, Some(safe_avail)))
     {
-        w = w.max(min_w);
+        w = w.max(min_w + extra_inline_pt);
     }
     w = w.clamp(24.0, safe_avail);
 
@@ -1967,27 +1998,21 @@ pub(super) fn make_box_chrome_items(
     stroke: Option<(PaintColor, f32)>,
     border_style: crate::style::BorderStyle,
 ) -> Vec<DrawItem> {
-    make_box_chrome_items_with_bg(
-        rect,
-        radii_pt,
-        fill,
-        background_image,
-        None,
-        None,
-        stroke,
-        border_style,
-    )
+    let bg = background_image.map(|image| BgImageSpec {
+        image,
+        size: None,
+        position: None,
+        repeat: None,
+    });
+    make_box_chrome_items_with_bg(rect, radii_pt, fill, bg, stroke, border_style)
 }
 
-/// Extended box chrome emitter supporting `background-size` and `background-position`.
-#[allow(clippy::too_many_arguments)]
+/// Extended box chrome emitter supporting `background-size`, `background-position`, and `background-repeat`.
 pub(super) fn make_box_chrome_items_with_bg(
     rect: RectPt,
     radii_pt: [f32; 4],
     fill: Option<PaintColor>,
-    background_image: Option<&str>,
-    background_size: Option<&str>,
-    background_position: Option<&str>,
+    background: Option<BgImageSpec<'_>>,
     stroke: Option<(PaintColor, f32)>,
     border_style: crate::style::BorderStyle,
 ) -> Vec<DrawItem> {
@@ -2010,7 +2035,7 @@ pub(super) fn make_box_chrome_items_with_bg(
         None
     };
 
-    if background_image.is_some() {
+    if let Some(bg_spec) = background {
         // CSS painting order: background-color -> background-image -> border.
         if fill.is_some() {
             if uniform {
@@ -2025,16 +2050,7 @@ pub(super) fn make_box_chrome_items_with_bg(
                 });
             }
         }
-        if let Some(bg_img) = background_image {
-            emit_css_background_image_in_box(
-                &mut out,
-                rect,
-                uniform_radius,
-                bg_img,
-                background_size,
-                background_position,
-            );
-        }
+        emit_css_background_image_in_box(&mut out, rect, uniform_radius, bg_spec);
         if inline_stroke.is_some() {
             if uniform {
                 out.push(make_rect_item(rect, radii_pt[0], None, inline_stroke));
@@ -2093,9 +2109,7 @@ pub(super) fn make_box_chrome_items_with_bg(
 }
 
 /// Split a CSS value on top-level commas (outside `(...)` and quoted strings).
-pub(super) fn split_top_level_commas(input: &str) -> Vec<&str> {
-    crate::util::split_top_level_commas_non_empty(input)
-}
+pub(super) use crate::util::split_top_level_commas_non_empty as split_top_level_commas;
 
 /// Effective uniform corner radius (`pt`) applied when clipping/stroking a replaced element.
 pub(in crate::layout) fn effective_replaced_radius(style: &ComputedStyle) -> f32 {
@@ -2177,5 +2191,30 @@ pub(super) fn compute_cover_or_contain_rect(
         y: frame.y + (frame.h - draw_h) * py,
         w: draw_w,
         h: draw_h,
+    }
+}
+
+/// Default `(accent_bar, background)` colors for canonical v2 callout tone classes when
+/// author CSS does not specify explicit `border-inline-start-color` / `background-color`.
+pub(in crate::layout) fn default_callout_chrome_colors(
+    dom: &crate::dom::Dom,
+    node: Option<crate::dom::NodeId>,
+) -> Option<(PaintColor, PaintColor)> {
+    let id = node?;
+    if dom.has_class(id, "callout-caution") {
+        Some((PaintColor::rgb(220, 38, 38), PaintColor::rgb(254, 242, 242)))
+    } else if dom.has_class(id, "callout-warning") {
+        Some((PaintColor::rgb(217, 119, 6), PaintColor::rgb(255, 251, 235)))
+    } else if dom.has_class(id, "callout-important") {
+        Some((
+            PaintColor::rgb(124, 58, 237),
+            PaintColor::rgb(245, 243, 255),
+        ))
+    } else if dom.has_class(id, "callout-tip") {
+        Some((PaintColor::rgb(22, 163, 74), PaintColor::rgb(240, 253, 244)))
+    } else if dom.has_class(id, "callout-note") {
+        Some((PaintColor::rgb(37, 99, 235), PaintColor::rgb(242, 246, 253)))
+    } else {
+        None
     }
 }

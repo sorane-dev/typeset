@@ -16,6 +16,7 @@
 //! 10. [`wasm`]: `wasm-bindgen` bindings and option parsers for browser/edge execution.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod bidi;
@@ -111,6 +112,20 @@ pub struct TypesetDocument {
 }
 
 /// Parse an HTML5 document and optional external CSS stylesheets into a [`TypesetDocument`].
+///
+/// # Examples
+///
+/// ```
+/// use sorane_typeset::{prepare_document, style::WritingMode};
+///
+/// let doc = prepare_document(
+///     r#"<!doctype html><html lang="ja"><body><p>縦組テスト</p></body></html>"#,
+///     &["@page { size: A5; margin: 16mm; } body { writing-mode: vertical-rl; }"],
+/// );
+/// assert_eq!(doc.lang.as_deref(), Some("ja"));
+/// assert_eq!(doc.reading_progression, WritingMode::VerticalRl);
+/// assert!(!doc.box_tree.boxes.is_empty());
+/// ```
 pub fn prepare_document(html: &str, extra_css: &[&str]) -> TypesetDocument {
     let dom = parse_html(html);
     let lang = dom.lang().map(str::to_owned);

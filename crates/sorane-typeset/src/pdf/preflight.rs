@@ -1396,9 +1396,7 @@ pub fn preflight_pdf(
     report
 }
 
-fn escape_html(s: &str) -> String {
-    crate::util::escape_html_text(s)
-}
+use crate::util::escape_html_text as escape_html;
 
 /// Render a [`PreflightReport`] as a deterministic, self-contained HTML press-readiness certificate
 /// suitable for archival or submission alongside offset print PDFs.

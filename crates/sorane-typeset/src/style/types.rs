@@ -1168,6 +1168,7 @@ pub(crate) struct InheritedExtStyle {
     pub(crate) widow_chars: u8,
     pub(crate) mojigumi_preset: MojigumiPreset,
     pub(crate) quotes: QuotesValue,
+    pub(crate) print_color_adjust: PrintColorAdjust,
 }
 
 impl Default for InheritedExtStyle {
@@ -1196,6 +1197,7 @@ impl Default for InheritedExtStyle {
             widow_chars: 0,
             mojigumi_preset: MojigumiPreset::Standard,
             quotes: QuotesValue::Auto,
+            print_color_adjust: PrintColorAdjust::Economy,
         }
     }
 }
@@ -1207,6 +1209,7 @@ pub(crate) struct LocalExtStyle {
     pub(crate) vertical_align: VerticalAlign,
     pub(crate) table_layout: TableLayout,
     pub(crate) aspect_ratio: Option<f32>,
+    pub(crate) box_sizing: BoxSizing,
     pub(crate) content_raw: Option<String>,
     pub(crate) gyodori: Option<u8>,
     pub(crate) jidori: Option<u16>,
@@ -1220,6 +1223,7 @@ pub(crate) struct LocalExtStyle {
     pub(crate) side_border_styles: [Option<BorderStyle>; 4],
     pub(crate) background_size: Option<String>,
     pub(crate) background_position: Option<String>,
+    pub(crate) background_repeat: Option<String>,
     pub(crate) object_position: Option<String>,
     pub(crate) opacity: f32,
     pub(crate) z_index: Option<i32>,
@@ -1236,6 +1240,11 @@ pub(crate) struct LocalExtStyle {
     pub(crate) clip_path: Option<String>,
     pub(crate) text_decoration_style: Option<TextDecorationStyle>,
     pub(crate) text_decoration_color: Option<String>,
+    pub(crate) align_self: Option<AlignItemsStyle>,
+    pub(crate) justify_items: Option<AlignItemsStyle>,
+    pub(crate) grid_template_rows: Option<String>,
+    pub(crate) grid_column: Option<String>,
+    pub(crate) grid_row: Option<String>,
 }
 
 impl Default for LocalExtStyle {
@@ -1244,6 +1253,7 @@ impl Default for LocalExtStyle {
             vertical_align: VerticalAlign::Top,
             table_layout: TableLayout::Auto,
             aspect_ratio: None,
+            box_sizing: BoxSizing::BorderBox,
             content_raw: None,
             gyodori: None,
             jidori: None,
@@ -1255,6 +1265,7 @@ impl Default for LocalExtStyle {
             side_border_styles: [None, None, None, None],
             background_size: None,
             background_position: None,
+            background_repeat: None,
             object_position: None,
             opacity: 1.0,
             z_index: None,
@@ -1271,6 +1282,11 @@ impl Default for LocalExtStyle {
             clip_path: None,
             text_decoration_style: None,
             text_decoration_color: None,
+            align_self: None,
+            justify_items: None,
+            grid_template_rows: None,
+            grid_column: None,
+            grid_row: None,
         }
     }
 }
@@ -1543,6 +1559,13 @@ impl ComputedStyle {
         self.local_ext.as_deref()?.aspect_ratio
     }
 
+    /// Return the resolved CSS `box-sizing` model (`border-box` default or `content-box`).
+    pub fn box_sizing(&self) -> BoxSizing {
+        self.local_ext
+            .as_deref()
+            .map_or(BoxSizing::BorderBox, |e| e.box_sizing)
+    }
+
     /// Return the resolved `background-size` declaration value, if explicitly set.
     pub fn background_size(&self) -> Option<&str> {
         self.local_ext.as_deref()?.background_size.as_deref()
@@ -1551,6 +1574,43 @@ impl ComputedStyle {
     /// Return the resolved `background-position` declaration value, if explicitly set.
     pub fn background_position(&self) -> Option<&str> {
         self.local_ext.as_deref()?.background_position.as_deref()
+    }
+
+    /// Return the resolved `background-repeat` declaration value, if explicitly set.
+    pub fn background_repeat(&self) -> Option<&str> {
+        self.local_ext.as_deref()?.background_repeat.as_deref()
+    }
+
+    /// Return the resolved `print-color-adjust` policy (`economy` or `exact`, inherited).
+    pub fn print_color_adjust(&self) -> PrintColorAdjust {
+        self.inherited_ext
+            .as_deref()
+            .map_or(PrintColorAdjust::Economy, |e| e.print_color_adjust)
+    }
+
+    /// Return the resolved item-level `align-self` override (`None` represents `auto`).
+    pub fn align_self(&self) -> Option<AlignItemsStyle> {
+        self.local_ext.as_deref()?.align_self
+    }
+
+    /// Return the resolved container `justify-items` alignment, if explicitly set.
+    pub fn justify_items(&self) -> Option<AlignItemsStyle> {
+        self.local_ext.as_deref()?.justify_items
+    }
+
+    /// Return the raw CSS `grid-template-rows` track definition, if explicitly set.
+    pub fn grid_template_rows(&self) -> Option<&str> {
+        self.local_ext.as_deref()?.grid_template_rows.as_deref()
+    }
+
+    /// Return the raw CSS `grid-column` placement expression, if explicitly set.
+    pub fn grid_column(&self) -> Option<&str> {
+        self.local_ext.as_deref()?.grid_column.as_deref()
+    }
+
+    /// Return the raw CSS `grid-row` placement expression, if explicitly set.
+    pub fn grid_row(&self) -> Option<&str> {
+        self.local_ext.as_deref()?.grid_row.as_deref()
     }
 
     /// Return the resolved `object-position` declaration value, if explicitly set.
@@ -2436,6 +2496,70 @@ impl RunningFit {
             "shrink" | "scale" | "auto" => Some(Self::Shrink),
             "ellipsis" => Some(Self::Ellipsis),
             _ => None,
+        }
+    }
+}
+
+/// CSS Box Sizing Level 3 `box-sizing` box dimension calculation model.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoxSizing {
+    /// `width` / `height` include padding and borders (`border-box`, default for print layout).
+    #[default]
+    BorderBox,
+    /// `width` / `height` apply to the content box; padding and borders add to outer dimensions (`content-box`).
+    ContentBox,
+}
+
+impl BoxSizing {
+    /// Parse a CSS `box-sizing` keyword (`border-box` or `content-box`).
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
+            "border-box" => Some(Self::BorderBox),
+            "content-box" => Some(Self::ContentBox),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::BorderBox => "border-box",
+            Self::ContentBox => "content-box",
+        }
+    }
+}
+
+/// CSS Color Adjust Level 1 `print-color-adjust` / `-webkit-print-color-adjust` policy.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrintColorAdjust {
+    /// Allow the user agent to adjust colors/backgrounds for print output (`economy`, default).
+    #[default]
+    Economy,
+    /// Preserve authored colors and backgrounds verbatim in print output (`exact`).
+    Exact,
+}
+
+impl PrintColorAdjust {
+    /// Parse a CSS `print-color-adjust` keyword (`economy` or `exact`).
+    pub fn parse_css(raw: &str) -> Option<Self> {
+        let mut buf = [0u8; 32];
+        match trimmed_ascii_lower_buf(raw, &mut buf)? {
+            "economy" => Some(Self::Economy),
+            "exact" => Some(Self::Exact),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical CSS keyword string.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Economy => "economy",
+            Self::Exact => "exact",
         }
     }
 }

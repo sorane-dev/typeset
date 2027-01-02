@@ -861,9 +861,7 @@ fn canonical_tag_name(el: &ElementData) -> &str {
 }
 
 /// Escape text or attribute values for strict XML 1.0 output, stripping disallowed control chars.
-pub(crate) fn push_xml_escaped(raw: &str, out: &mut String) {
-    crate::util::push_xml_escaped(raw, out);
-}
+pub(crate) use crate::util::push_xml_escaped;
 
 fn rewrite_epub_href(
     raw_href: &str,
@@ -950,9 +948,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    crate::util::fnv1a_64(bytes)
-}
+pub(crate) use crate::util::fnv1a_64;
 
 fn collapse_ascii_whitespace(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());

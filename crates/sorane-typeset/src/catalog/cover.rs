@@ -13,8 +13,8 @@ use super::{
     COLOR_ACCENT, COLOR_ACCENT_BG, COLOR_BORDER, COLOR_FAINT, COLOR_GOLD, COLOR_GOLD_BG, COLOR_INK,
     COLOR_MUTED, CatalogDocument, CatalogSection, CatalogTone,
     text::{
-        CatalogFontMatcher, TextRole, draw_glyph_centered_in_box, draw_text, draw_text_centered,
-        draw_text_linked, draw_text_right, new_page, push_line, push_rect, wrap_text_to_width,
+        CatalogCanvas, CatalogFontMatcher, TextRole, TextStyle, new_page, push_line, push_rect,
+        wrap_text_to_width,
     },
 };
 
@@ -57,17 +57,11 @@ pub(super) fn build_cover_page(
     );
 
     // Kicker
-    draw_text(
-        &mut items,
-        matcher,
-        session,
+    CatalogCanvas::new(&mut items, matcher, session).draw_text(
         SemanticTag::Paragraph,
-        TextRole::UiBold,
+        TextStyle::new(TextRole::UiBold, 8.5, COLOR_GOLD),
         "REPERTOIRE & VARIANT SPECIMEN CATALOG",
-        content_x,
-        78.0,
-        8.5,
-        COLOR_GOLD,
+        (content_x, 78.0),
     );
 
     // Title (width-measured, word-aware wrapping honoring explicit newlines)
@@ -80,17 +74,11 @@ pub(super) fn build_cover_page(
         23.0,
         content_w,
     ) {
-        draw_text(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_text(
             SemanticTag::Heading(1),
-            TextRole::UiBold,
+            TextStyle::new(TextRole::UiBold, 23.0, COLOR_ACCENT),
             &chunk,
-            content_x,
-            ty,
-            23.0,
-            COLOR_ACCENT,
+            (content_x, ty),
         );
         ty += 33.0;
     }
@@ -104,17 +92,11 @@ pub(super) fn build_cover_page(
             10.5,
             content_w,
         ) {
-            draw_text(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_text(
                 SemanticTag::Paragraph,
-                TextRole::Ui,
+                TextStyle::new(TextRole::Ui, 10.5, COLOR_MUTED),
                 &chunk,
-                content_x,
-                ty + 4.0,
-                10.5,
-                COLOR_MUTED,
+                (content_x, ty + 4.0),
             );
             ty += 16.0;
         }
@@ -122,17 +104,11 @@ pub(super) fn build_cover_page(
     }
 
     if !doc.edition.is_empty() {
-        draw_text(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_text(
             SemanticTag::Paragraph,
-            TextRole::Mono,
+            TextStyle::new(TextRole::Mono, 8.5, COLOR_FAINT),
             &doc.edition,
-            content_x,
-            ty + 8.0,
-            8.5,
-            COLOR_FAINT,
+            (content_x, ty + 8.0),
         );
         ty += 20.0;
     }
@@ -199,27 +175,20 @@ pub(super) fn build_cover_page(
                 Some(tone.header_band_bg()),
                 None,
             );
-            draw_text_centered(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_text_centered(
                 SemanticTag::Artifact,
-                TextRole::Mono,
+                TextStyle::new(TextRole::Mono, 5.4, tone.badge_color()),
                 label,
-                tx + tile_w * 0.5,
-                strip_y + 9.2,
-                5.4,
-                tone.badge_color(),
+                (tx + tile_w * 0.5, strip_y + 9.2),
             );
-            draw_glyph_centered_in_box(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_glyph_centered_in_box(
                 g,
-                tx,
-                strip_y + 13.0,
-                tile_w,
-                tile_h - 13.0,
+                RectPt {
+                    x: tx,
+                    y: strip_y + 13.0,
+                    w: tile_w,
+                    h: tile_h - 13.0,
+                },
                 32.0,
                 COLOR_INK,
                 None,
@@ -231,17 +200,11 @@ pub(super) fn build_cover_page(
     }
 
     // Section summary table (clickable internal links to each section start page)
-    draw_text(
-        &mut items,
-        matcher,
-        session,
+    CatalogCanvas::new(&mut items, matcher, session).draw_text(
         SemanticTag::Heading(2),
-        TextRole::UiBold,
+        TextStyle::new(TextRole::UiBold, 10.5, COLOR_ACCENT),
         "収録構成",
-        content_x,
-        ty + 12.0,
-        10.5,
-        COLOR_ACCENT,
+        (content_x, ty + 12.0),
     );
     let mut sy = ty + 24.0;
     push_line(
@@ -294,43 +257,25 @@ pub(super) fn build_cover_page(
             );
         }
         let sec_href = format!("#sec-{idx}");
-        draw_text_linked(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_text_linked(
             SemanticTag::Paragraph,
-            TextRole::UiBold,
+            TextStyle::new(TextRole::UiBold, 9.0, COLOR_INK),
             title,
-            content_x + 8.0,
-            sy + 15.0,
-            9.0,
-            COLOR_INK,
+            (content_x + 8.0, sy + 15.0),
             Some(&sec_href),
         );
-        draw_text_right(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_text_right(
             SemanticTag::Paragraph,
-            TextRole::Ui,
+            TextStyle::new(TextRole::Ui, 8.5, COLOR_ACCENT),
             &count_str,
-            content_x + content_w - 8.0,
-            sy + 15.0,
-            8.5,
-            COLOR_ACCENT,
+            (content_x + content_w - 8.0, sy + 15.0),
         );
         if !subtitle.is_empty() {
-            draw_text(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_text(
                 SemanticTag::Paragraph,
-                TextRole::Ui,
+                TextStyle::new(TextRole::Ui, 7.2, COLOR_MUTED),
                 subtitle,
-                content_x + 8.0,
-                sy + 28.0,
-                7.2,
-                COLOR_MUTED,
+                (content_x + 8.0, sy + 28.0),
             );
         }
         sy += row_h;
@@ -347,17 +292,11 @@ pub(super) fn build_cover_page(
 
     // Legend row
     let ly = sy + 26.0;
-    draw_text(
-        &mut items,
-        matcher,
-        session,
+    CatalogCanvas::new(&mut items, matcher, session).draw_text(
         SemanticTag::Heading(2),
-        TextRole::UiBold,
+        TextStyle::new(TextRole::UiBold, 9.5, COLOR_ACCENT),
         "カード色凡例",
-        content_x,
-        ly,
-        9.5,
-        COLOR_ACCENT,
+        (content_x, ly),
     );
     let legend = [
         (CatalogTone::Default, "基底 / 標準（MJ等）"),
@@ -390,17 +329,11 @@ pub(super) fn build_cover_page(
             Some(tone.header_band_bg()),
             None,
         );
-        draw_text(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_text(
             SemanticTag::Paragraph,
-            TextRole::Ui,
+            TextStyle::new(TextRole::Ui, 6.8, COLOR_MUTED),
             label,
-            lx + 19.0,
-            ly + 18.5,
-            6.8,
-            COLOR_MUTED,
+            (lx + 19.0, ly + 18.5),
         );
     }
 
@@ -427,31 +360,19 @@ pub(super) fn build_cover_page(
             Some(COLOR_GOLD_BG),
             Some((COLOR_GOLD, 0.6)),
         );
-        draw_text(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_text(
             SemanticTag::Paragraph,
-            TextRole::UiBold,
+            TextStyle::new(TextRole::UiBold, 7.5, COLOR_GOLD),
             "出典・利用条件",
-            content_x + 10.0,
-            box_y + 13.0,
-            7.5,
-            COLOR_GOLD,
+            (content_x + 10.0, box_y + 13.0),
         );
         let mut ny = box_y + 25.0;
         for line in lines {
-            draw_text(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_text(
                 SemanticTag::Paragraph,
-                TextRole::Ui,
+                TextStyle::new(TextRole::Ui, 6.8, COLOR_MUTED),
                 &line,
-                content_x + 10.0,
-                ny,
-                6.8,
-                COLOR_MUTED,
+                (content_x + 10.0, ny),
             );
             ny += 10.5;
         }

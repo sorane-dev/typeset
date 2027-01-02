@@ -67,6 +67,12 @@ fn fitness_class(r: f64) -> u8 {
     }
 }
 
+/// Maximum Knuth-Plass stream items before falling back cleanly to linear greedy wrapping.
+pub(crate) const MAX_KP_ITEMS: usize = 8192;
+
+/// Maximum concurrent active breakpoint nodes retained per step to prevent zero-width O(N^2) blowup.
+const MAX_ACTIVE_NODES: usize = 128;
+
 /// Run Knuth-Plass optimal line breaking across `items` (which must end with paragraph-end
 /// finishing glue + forced break penalty, e.g. [`BreakItem::paragraph_end_items`]).
 ///
@@ -75,12 +81,6 @@ fn fitness_class(r: f64) -> u8 {
 ///
 /// Returns `None` only when an unbreakable box exceeds the available measure even with
 /// emergency stretch, allowing callers to fall back safely to greedy + grapheme wrapping.
-/// Maximum Knuth-Plass stream items before falling back cleanly to linear greedy wrapping.
-pub(crate) const MAX_KP_ITEMS: usize = 8192;
-
-/// Maximum concurrent active breakpoint nodes retained per step to prevent zero-width O(N^2) blowup.
-const MAX_ACTIVE_NODES: usize = 128;
-
 pub fn solve_knuth_plass<F>(
     items: &[BreakItem],
     line_width_sp: F,

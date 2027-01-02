@@ -7,10 +7,10 @@ use crate::{
     font::{FontBundle, FontId, FontVariation, OpenTypeFeature},
     inline::{ColorRgba, PaintColor},
     ja::{
-        VerticalOrientation, is_inseparable_pair, is_jlreq_emphasis_exempt, is_kinsoku_no_end,
-        is_kinsoku_no_start, is_uax50_transformed_rotated, iter_ivs_clusters, vertical_orientation,
+        VerticalOrientation, is_jlreq_emphasis_exempt, is_uax50_transformed_rotated,
+        iter_ivs_clusters, vertical_orientation,
     },
-    style::{LineBreak, OverprintMode, ProcessingStep, RubyAlign, RubyPosition, TextSpacingTrim},
+    style::{OverprintMode, ProcessingStep, RubyAlign, RubyPosition, TextSpacingTrim},
 };
 
 use super::{
@@ -260,48 +260,15 @@ fn build_vertical_warichu_atoms(
     let fs = (font_size_pt * 0.5).max(1.0);
     let first_cap = (first_max_h / fs).floor().max(1.0) as usize;
     let next_cap = (next_max_h / fs).floor().max(1.0) as usize;
-    let boundaries: Vec<_> = icu_segmenter::GraphemeClusterSegmenter::new()
-        .segment_str(text)
-        .collect();
-    let count = boundaries.len().saturating_sub(1);
-    let legal = |idx: usize| {
-        let (a, b) = text.split_at(boundaries[idx]);
-        let (Some(l), Some(r)) = (a.chars().next_back(), b.chars().next()) else {
-            return true;
-        };
-        !is_kinsoku_no_end(l)
-            && !is_kinsoku_no_start(r, LineBreak::Strict)
-            && !is_inseparable_pair(l, r)
-    };
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut is_first = true;
-    while start < count {
-        let capacity = if is_first { first_cap } else { next_cap };
-        let max_end = (start + 2 * capacity).min(count);
-        let end = (start + 1..=max_end)
-            .rev()
-            .find(|&idx| legal(idx))
-            .unwrap_or(max_end);
-        let mid = start + (end - start).div_ceil(2);
-        let split = ((start + 1).max(end.saturating_sub(capacity))
-            ..=(start + capacity).min(end.saturating_sub(1)))
-            .filter(|&idx| legal(idx))
-            .min_by_key(|idx| idx.abs_diff(mid))
-            .unwrap_or(mid);
+    let chunks = crate::ja::split_warichu_chunks(text, first_cap, next_cap);
+    let mut out = Vec::with_capacity(chunks.len());
+    for (col_a, col_b, slice) in chunks {
         let mut advance = 0_f32;
-        let columns = [start..split, split..end].map(|range| {
-            let (runs, h) = shape_vertical_segmented(
-                &text[boundaries[range.start]..boundaries[range.end]],
-                fs,
-                bold,
-                false,
-                fonts,
-            );
+        let columns = [col_a, col_b].map(|part| {
+            let (runs, h) = shape_vertical_segmented(part, fs, bold, false, fonts);
             advance = advance.max(h);
             runs
         });
-        let slice = &text[boundaries[start]..boundaries[end]];
         out.push(VAtom {
             kind: VAtomKind::Warichu {
                 raw_text: slice.to_owned(),
@@ -325,8 +292,6 @@ fn build_vertical_warichu_atoms(
             font_variations: Vec::new(),
             decoration: VerticalDecorationStyle::default(),
         });
-        start = end;
-        is_first = false;
     }
     out
 }

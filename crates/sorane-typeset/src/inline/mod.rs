@@ -34,6 +34,12 @@ use crate::{
 /// Collapse runs of ASCII whitespace to a single space when `!preserve_whitespace`.
 fn collapse_whitespace(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    collapse_whitespace_into(raw, &mut out);
+    out
+}
+
+/// Append `raw` into `out` collapsing consecutive ASCII whitespace runs to a single space.
+fn collapse_whitespace_into(raw: &str, out: &mut String) {
     let mut prev_ws = false;
     for ch in raw.chars() {
         if ch.is_ascii_whitespace() {
@@ -46,7 +52,38 @@ fn collapse_whitespace(raw: &str) -> String {
             prev_ws = false;
         }
     }
-    out
+}
+
+/// Return a cached `icu_segmenter` line segmenter for `line_break`, avoiding per-paragraph setup.
+fn line_segmenter_for(
+    line_break: LineBreak,
+) -> &'static icu_segmenter::LineSegmenterBorrowed<'static> {
+    use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness};
+    use std::sync::OnceLock;
+
+    static STRICT: OnceLock<icu_segmenter::LineSegmenterBorrowed<'static>> = OnceLock::new();
+    static NORMAL: OnceLock<icu_segmenter::LineSegmenterBorrowed<'static>> = OnceLock::new();
+    static LOOSE: OnceLock<icu_segmenter::LineSegmenterBorrowed<'static>> = OnceLock::new();
+    static ANYWHERE: OnceLock<icu_segmenter::LineSegmenterBorrowed<'static>> = OnceLock::new();
+
+    let (cell, strictness) = match line_break {
+        LineBreak::Anywhere => (&ANYWHERE, LineBreakStrictness::Anywhere),
+        LineBreak::Normal => (&NORMAL, LineBreakStrictness::Normal),
+        LineBreak::Loose => (&LOOSE, LineBreakStrictness::Loose),
+        LineBreak::Auto | LineBreak::Strict => (&STRICT, LineBreakStrictness::Strict),
+    };
+    cell.get_or_init(|| {
+        let mut options = LineBreakOptions::default();
+        options.strictness = Some(strictness);
+        #[cfg(feature = "sea-line-break")]
+        {
+            LineSegmenter::new_auto(options)
+        }
+        #[cfg(not(feature = "sea-line-break"))]
+        {
+            LineSegmenter::new_for_non_complex_scripts(options)
+        }
+    })
 }
 
 /// Split `text` into font-homogeneous slices using [`FontBundle::select_font_for_cluster_family`],
@@ -59,13 +96,30 @@ fn split_by_font<'a>(
     mono: bool,
     fonts: &FontBundle,
 ) -> Vec<(FontId, &'a str)> {
+    let mut out = Vec::new();
+    split_by_font_into(text, font_family, bold, italic, mono, fonts, &mut out);
+    out
+}
+
+/// Split `text` into font-homogeneous slices, reusing caller-owned buffer `out`.
+fn split_by_font_into<'a>(
+    text: &'a str,
+    font_family: Option<&str>,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    fonts: &FontBundle,
+    out: &mut Vec<(FontId, &'a str)>,
+) {
+    out.clear();
     if text.is_empty() {
-        return Vec::new();
+        return;
     }
     if text.is_ascii() {
         if let Some(fid) = fonts.select_font_for_ascii_slice(text, font_family, bold, italic, mono)
         {
-            return vec![(fid, text)];
+            out.push((fid, text));
+            return;
         }
         let families = font_family
             .map(crate::font::parse_font_family_list)
@@ -79,9 +133,8 @@ fn split_by_font<'a>(
             italic,
             mono,
         ) else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::new();
         let mut start = 0usize;
         for (idx, &byte) in bytes.iter().enumerate().skip(1) {
             let next_font = fonts
@@ -101,13 +154,12 @@ fn split_by_font<'a>(
             }
         }
         out.push((cur_font, &text[start..]));
-        return out;
+        return;
     }
 
-    let mut out = Vec::new();
     let clusters = crate::ja::iter_ivs_clusters(text);
     let Some(first) = clusters.first() else {
-        return out;
+        return;
     };
     let families = font_family
         .map(crate::font::parse_font_family_list)
@@ -120,7 +172,7 @@ fn split_by_font<'a>(
         italic,
         mono,
     ) else {
-        return out;
+        return;
     };
     let mut start = first.byte_start;
     for c in &clusters[1..] {
@@ -136,7 +188,6 @@ fn split_by_font<'a>(
         }
     }
     out.push((cur_font, &text[start..]));
-    out
 }
 
 fn normalize_leader_unit(raw: &str) -> &str {
@@ -494,15 +545,7 @@ pub(crate) fn layout_inline_spans_with_widow_session(
     session: &mut crate::font::ShapingSession<'_>,
 ) -> Vec<ShapedLine> {
     let fonts = session.bundle();
-    use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness};
     let line_break = policy.line_break;
-    let mut options = LineBreakOptions::default();
-    options.strictness = Some(match line_break {
-        LineBreak::Anywhere => LineBreakStrictness::Anywhere,
-        LineBreak::Normal => LineBreakStrictness::Normal,
-        LineBreak::Loose => LineBreakStrictness::Loose,
-        LineBreak::Auto | LineBreak::Strict => LineBreakStrictness::Strict,
-    });
     if fonts.is_empty() || spans.is_empty() {
         return Vec::new();
     }
@@ -558,10 +601,7 @@ pub(crate) fn layout_inline_spans_with_widow_session(
             fonts,
         );
     }
-    #[cfg(feature = "sea-line-break")]
-    let segmenter = LineSegmenter::new_auto(options);
-    #[cfg(not(feature = "sea-line-break"))]
-    let segmenter = LineSegmenter::new_for_non_complex_scripts(options);
+    let segmenter = line_segmenter_for(line_break);
 
     if matches!(policy.text_wrap, TextWrap::Pretty | TextWrap::Balance)
         && let Some(opt_lines) = optimal::try_layout_horizontal_optimal(
@@ -573,7 +613,7 @@ pub(crate) fn layout_inline_spans_with_widow_session(
             eff_opts,
             policy,
             widow_chars,
-            &segmenter,
+            segmenter,
             session,
         )
     {
@@ -779,7 +819,7 @@ pub(crate) fn layout_inline_spans_with_widow_session(
                         eff_first_w,
                         line_height_override,
                         session,
-                        &segmenter,
+                        segmenter,
                         &mut cur,
                         &mut lines,
                         true,
@@ -893,7 +933,7 @@ pub(crate) fn layout_inline_spans_with_widow_session(
                     && s.inline_ruby.is_none()
                     && s.inline_warichu.is_none()
             }) {
-                text.push_str(&collapse_whitespace(&next.text));
+                collapse_whitespace_into(&next.text, &mut text);
                 styles.push((text.len(), next));
             }
             if !text.is_empty() {
@@ -904,7 +944,7 @@ pub(crate) fn layout_inline_spans_with_widow_session(
                     eff_first_w,
                     line_height_override,
                     session,
-                    &segmenter,
+                    segmenter,
                     &mut cur,
                     &mut lines,
                     false,
@@ -1310,8 +1350,10 @@ fn place_text_chunk(
 ) {
     let mut start = 0;
     let mut style_index = 0;
+    let mut runs: Vec<(FontId, &str, &InlineSpan, f32)> = Vec::new();
+    let mut split_buf: Vec<(FontId, &str)> = Vec::new();
     for end in segmenter.segment_str(text).skip(1) {
-        let mut runs = Vec::new();
+        runs.clear();
         let mut width = 0.0;
         while start < end {
             while styles[style_index].0 <= start {
@@ -1323,15 +1365,16 @@ fn place_text_chunk(
             if !preserve_ws && cur.is_empty() && runs.is_empty() {
                 piece = piece.trim_start_matches(' ');
             }
-            let split = split_by_font(
+            split_by_font_into(
                 piece,
                 span.font_family.as_deref(),
                 span.bold,
                 span.italic,
                 span.mono,
                 session.bundle(),
+                &mut split_buf,
             );
-            for (fid, part) in split {
+            for &(fid, part) in &split_buf {
                 let measured = if part.contains('\u{00AD}') {
                     let stripped = part.replace('\u{00AD}', "");
                     measure_run_width(fid, &stripped, span, session)
@@ -1476,7 +1519,7 @@ fn place_text_chunk(
         }
         let available = if lines.is_empty() { first_max_w } else { max_w };
         let fits = width + adjustment(cur.spacing) <= available + 0.001;
-        for (fid, mut s, span, measured) in runs {
+        for &(fid, mut s, span, measured) in &runs {
             let orig_len = s.len();
             let owned_stripped;
             if !preserve_ws && s.contains('\u{00AD}') {

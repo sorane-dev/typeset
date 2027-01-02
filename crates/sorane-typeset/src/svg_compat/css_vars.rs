@@ -1018,17 +1018,11 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    crate::util::find_ascii_ci(haystack, needle)
-}
+use crate::util::find_ascii_ci;
 
-fn find_matching_paren(s: &str) -> Option<usize> {
-    crate::util::find_matching_paren(s)
-}
+use crate::util::find_matching_paren;
 
-fn find_tag_end(s: &str) -> Option<usize> {
-    crate::util::find_html_tag_end(s)
-}
+use crate::util::find_html_tag_end as find_tag_end;
 
 fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
@@ -1043,9 +1037,7 @@ fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-fn split_top_level_delim(s: &str, delim: char) -> Vec<&str> {
-    crate::util::split_top_level_delim(s, delim)
-}
+use crate::util::split_top_level_delim;
 
 fn split_top_level_slash(s: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;

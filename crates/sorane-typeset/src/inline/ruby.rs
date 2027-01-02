@@ -630,9 +630,6 @@ pub(crate) fn layout_horizontal_warichu_with_first_w(
     next_max_w: f32,
     fonts: &FontBundle,
 ) -> Vec<HorizontalWarichuBox> {
-    use crate::ja::{is_inseparable_pair, is_kinsoku_no_end, is_kinsoku_no_start};
-    use crate::style::LineBreak;
-
     let text = warichu.text.as_str();
     if text.is_empty() {
         return Vec::new();
@@ -642,23 +639,10 @@ pub(crate) fn layout_horizontal_warichu_with_first_w(
     let paint = span.effective_paint();
     let first_capacity = ((first_max_w.max(sub_fs * 2.0)) / sub_fs).floor().max(1.0) as usize;
     let next_capacity = ((next_max_w.max(sub_fs * 2.0)) / sub_fs).floor().max(1.0) as usize;
-    let boundaries: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new()
-        .segment_str(text)
-        .collect();
-    let count = boundaries.len().saturating_sub(1);
-    if count == 0 {
+    let chunks = crate::ja::split_warichu_chunks(text, first_capacity, next_capacity);
+    if chunks.is_empty() {
         return Vec::new();
     }
-
-    let legal = |idx: usize| {
-        let (a, b) = text.split_at(boundaries[idx]);
-        let (Some(l), Some(r)) = (a.chars().next_back(), b.chars().next()) else {
-            return true;
-        };
-        !is_kinsoku_no_end(l)
-            && !is_kinsoku_no_start(r, LineBreak::Strict)
-            && !is_inseparable_pair(l, r)
-    };
 
     let base_fid = fonts
         .select_font_for_char_family(
@@ -692,30 +676,8 @@ pub(crate) fn layout_horizontal_warichu_with_first_w(
         letter_spacing_pt: 0.0,
     };
 
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < count {
-        let capacity = if out.is_empty() {
-            first_capacity
-        } else {
-            next_capacity
-        };
-        let max_end = (start + 2 * capacity).min(count);
-        let end = (start + 1..=max_end)
-            .rev()
-            .find(|&idx| legal(idx))
-            .unwrap_or(max_end);
-        let mid = start + (end - start).div_ceil(2);
-        let split = if end - start <= 1 {
-            end
-        } else {
-            ((start + 1).max(end.saturating_sub(capacity))..=(start + capacity).min(end - 1))
-                .filter(|&idx| legal(idx))
-                .min_by_key(|idx| idx.abs_diff(mid))
-                .unwrap_or(mid)
-        };
-        let top_text = &text[boundaries[start]..boundaries[split]];
-        let bot_text = &text[boundaries[split]..boundaries[end]];
+    let mut out = Vec::with_capacity(chunks.len());
+    for (top_text, bot_text, _full) in chunks {
         let (mut top_runs, top_w, top_asc, top_desc) =
             shape_ruby_part(top_text, &part_style, fonts);
         let (mut bot_runs, bot_w, bot_asc, bot_desc) = if bot_text.is_empty() {
@@ -742,7 +704,6 @@ pub(crate) fn layout_horizontal_warichu_with_first_w(
             ascent_pt: (-top_box_top).max(base_ascent),
             descent_pt: (bottom_baseline + bot_desc).max(base_descent),
         });
-        start = end;
     }
     out
 }
