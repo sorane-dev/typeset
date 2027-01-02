@@ -375,15 +375,39 @@ impl ElemName for OwnedElemName {
     }
 }
 
+/// Maximum number of DOM nodes allocated for a single parsed HTML document.
+pub const MAX_DOM_NODES: usize = 500_000;
+
 struct SinkState {
     nodes: Vec<Node>,
     qual_names: Vec<Option<QualName>>,
     template_contents: Vec<Option<NodeId>>,
+    overflow_sink: Option<NodeId>,
     quirks_mode: QuirksMode,
 }
 
 impl SinkState {
+    fn is_overflow(&self, id: NodeId) -> bool {
+        self.overflow_sink == Some(id)
+    }
+
     fn alloc(&mut self, kind: NodeKind, qname: Option<QualName>) -> NodeId {
+        if self.nodes.len() >= MAX_DOM_NODES {
+            if let Some(sink) = self.overflow_sink {
+                return sink;
+            }
+            let id = NodeId(self.nodes.len());
+            self.nodes.push(Node {
+                id,
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Comment(String::new()),
+            });
+            self.qual_names.push(None);
+            self.template_contents.push(None);
+            self.overflow_sink = Some(id);
+            return id;
+        }
         let id = NodeId(self.nodes.len());
         self.nodes.push(Node {
             id,
@@ -397,12 +421,18 @@ impl SinkState {
     }
 
     fn detach(&mut self, child: NodeId) {
+        if self.is_overflow(child) {
+            return;
+        }
         if let Some(old_parent) = self.nodes[child.0].parent.take() {
             self.nodes[old_parent.0].children.retain(|&c| c != child);
         }
     }
 
     fn append_child(&mut self, parent: NodeId, child: NodeOrText<NodeId>) {
+        if self.is_overflow(parent) {
+            return;
+        }
         match child {
             NodeOrText::AppendText(text) => {
                 if let Some(&last_id) = self.nodes[parent.0].children.last()
@@ -412,10 +442,16 @@ impl SinkState {
                     return;
                 }
                 let id = self.alloc(NodeKind::Text(text.to_string()), None);
+                if self.is_overflow(id) {
+                    return;
+                }
                 self.nodes[id.0].parent = Some(parent);
                 self.nodes[parent.0].children.push(id);
             }
             NodeOrText::AppendNode(node_id) => {
+                if self.is_overflow(node_id) {
+                    return;
+                }
                 self.detach(node_id);
                 if let Some(&last_id) = self.nodes[parent.0].children.last()
                     && last_id != node_id
@@ -453,6 +489,7 @@ impl DomSink {
             nodes: Vec::new(),
             qual_names: Vec::new(),
             template_contents: Vec::new(),
+            overflow_sink: None,
             quirks_mode: QuirksMode::NoQuirks,
         };
         let root = state.alloc(NodeKind::Document, None);
@@ -567,6 +604,9 @@ impl TreeSink for DomSink {
             },
             None,
         );
+        if state.is_overflow(id) {
+            return;
+        }
         state.nodes[id.0].parent = Some(self.root);
         state.nodes[self.root.0].children.push(id);
     }
@@ -586,6 +626,9 @@ impl TreeSink for DomSink {
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
         let mut state = self.state.borrow_mut();
+        if state.is_overflow(*sibling) {
+            return;
+        }
         let Some(parent) = state.nodes[sibling.0].parent else {
             return;
         };
@@ -606,10 +649,16 @@ impl TreeSink for DomSink {
                     }
                 }
                 let id = state.alloc(NodeKind::Text(text.to_string()), None);
+                if state.is_overflow(id) {
+                    return;
+                }
                 state.nodes[id.0].parent = Some(parent);
                 state.nodes[parent.0].children.insert(pos, id);
             }
             NodeOrText::AppendNode(node_id) => {
+                if state.is_overflow(node_id) {
+                    return;
+                }
                 state.detach(node_id);
                 let Some(pos) = state.nodes[parent.0]
                     .children
@@ -667,8 +716,14 @@ impl TreeSink for DomSink {
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
         let mut state = self.state.borrow_mut();
+        if state.is_overflow(*new_parent) {
+            return;
+        }
         let moved = std::mem::take(&mut state.nodes[node.0].children);
         for child in moved {
+            if state.is_overflow(child) {
+                continue;
+            }
             state.nodes[child.0].parent = Some(*new_parent);
             state.nodes[new_parent.0].children.push(child);
         }

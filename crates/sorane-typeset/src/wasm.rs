@@ -18,6 +18,31 @@ const fn default_true() -> bool {
     true
 }
 
+/// Maximum byte length accepted for a single HTML document in WASM bindings (32 MiB).
+pub const MAX_WASM_HTML_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum byte length accepted for optional `extra_css` in WASM bindings (8 MiB).
+pub const MAX_WASM_CSS_BYTES: usize = 8 * 1024 * 1024;
+
+/// Validate single-document HTML and optional `extra_css` sizes against WASM memory bounds.
+pub fn validate_wasm_text_inputs(html: &str, extra_css: Option<&str>) -> Result<(), String> {
+    if html.len() > MAX_WASM_HTML_BYTES {
+        return Err(format!(
+            "HTML input exceeds {MAX_WASM_HTML_BYTES} byte limit ({} bytes)",
+            html.len()
+        ));
+    }
+    if let Some(css) = extra_css
+        && css.len() > MAX_WASM_CSS_BYTES
+    {
+        return Err(format!(
+            "extra_css input exceeds {MAX_WASM_CSS_BYTES} byte limit ({} bytes)",
+            css.len()
+        ));
+    }
+    Ok(())
+}
+
 /// JSON-deserializable PDF export options accepted by the WASM API.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WasmPdfOptions {
@@ -30,8 +55,9 @@ pub struct WasmPdfOptions {
     /// Emit Tagged PDF structure tree (`/StructTreeRoot`). Defaults to `true`.
     #[serde(default = "default_true")]
     pub tagged: bool,
-    /// Optional archival/accessibility/prepress conformance standard
-    /// (`"default"`, `"pdf-a2b"`, `"pdf-a4"`, `"pdf-x4"`, `"pdf-ua1"`, or `"pdf-a2b-ua1"`).
+    /// Optional archival/accessibility/prepress conformance standard (`"default"`, `"pdf-a2b"`,
+    /// `"pdf-a3b"`, `"pdf-a4"`, `"pdf-x4"`, `"pdf-x6"`, `"pdf-ua1"`, `"pdf-a2b-ua1"`, or
+    /// `"pdf-a3b-ua1"`).
     #[serde(default)]
     pub standard: Option<String>,
     /// Emit clickable PDF link annotations. Defaults to `true`.
@@ -480,6 +506,7 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
+        validate_wasm_text_inputs(html, extra_css.as_deref()).map_err(|e| JsError::new(&e))?;
         let (pdf_opts, pdf_meta, prepress) =
             parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
                 .map_err(|e| JsError::new(&e))?;
@@ -506,6 +533,7 @@ mod bindings {
         fonts: &WasmFontBundle,
         options_json: Option<String>,
     ) -> Result<crate::pdf::PreflightReport, JsError> {
+        validate_wasm_text_inputs(html, extra_css.as_deref()).map_err(|e| JsError::new(&e))?;
         let (pdf_opts, pdf_meta, prepress) =
             parse_pdf_options_metadata_and_prepress_json(options_json.as_deref())
                 .map_err(|e| JsError::new(&e))?;
@@ -572,6 +600,8 @@ mod bindings {
         extra_css: Option<String>,
         fonts: &WasmFontBundle,
     ) -> Result<String, JsError> {
+        validate_wasm_text_inputs(old_html, extra_css.as_deref()).map_err(|e| JsError::new(&e))?;
+        validate_wasm_text_inputs(new_html, None).map_err(|e| JsError::new(&e))?;
         let css_slices: Vec<&str> = extra_css
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -597,6 +627,7 @@ mod bindings {
         fonts: &WasmFontBundle,
         signature_pages: Option<u32>,
     ) -> Result<String, JsError> {
+        validate_wasm_text_inputs(html, extra_css.as_deref()).map_err(|e| JsError::new(&e))?;
         let css_slices: Vec<&str> = extra_css
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -617,6 +648,7 @@ mod bindings {
         extra_css: Option<String>,
         fonts: &WasmFontBundle,
     ) -> Result<String, JsError> {
+        validate_wasm_text_inputs(html, extra_css.as_deref()).map_err(|e| JsError::new(&e))?;
         let css_slices: Vec<&str> = extra_css
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -665,6 +697,7 @@ mod bindings {
         extra_css: Option<String>,
         options_json: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
+        validate_wasm_text_inputs(html, extra_css.as_deref()).map_err(|e| JsError::new(&e))?;
         let epub_opts =
             parse_epub_options_json(options_json.as_deref()).map_err(|e| JsError::new(&e))?;
         let css_slices: Vec<&str> = extra_css

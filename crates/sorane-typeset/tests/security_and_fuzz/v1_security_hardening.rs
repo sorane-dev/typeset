@@ -685,3 +685,39 @@ fn layout_dos_and_panic_regressions() {
     kp_items.extend(BreakItem::paragraph_end_items());
     let _ = solve_knuth_plass(&kp_items, |_| 6400, &BreakParams::default());
 }
+
+#[test]
+fn wasm_text_input_limits_and_css_parser_caps() {
+    use sorane_typeset::{
+        css::{MAX_PAGE_RULES, MAX_STYLESHEET_RULES, parse_stylesheet},
+        wasm::{MAX_WASM_CSS_BYTES, MAX_WASM_HTML_BYTES, validate_wasm_text_inputs},
+    };
+
+    assert!(validate_wasm_text_inputs("<p>ok</p>", Some("p { color: #000; }")).is_ok());
+
+    let huge_css = " ".repeat(MAX_WASM_CSS_BYTES + 1);
+    assert!(validate_wasm_text_inputs("<p>ok</p>", Some(&huge_css)).is_err());
+
+    let huge_html = "a".repeat(MAX_WASM_HTML_BYTES + 1);
+    assert!(validate_wasm_text_inputs(&huge_html, None).is_err());
+
+    // Excess declarations in a single rule are bounded.
+    let many_decls = format!("p {{ {} }}", "color: #000;".repeat(2_500));
+    let sheet = parse_stylesheet(&many_decls);
+    assert_eq!(sheet.style_rules.len(), 1);
+    assert_eq!(sheet.style_rules[0].declarations.len(), 2_048);
+
+    // Excess @page rules are bounded.
+    let many_pages = "@page { margin: 10mm; }".repeat(MAX_PAGE_RULES + 64);
+    let page_sheet = parse_stylesheet(&many_pages);
+    assert_eq!(page_sheet.page_rules.len(), MAX_PAGE_RULES);
+
+    // Stylesheet::merge also respects MAX_STYLESHEET_RULES.
+    let chunk_css = "p{color:#000}".repeat(20_000);
+    let chunk = parse_stylesheet(&chunk_css);
+    let mut merged = sorane_typeset::css::Stylesheet::default();
+    for _ in 0..4 {
+        merged.merge(chunk.clone());
+    }
+    assert_eq!(merged.style_rules.len(), MAX_STYLESHEET_RULES);
+}

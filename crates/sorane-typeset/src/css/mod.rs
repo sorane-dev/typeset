@@ -167,6 +167,17 @@ pub struct Stylesheet {
     pub counter_styles: Vec<CounterStyleRule>,
 }
 
+/// Maximum number of style rules retained in a parsed or merged [`Stylesheet`].
+pub const MAX_STYLESHEET_RULES: usize = 65_536;
+
+/// Maximum number of `@page` rules retained in a parsed or merged [`Stylesheet`].
+pub const MAX_PAGE_RULES: usize = 4_096;
+
+const MAX_FONT_FACE_RULES_PARSED: usize = 512;
+const MAX_COUNTER_STYLE_RULES: usize = 1_024;
+const MAX_STYLESHEET_IMPORTS: usize = 256;
+const MAX_DECLARATIONS_PER_RULE: usize = 2_048;
+
 impl Stylesheet {
     /// Append another stylesheet after `self`, adjusting `source_order` monotonically.
     pub fn merge(&mut self, other: Self) {
@@ -184,20 +195,33 @@ impl Stylesheet {
             }
         }
         for url in other.imports {
+            if self.imports.len() >= MAX_STYLESHEET_IMPORTS {
+                break;
+            }
             if !self.imports.contains(&url) {
                 self.imports.push(url);
             }
         }
         for mut rule in other.style_rules {
+            if self.style_rules.len() >= MAX_STYLESHEET_RULES {
+                break;
+            }
             rule.source_order += base_order;
             self.style_rules.push(rule);
         }
         for mut page in other.page_rules {
+            if self.page_rules.len() >= MAX_PAGE_RULES {
+                break;
+            }
             page.source_order += base_order;
             self.page_rules.push(page);
         }
-        self.font_faces.extend(other.font_faces);
-        self.counter_styles.extend(other.counter_styles);
+        let rem_ff = MAX_FONT_FACE_RULES_PARSED.saturating_sub(self.font_faces.len());
+        self.font_faces
+            .extend(other.font_faces.into_iter().take(rem_ff));
+        let rem_cs = MAX_COUNTER_STYLE_RULES.saturating_sub(self.counter_styles.len());
+        self.counter_styles
+            .extend(other.counter_styles.into_iter().take(rem_cs));
     }
 }
 
@@ -308,6 +332,7 @@ fn parse_rule_list(
                             register_layer(sheet, layer_name);
                         }
                     } else if name == "import"
+                        && sheet.imports.len() < MAX_STYLESHEET_IMPORTS
                         && let Some(url) = parse_import_prelude(&prelude)
                         && !sheet.imports.contains(&url)
                     {
@@ -335,33 +360,45 @@ fn parse_rule_list(
                             parse_rule_list(nested, owned_layer.as_deref(), sheet, seq, depth + 1);
                         }
                         "page" => {
-                            let (page_name, pseudos) = parse_page_prelude(&prelude);
-                            let mut page_rule = PageRule {
-                                page_name,
-                                pseudos,
-                                declarations: Vec::new(),
-                                margin_boxes: Vec::new(),
-                                footnote_area: None,
-                                source_order: *seq,
-                            };
-                            *seq += 1;
-                            parse_page_block(nested, &mut page_rule);
-                            sheet.page_rules.push(page_rule);
+                            if sheet.page_rules.len() >= MAX_PAGE_RULES {
+                                while nested.next().is_ok() {}
+                            } else {
+                                let (page_name, pseudos) = parse_page_prelude(&prelude);
+                                let mut page_rule = PageRule {
+                                    page_name,
+                                    pseudos,
+                                    declarations: Vec::new(),
+                                    margin_boxes: Vec::new(),
+                                    footnote_area: None,
+                                    source_order: *seq,
+                                };
+                                *seq += 1;
+                                parse_page_block(nested, &mut page_rule);
+                                sheet.page_rules.push(page_rule);
+                            }
                         }
                         "font-face" => {
-                            let mut decls = Vec::new();
-                            parse_declarations(nested, &mut decls);
-                            sheet.font_faces.push(FontFaceRule {
-                                declarations: decls,
-                            });
+                            if sheet.font_faces.len() >= MAX_FONT_FACE_RULES_PARSED {
+                                while nested.next().is_ok() {}
+                            } else {
+                                let mut decls = Vec::new();
+                                parse_declarations(nested, &mut decls);
+                                sheet.font_faces.push(FontFaceRule {
+                                    declarations: decls,
+                                });
+                            }
                         }
                         "counter-style" => {
-                            let mut decls = Vec::new();
-                            parse_declarations(nested, &mut decls);
-                            sheet.counter_styles.push(CounterStyleRule {
-                                name: prelude.trim().to_owned(),
-                                declarations: decls,
-                            });
+                            if sheet.counter_styles.len() >= MAX_COUNTER_STYLE_RULES {
+                                while nested.next().is_ok() {}
+                            } else {
+                                let mut decls = Vec::new();
+                                parse_declarations(nested, &mut decls);
+                                sheet.counter_styles.push(CounterStyleRule {
+                                    name: prelude.trim().to_owned(),
+                                    declarations: decls,
+                                });
+                            }
                         }
                         _ => while nested.next().is_ok() {},
                     }
@@ -405,6 +442,13 @@ fn parse_rule_list(
                     }
                 }
                 if !has_block {
+                    continue;
+                }
+                if sheet.style_rules.len() >= MAX_STYLESHEET_RULES {
+                    let _ = parser.parse_nested_block(|nested| {
+                        while nested.next().is_ok() {}
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
                     continue;
                 }
                 let raw_sel = slice_between(parser, prelude_start, sel_end)
@@ -547,7 +591,9 @@ fn parse_page_block(parser: &mut Parser<'_>, page_rule: &mut PageRule) {
             }
             Ok(_) => {
                 parser.reset(&state);
-                if let Some(decl) = parse_single_declaration(parser) {
+                if let Some(decl) = parse_single_declaration(parser)
+                    && page_rule.declarations.len() < MAX_DECLARATIONS_PER_RULE
+                {
                     page_rule.declarations.push(decl);
                 }
             }
@@ -558,6 +604,10 @@ fn parse_page_block(parser: &mut Parser<'_>, page_rule: &mut PageRule) {
 
 fn parse_declarations(parser: &mut Parser<'_>, out: &mut Vec<RawDeclaration>) {
     while !parser.is_exhausted() {
+        if out.len() >= MAX_DECLARATIONS_PER_RULE {
+            while parser.next().is_ok() {}
+            break;
+        }
         let state = parser.state();
         if matches!(parser.next(), Ok(Token::Semicolon)) {
             continue;

@@ -2,7 +2,7 @@
 # Supply-chain & license policy for typeset (cargo-deny v2, SEC-SC-04 / SEC-GOV-03 / ADR-0001).
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]
