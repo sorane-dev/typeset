@@ -3,6 +3,7 @@
 //! OpenType format capability inspection (`CFF2`, `COLR` v0/v1, Beyond-64K, CJK GSUB/GPOS),
 //! glyph outline extraction, `COLR` paint command recording, and `usvg::fontdb` construction.
 
+#[cfg(feature = "svg")]
 use std::{collections::HashMap, sync::Arc};
 
 use serde::Serialize;
@@ -12,10 +13,11 @@ use skrifa::{
     raw::TableProvider as _,
 };
 
+#[cfg(feature = "svg")]
+use super::container::{container_has_opentype_table, validate_ttc_header_bounds};
 use super::{
     FontBundle, FontId, FontRole, FontVariation, MAX_CHARMAP_CACHE_ENTRIES,
-    container::{container_has_opentype_table, decode_font_container, validate_ttc_header_bounds},
-    types::parse_font_family_list,
+    container::decode_font_container, types::parse_font_family_list,
 };
 
 impl FontBundle {

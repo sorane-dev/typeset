@@ -9,7 +9,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Serialize;
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
-/// Opaque index into [`FontBundle::faces`].
+/// Opaque face index into a [`crate::font::FontBundle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct FontId(pub usize);
 
@@ -295,7 +295,7 @@ pub(super) fn normalize_unicode_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32,
     merged
 }
 
-/// Typographic role for font selection within a [`FontBundle`].
+/// Typographic role for font selection within a [`crate::font::FontBundle`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FontRole {
