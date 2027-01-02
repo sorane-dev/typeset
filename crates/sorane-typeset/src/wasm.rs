@@ -374,6 +374,7 @@ mod bindings {
 
     use super::{
         parse_epub_options_json, parse_font_role, parse_pdf_options_metadata_and_prepress_json,
+        validate_wasm_text_inputs,
     };
     use crate::{
         ENGINE_VERSION, IR_SCHEMA_VERSION,
