@@ -189,6 +189,193 @@ pub(in crate::layout) fn push_decorated_run(
     }
 }
 
+fn push_inline_chip(
+    items: &mut Vec<TaggedDrawItem>,
+    run: &crate::inline::PositionedRun,
+    rect: RectPt,
+) {
+    if (run.inline_bg.is_none() && run.inline_border.is_none()) || rect.w <= 2.4 {
+        return;
+    }
+    let radius = if run.inline_border.is_some() {
+        2.0
+    } else {
+        0.0
+    };
+    items.push(TaggedDrawItem {
+        tag: SemanticTag::Artifact,
+        item: make_rect_item(
+            rect,
+            radius,
+            run.inline_bg.clone(),
+            run.inline_border.clone().map(|c| (c, 0.5)),
+        ),
+    });
+}
+
+fn push_emphasis_marks_for_glyphs(
+    items: &mut Vec<TaggedDrawItem>,
+    emph: &crate::inline::HorizontalEmphasisMark,
+    emph_paint: &PaintColor,
+    text: &str,
+    glyphs: &[ShapedGlyph],
+    start_x: f32,
+    baseline_y: f32,
+) {
+    let mut gx = start_x;
+    let mut idx = 0usize;
+    while idx < glyphs.len() {
+        let cluster = glyphs[idx].cluster;
+        let mut cluster_adv = 0.0_f32;
+        while idx < glyphs.len() && glyphs[idx].cluster == cluster {
+            cluster_adv += glyphs[idx].x_advance_pt;
+            idx += 1;
+        }
+        let ch = text.get(cluster as usize..).and_then(|s| s.chars().next());
+        if let Some(c) = ch
+            && !crate::ja::is_jlreq_emphasis_exempt(c)
+            && cluster_adv > 0.0
+        {
+            let mark_x = gx + (cluster_adv - emph.advance_pt) * 0.5;
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::TextRun {
+                    x: mark_x,
+                    baseline_y: baseline_y + emph.y_offset_pt,
+                    font_id: emph.font_id,
+                    font_size_pt: emph.font_size_pt,
+                    color: emph_paint.clone(),
+                    text: emph.text.clone(),
+                    glyphs: emph.glyphs.clone(),
+                    advance_pt: emph.advance_pt,
+                    rotation_deg: 0.0,
+                    href: None,
+                    font_variations: Vec::new(),
+                    lang: None,
+                },
+            });
+        }
+        gx += cluster_adv;
+    }
+}
+
+fn push_run_decorations(
+    items: &mut Vec<TaggedDrawItem>,
+    run: &crate::inline::PositionedRun,
+    paint: &PaintColor,
+    x: f32,
+    baseline_y: f32,
+    width_pt: f32,
+) {
+    if width_pt <= 0.0 || (!run.underline && !run.line_through) {
+        return;
+    }
+    let fs = run.font_size_pt;
+    let stroke_w = run
+        .decoration_thickness_pt
+        .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
+    let dec_color = run.decoration_color.as_ref().unwrap_or(paint);
+    if run.underline {
+        let default_off = if run.underline_position.horizontal_is_under() {
+            (fs * 0.28).max(2.2)
+        } else {
+            (fs * 0.14).max(1.2)
+        };
+        let y = baseline_y + run.underline_offset_pt.unwrap_or(default_off);
+        push_text_decoration_stroke(
+            items,
+            x,
+            y,
+            x + width_pt,
+            y,
+            dec_color,
+            stroke_w,
+            run.decoration_style,
+        );
+    }
+    if run.line_through {
+        let y = baseline_y - fs * 0.30;
+        push_text_decoration_stroke(
+            items,
+            x,
+            y,
+            x + width_pt,
+            y,
+            dec_color,
+            stroke_w,
+            run.decoration_style,
+        );
+    }
+}
+
+fn push_run_text_shadows(
+    items: &mut Vec<TaggedDrawItem>,
+    run: &crate::inline::PositionedRun,
+    raw_shadow: &str,
+    paint: &PaintColor,
+    x: f32,
+    baseline_y: f32,
+) {
+    let fs = run.font_size_pt;
+    let shadows = parse_text_shadows(raw_shadow, fs, paint);
+    for sh in shadows.iter().rev() {
+        if sh.color.alpha() == 0 {
+            continue;
+        }
+        if sh.blur <= 0.25 {
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::TextRun {
+                    x: x + sh.offset_x,
+                    baseline_y: baseline_y + sh.offset_y,
+                    font_id: run.font_id,
+                    font_size_pt: fs,
+                    color: sh.color.clone(),
+                    text: run.text.clone(),
+                    glyphs: run.glyphs.clone(),
+                    advance_pt: run.advance_pt,
+                    rotation_deg: 0.0,
+                    href: None,
+                    font_variations: run.font_variations.clone(),
+                    lang: None,
+                },
+            });
+            continue;
+        }
+        let r = (sh.blur * 0.45).clamp(0.35, 12.0);
+        let offsets = [
+            (-r, -r, 0.30_f32),
+            (r, -r, 0.30),
+            (-r, r, 0.30),
+            (r, r, 0.30),
+            (0.0, 0.0, 0.45),
+        ];
+        for (ox, oy, alpha_scale) in offsets {
+            let col = with_scaled_alpha(&sh.color, alpha_scale);
+            if col.alpha() == 0 {
+                continue;
+            }
+            items.push(TaggedDrawItem {
+                tag: SemanticTag::Artifact,
+                item: DrawItem::TextRun {
+                    x: x + sh.offset_x + ox,
+                    baseline_y: baseline_y + sh.offset_y + oy,
+                    font_id: run.font_id,
+                    font_size_pt: fs,
+                    color: col,
+                    text: run.text.clone(),
+                    glyphs: run.glyphs.clone(),
+                    advance_pt: run.advance_pt,
+                    rotation_deg: 0.0,
+                    href: None,
+                    font_variations: run.font_variations.clone(),
+                    lang: None,
+                },
+            });
+        }
+    }
+}
+
 pub(in crate::layout) fn push_decorated_run_inner(
     items: &mut Vec<TaggedDrawItem>,
     run: &crate::inline::PositionedRun,
@@ -199,28 +386,18 @@ pub(in crate::layout) fn push_decorated_run_inner(
     let x = x_origin + run.inline_offset_pt;
     let by = baseline_y + run.baseline_shift_pt;
     if let Some(ref ruby) = run.inline_ruby {
-        let fs = run.font_size_pt;
         let paint = run.effective_paint();
-        if (run.inline_bg.is_some() || run.inline_border.is_some()) && ruby.width_pt > 0.0 {
-            let radius = if run.inline_border.is_some() {
-                2.0
-            } else {
-                0.0
-            };
-            items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: make_rect_item(
-                    RectPt {
-                        x: x - 1.2,
-                        y: by - ruby.ascent_pt - 0.5,
-                        w: ruby.width_pt + 2.4,
-                        h: ruby.ascent_pt + ruby.descent_pt + 1.0,
-                    },
-                    radius,
-                    run.inline_bg.clone(),
-                    run.inline_border.clone().map(|c| (c, 0.5)),
-                ),
-            });
+        if ruby.width_pt > 0.0 {
+            push_inline_chip(
+                items,
+                run,
+                RectPt {
+                    x: x - 1.2,
+                    y: by - ruby.ascent_pt - 0.5,
+                    w: ruby.width_pt + 2.4,
+                    h: ruby.ascent_pt + ruby.descent_pt + 1.0,
+                },
+            );
         }
         for br in &ruby.base_runs {
             items.push(TaggedDrawItem {
@@ -263,108 +440,33 @@ pub(in crate::layout) fn push_decorated_run_inner(
         if let Some(ref emph) = run.emphasis_mark {
             let emph_paint = emph.color.as_ref().unwrap_or(&paint);
             for br in &ruby.base_runs {
-                let mut gx = x + br.x_pt;
-                let mut idx = 0usize;
-                while idx < br.glyphs.len() {
-                    let cluster = br.glyphs[idx].cluster;
-                    let mut cluster_adv = 0.0_f32;
-                    while idx < br.glyphs.len() && br.glyphs[idx].cluster == cluster {
-                        cluster_adv += br.glyphs[idx].x_advance_pt;
-                        idx += 1;
-                    }
-                    let ch = br
-                        .text
-                        .get(cluster as usize..)
-                        .and_then(|s| s.chars().next());
-                    if let Some(c) = ch
-                        && !crate::ja::is_jlreq_emphasis_exempt(c)
-                        && cluster_adv > 0.0
-                    {
-                        let mark_x = gx + (cluster_adv - emph.advance_pt) * 0.5;
-                        items.push(TaggedDrawItem {
-                            tag: SemanticTag::Artifact,
-                            item: DrawItem::TextRun {
-                                x: mark_x,
-                                baseline_y: by + emph.y_offset_pt,
-                                font_id: emph.font_id,
-                                font_size_pt: emph.font_size_pt,
-                                color: emph_paint.clone(),
-                                text: emph.text.clone(),
-                                glyphs: emph.glyphs.clone(),
-                                advance_pt: emph.advance_pt,
-                                rotation_deg: 0.0,
-                                href: None,
-                                font_variations: Vec::new(),
-                                lang: None,
-                            },
-                        });
-                    }
-                    gx += cluster_adv;
-                }
-            }
-        }
-        if ruby.width_pt > 0.0 {
-            let stroke_w = run
-                .decoration_thickness_pt
-                .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
-            let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
-            if run.underline {
-                let default_off = if run.underline_position.horizontal_is_under() {
-                    (fs * 0.28).max(2.2)
-                } else {
-                    (fs * 0.14).max(1.2)
-                };
-                let y = by + run.underline_offset_pt.unwrap_or(default_off);
-                push_text_decoration_stroke(
+                push_emphasis_marks_for_glyphs(
                     items,
-                    x,
-                    y,
-                    x + ruby.width_pt,
-                    y,
-                    dec_color,
-                    stroke_w,
-                    run.decoration_style,
-                );
-            }
-            if run.line_through {
-                let y = by - fs * 0.30;
-                push_text_decoration_stroke(
-                    items,
-                    x,
-                    y,
-                    x + ruby.width_pt,
-                    y,
-                    dec_color,
-                    stroke_w,
-                    run.decoration_style,
+                    emph,
+                    emph_paint,
+                    &br.text,
+                    &br.glyphs,
+                    x + br.x_pt,
+                    by,
                 );
             }
         }
+        push_run_decorations(items, run, &paint, x, by, ruby.width_pt);
         return;
     }
     if let Some(ref warichu) = run.inline_warichu {
-        let fs = run.font_size_pt;
         let paint = run.effective_paint();
-        if (run.inline_bg.is_some() || run.inline_border.is_some()) && warichu.width_pt > 0.0 {
-            let radius = if run.inline_border.is_some() {
-                2.0
-            } else {
-                0.0
-            };
-            items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: make_rect_item(
-                    RectPt {
-                        x: x - 1.2,
-                        y: by - warichu.ascent_pt - 0.5,
-                        w: warichu.width_pt + 2.4,
-                        h: warichu.ascent_pt + warichu.descent_pt + 1.0,
-                    },
-                    radius,
-                    run.inline_bg.clone(),
-                    run.inline_border.clone().map(|c| (c, 0.5)),
-                ),
-            });
+        if warichu.width_pt > 0.0 {
+            push_inline_chip(
+                items,
+                run,
+                RectPt {
+                    x: x - 1.2,
+                    y: by - warichu.ascent_pt - 0.5,
+                    w: warichu.width_pt + 2.4,
+                    h: warichu.ascent_pt + warichu.descent_pt + 1.0,
+                },
+            );
         }
         for wr in warichu.top_runs.iter().chain(warichu.bottom_runs.iter()) {
             items.push(TaggedDrawItem {
@@ -385,66 +487,21 @@ pub(in crate::layout) fn push_decorated_run_inner(
                 },
             });
         }
-        if warichu.width_pt > 0.0 {
-            let stroke_w = run
-                .decoration_thickness_pt
-                .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
-            let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
-            if run.underline {
-                let default_off = if run.underline_position.horizontal_is_under() {
-                    (fs * 0.28).max(2.2)
-                } else {
-                    (fs * 0.14).max(1.2)
-                };
-                let y = by + run.underline_offset_pt.unwrap_or(default_off);
-                push_text_decoration_stroke(
-                    items,
-                    x,
-                    y,
-                    x + warichu.width_pt,
-                    y,
-                    dec_color,
-                    stroke_w,
-                    run.decoration_style,
-                );
-            }
-            if run.line_through {
-                let y = by - fs * 0.30;
-                push_text_decoration_stroke(
-                    items,
-                    x,
-                    y,
-                    x + warichu.width_pt,
-                    y,
-                    dec_color,
-                    stroke_w,
-                    run.decoration_style,
-                );
-            }
-        }
+        push_run_decorations(items, run, &paint, x, by, warichu.width_pt);
         return;
     }
     if let Some(ref math) = run.inline_math {
-        if (run.inline_bg.is_some() || run.inline_border.is_some()) && math.width_pt > 0.0 {
-            let radius = if run.inline_border.is_some() {
-                2.0
-            } else {
-                0.0
-            };
-            items.push(TaggedDrawItem {
-                tag: SemanticTag::Artifact,
-                item: make_rect_item(
-                    RectPt {
-                        x: x - 1.2,
-                        y: by - math.ascent_pt - 1.0,
-                        w: math.width_pt + 2.4,
-                        h: math.ascent_pt + math.descent_pt + 2.0,
-                    },
-                    radius,
-                    run.inline_bg.clone(),
-                    run.inline_border.clone().map(|c| (c, 0.5)),
-                ),
-            });
+        if math.width_pt > 0.0 {
+            push_inline_chip(
+                items,
+                run,
+                RectPt {
+                    x: x - 1.2,
+                    y: by - math.ascent_pt - 1.0,
+                    w: math.width_pt + 2.4,
+                    h: math.ascent_pt + math.descent_pt + 2.0,
+                },
+            );
         }
         emit_math_box(items, math, x, by, tag, run.href.as_deref());
         return;
@@ -452,26 +509,17 @@ pub(in crate::layout) fn push_decorated_run_inner(
     let fs = run.font_size_pt;
     let paint = run.effective_paint();
 
-    if (run.inline_bg.is_some() || run.inline_border.is_some()) && run.advance_pt > 0.0 {
-        let radius = if run.inline_border.is_some() {
-            2.0
-        } else {
-            0.0
-        };
-        items.push(TaggedDrawItem {
-            tag: SemanticTag::Artifact,
-            item: make_rect_item(
-                RectPt {
-                    x: x - 1.2,
-                    y: by - fs * 0.88,
-                    w: run.advance_pt + 2.4,
-                    h: fs * 1.18,
-                },
-                radius,
-                run.inline_bg.clone(),
-                run.inline_border.clone().map(|c| (c, 0.5)),
-            ),
-        });
+    if run.advance_pt > 0.0 {
+        push_inline_chip(
+            items,
+            run,
+            RectPt {
+                x: x - 1.2,
+                y: by - fs * 0.88,
+                w: run.advance_pt + 2.4,
+                h: fs * 1.18,
+            },
+        );
     }
 
     if paint.alpha() == 0 {
@@ -479,63 +527,7 @@ pub(in crate::layout) fn push_decorated_run_inner(
     }
 
     if let Some(ref raw_shadow) = run.text_shadow {
-        let shadows = parse_text_shadows(raw_shadow, fs, &paint);
-        for sh in shadows.iter().rev() {
-            if sh.color.alpha() == 0 {
-                continue;
-            }
-            if sh.blur <= 0.25 {
-                items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::TextRun {
-                        x: x + sh.offset_x,
-                        baseline_y: by + sh.offset_y,
-                        font_id: run.font_id,
-                        font_size_pt: fs,
-                        color: sh.color.clone(),
-                        text: run.text.clone(),
-                        glyphs: run.glyphs.clone(),
-                        advance_pt: run.advance_pt,
-                        rotation_deg: 0.0,
-                        href: None,
-                        font_variations: run.font_variations.clone(),
-                        lang: None,
-                    },
-                });
-            } else {
-                let r = (sh.blur * 0.45).clamp(0.35, 12.0);
-                let offsets = [
-                    (-r, -r, 0.30_f32),
-                    (r, -r, 0.30),
-                    (-r, r, 0.30),
-                    (r, r, 0.30),
-                    (0.0, 0.0, 0.45),
-                ];
-                for (ox, oy, alpha_scale) in offsets {
-                    let col = with_scaled_alpha(&sh.color, alpha_scale);
-                    if col.alpha() == 0 {
-                        continue;
-                    }
-                    items.push(TaggedDrawItem {
-                        tag: SemanticTag::Artifact,
-                        item: DrawItem::TextRun {
-                            x: x + sh.offset_x + ox,
-                            baseline_y: by + sh.offset_y + oy,
-                            font_id: run.font_id,
-                            font_size_pt: fs,
-                            color: col,
-                            text: run.text.clone(),
-                            glyphs: run.glyphs.clone(),
-                            advance_pt: run.advance_pt,
-                            rotation_deg: 0.0,
-                            href: None,
-                            font_variations: run.font_variations.clone(),
-                            lang: None,
-                        },
-                    });
-                }
-            }
-        }
+        push_run_text_shadows(items, run, raw_shadow, &paint, x, by);
     }
 
     items.push(TaggedDrawItem {
@@ -560,81 +552,8 @@ pub(in crate::layout) fn push_decorated_run_inner(
     // each non-exempt character cluster (skipping whitespace, control chars, and punctuation).
     if let Some(ref emph) = run.emphasis_mark {
         let emph_paint = emph.color.as_ref().unwrap_or(&paint);
-        let mut gx = x;
-        let mut idx = 0usize;
-        while idx < run.glyphs.len() {
-            let cluster = run.glyphs[idx].cluster;
-            let mut cluster_adv = 0.0_f32;
-            while idx < run.glyphs.len() && run.glyphs[idx].cluster == cluster {
-                cluster_adv += run.glyphs[idx].x_advance_pt;
-                idx += 1;
-            }
-            let ch = run
-                .text
-                .get(cluster as usize..)
-                .and_then(|s| s.chars().next());
-            if let Some(c) = ch
-                && !crate::ja::is_jlreq_emphasis_exempt(c)
-                && cluster_adv > 0.0
-            {
-                let mark_x = gx + (cluster_adv - emph.advance_pt) * 0.5;
-                items.push(TaggedDrawItem {
-                    tag: SemanticTag::Artifact,
-                    item: DrawItem::TextRun {
-                        x: mark_x,
-                        baseline_y: by + emph.y_offset_pt,
-                        font_id: emph.font_id,
-                        font_size_pt: emph.font_size_pt,
-                        color: emph_paint.clone(),
-                        text: emph.text.clone(),
-                        glyphs: emph.glyphs.clone(),
-                        advance_pt: emph.advance_pt,
-                        rotation_deg: 0.0,
-                        href: None,
-                        font_variations: Vec::new(),
-                        lang: None,
-                    },
-                });
-            }
-            gx += cluster_adv;
-        }
+        push_emphasis_marks_for_glyphs(items, emph, emph_paint, &run.text, &run.glyphs, x, by);
     }
 
-    if run.advance_pt > 0.0 {
-        let stroke_w = run
-            .decoration_thickness_pt
-            .unwrap_or_else(|| (fs * 0.065).clamp(0.45, 1.2));
-        let dec_color = run.decoration_color.as_ref().unwrap_or(&paint);
-        if run.underline {
-            let default_off = if run.underline_position.horizontal_is_under() {
-                (fs * 0.28).max(2.2)
-            } else {
-                (fs * 0.14).max(1.2)
-            };
-            let y = by + run.underline_offset_pt.unwrap_or(default_off);
-            push_text_decoration_stroke(
-                items,
-                x,
-                y,
-                x + run.advance_pt,
-                y,
-                dec_color,
-                stroke_w,
-                run.decoration_style,
-            );
-        }
-        if run.line_through {
-            let y = by - fs * 0.30;
-            push_text_decoration_stroke(
-                items,
-                x,
-                y,
-                x + run.advance_pt,
-                y,
-                dec_color,
-                stroke_w,
-                run.decoration_style,
-            );
-        }
-    }
+    push_run_decorations(items, run, &paint, x, by, run.advance_pt);
 }

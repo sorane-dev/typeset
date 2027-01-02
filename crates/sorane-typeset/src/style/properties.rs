@@ -152,13 +152,16 @@ pub(super) fn apply_property(
     if trimmed.is_empty() {
         return;
     }
-    let _ = apply_typography_and_visual_property(style, name, trimmed, fs, root_fs)
-        || apply_box_model_property(style, name, trimmed, wm, fs, root_fs)
+    let _ = apply_display_and_table_property(style, name, trimmed, fs, root_fs)
+        || apply_cjk_and_font_property(style, name, trimmed)
+        || apply_text_and_visual_property(style, name, trimmed, fs, root_fs)
+        || apply_sizing_and_spacing_property(style, name, trimmed, wm, fs, root_fs)
+        || apply_border_and_background_property(style, name, trimmed, wm, fs, root_fs)
         || apply_paged_and_layout_property(style, name, trimmed, fs, root_fs)
         || apply_sorane_extension_property(style, name, trimmed);
 }
 
-fn apply_typography_and_visual_property(
+fn apply_display_and_table_property(
     style: &mut ComputedStyle,
     name: &str,
     trimmed: &str,
@@ -317,6 +320,13 @@ fn apply_typography_and_visual_property(
                 }
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_cjk_and_font_property(style: &mut ComputedStyle, name: &str, trimmed: &str) -> bool {
+    match name {
         "text-orientation" => {
             style.text_orientation = match trimmed.to_ascii_lowercase().as_str() {
                 "upright" => TextOrientation::Upright,
@@ -619,6 +629,19 @@ fn apply_typography_and_visual_property(
                 Some(TAGS),
             );
         }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_text_and_visual_property(
+    style: &mut ComputedStyle,
+    name: &str,
+    trimmed: &str,
+    fs: f32,
+    root_fs: f32,
+) -> bool {
+    match name {
         "line-height" => style.line_height = Some(trimmed.to_owned()),
         "text-align" => {
             style.text_align = match trimmed.to_ascii_lowercase().as_str() {
@@ -957,7 +980,7 @@ fn apply_typography_and_visual_property(
     true
 }
 
-fn apply_box_model_property(
+fn apply_sizing_and_spacing_property(
     style: &mut ComputedStyle,
     name: &str,
     trimmed: &str,
@@ -1157,6 +1180,20 @@ fn apply_box_model_property(
         }
 
         // Border widths, style, radius, and colors
+        _ => return false,
+    }
+    true
+}
+
+fn apply_border_and_background_property(
+    style: &mut ComputedStyle,
+    name: &str,
+    trimmed: &str,
+    wm: WritingMode,
+    fs: f32,
+    root_fs: f32,
+) -> bool {
+    match name {
         "border" => {
             mark_explicit_border(style);
             if let Some(bs) = extract_border_style_token(trimmed) {
