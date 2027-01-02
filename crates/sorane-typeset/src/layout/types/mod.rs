@@ -16,10 +16,17 @@ use crate::{
     style::{ComputedStyle, FootnoteDisplay, FootnotePolicy, MarkStyle, PageMarks, PhysicalEdges},
 };
 
-mod css_helpers;
+mod backgrounds;
+mod decorated_run;
+mod effects;
+mod media;
 
-pub(in crate::layout) use css_helpers::*;
-pub(crate) use css_helpers::{DecodedImageData, decode_image_data_uri};
+pub(in crate::layout) use crate::util::find_matching_paren_at as find_matching_paren;
+pub(in crate::layout) use backgrounds::*;
+pub(in crate::layout) use decorated_run::*;
+pub(in crate::layout) use effects::*;
+pub(in crate::layout) use media::*;
+pub(crate) use media::{DecodedImageData, decode_image_data_uri};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RectPt {
