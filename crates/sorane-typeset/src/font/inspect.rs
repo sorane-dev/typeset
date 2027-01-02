@@ -41,11 +41,11 @@ impl FontBundle {
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         let h_gid = self
-            .shape_raw_cached(id, s, false, false, None, &[], &[], None)
+            .shape_raw_cached(id, s, super::shaping::ShapeParams::horizontal(), None)
             .and_then(|g| g.first().map(|x| x.glyph_id))
             .unwrap_or(0);
         let v_gid = self
-            .shape_raw_cached(id, s, true, false, None, &[], &[], None)
+            .shape_raw_cached(id, s, super::shaping::ShapeParams::vertical(), None)
             .and_then(|g| g.first().map(|x| x.glyph_id))
             .unwrap_or(0);
         let result = v_gid != 0 && v_gid != h_gid;

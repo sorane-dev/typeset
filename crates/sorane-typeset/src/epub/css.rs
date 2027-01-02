@@ -662,7 +662,6 @@ fn is_safe_epub_css_url(raw_inner: &str) -> bool {
 
 /// Sanitize an inline `style="..."` attribute for EPUB 3.3 output, neutralizing legacy script
 /// constructs and unsafe/remote `url(...)` references.
-#[allow(dead_code)]
 pub(crate) fn sanitize_inline_style_for_epub(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());

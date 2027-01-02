@@ -149,9 +149,7 @@ fn format_pdf_text_string(s: &str) -> String {
 
 use super::raw_pdf::*;
 
-fn escape_xml_text(s: &str) -> String {
-    crate::util::escape_xml_apos(s)
-}
+use crate::util::escape_xml_apos as escape_xml_text;
 
 /// Derive a deterministic 16-byte digest from `data` and `seed` (zero wall-clock / RNG).
 fn deterministic_id_bytes(data: &[u8], seed: u64) -> [u8; 16] {

@@ -129,18 +129,20 @@ impl FontBundle {
         Arc::from(raw)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn shape_raw_cached(
         &self,
         id: FontId,
         text: &str,
-        vertical: bool,
-        rtl: bool,
-        lang: Option<&str>,
-        features: &[OpenTypeFeature],
-        variations: &[FontVariation],
+        params: ShapeParams<'_>,
         preparsed_shaper: Option<&harfrust::ShaperFont<'_, '_>>,
     ) -> Option<Arc<[CachedRawGlyph]>> {
+        let ShapeParams {
+            vertical,
+            rtl,
+            lang,
+            features,
+            variations,
+        } = params;
         let hr_font = self.hr_fonts.get(id.0)?;
         if text.is_empty() {
             return None;
@@ -284,17 +286,12 @@ impl FontBundle {
         Some(raw)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn shape_cached_inner(
         &self,
         id: FontId,
         text: &str,
         font_size_pt: f32,
-        vertical: bool,
-        rtl: bool,
-        lang: Option<&str>,
-        features: &[OpenTypeFeature],
-        variations: &[FontVariation],
+        params: ShapeParams<'_>,
         preparsed_shaper: Option<&harfrust::ShaperFont<'_, '_>>,
     ) -> ShapedGlyphRun {
         let Some(entry) = self.faces.get(id.0) else {
@@ -304,70 +301,91 @@ impl FontBundle {
                 advance_pt: 0.0,
             };
         };
-        let Some(raw) = self.shape_raw_cached(
-            id,
-            text,
-            vertical,
-            rtl,
-            lang,
-            features,
-            variations,
-            preparsed_shaper,
-        ) else {
+        let Some(raw) = self.shape_raw_cached(id, text, params, preparsed_shaper) else {
             return ShapedGlyphRun {
                 font_id: id,
                 glyphs: Vec::new(),
                 advance_pt: 0.0,
             };
         };
-        Self::scale_cached_run(id, entry, &raw, font_size_pt, vertical)
+        Self::scale_cached_run(id, entry, &raw, font_size_pt, params.vertical)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn measure_advance_inner(
         &self,
         id: FontId,
         text: &str,
         font_size_pt: f32,
-        rtl: bool,
-        lang: Option<&str>,
-        features: &[OpenTypeFeature],
-        variations: &[FontVariation],
+        params: ShapeParams<'_>,
         letter_spacing_pt: f32,
         preparsed_shaper: Option<&harfrust::ShaperFont<'_, '_>>,
     ) -> f32 {
         let Some(entry) = self.faces.get(id.0) else {
             return 0.0;
         };
-        let Some(raw) = self.shape_raw_cached(
-            id,
-            text,
-            false,
-            rtl,
-            lang,
-            features,
-            variations,
-            preparsed_shaper,
-        ) else {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let scale = font_size_pt / entry.units_per_em;
+        let compute_advance = |raw: &[CachedRawGlyph]| -> f32 {
+            if letter_spacing_pt.abs() <= 0.001 {
+                let mut advance_pt = 0.0_f32;
+                for g in raw {
+                    advance_pt += g.x_advance as f32 * scale;
+                }
+                advance_pt
+            } else {
+                raw.iter()
+                    .map(|g| (g.x_advance as f32 * scale + letter_spacing_pt).max(0.0))
+                    .sum()
+            }
+        };
+
+        // Fast path: on a simple-shaping cache hit, compute advance directly from the
+        // borrowed slice without atomic Arc::clone / Arc::drop overhead.
+        if params.features.is_empty()
+            && params.variations.is_empty()
+            && text.len() <= MAX_CACHED_SHAPE_TEXT_BYTES
+        {
+            let flags = u8::from(params.vertical) | (u8::from(params.rtl) << 1);
+            let trimmed_lang = params.lang.map(str::trim).filter(|s| !s.is_empty());
+            let mut lang_stack = [0u8; 32];
+            let lang_heap: String;
+            let lang_str: &str = match trimmed_lang {
+                None => "",
+                Some(s) if s.is_ascii() && s.len() <= lang_stack.len() => {
+                    for (dst, &src) in lang_stack.iter_mut().zip(s.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&lang_stack[..s.len()]).unwrap_or("")
+                }
+                Some(s) => {
+                    lang_heap = s.to_ascii_lowercase();
+                    lang_heap.as_str()
+                }
+            };
+            if let Ok(mut cache) = self.cache.lock()
+                && let Some(raw) = cache
+                    .simple_shapes
+                    .get(&(id, flags))
+                    .and_then(|buckets| buckets.get(lang_str))
+                    .and_then(|m| m.get(text))
+            {
+                let adv = compute_advance(raw);
+                cache.shape_hits += 1;
+                return adv;
+            }
+        }
+
+        let Some(raw) = self.shape_raw_cached(id, text, params, preparsed_shaper) else {
             return 0.0;
         };
-        let scale = font_size_pt / entry.units_per_em;
-        if letter_spacing_pt.abs() <= 0.001 {
-            let mut advance_pt = 0.0_f32;
-            for g in raw.iter() {
-                advance_pt += g.x_advance as f32 * scale;
-            }
-            advance_pt
-        } else {
-            raw.iter()
-                .map(|g| (g.x_advance as f32 * scale + letter_spacing_pt).max(0.0))
-                .sum()
-        }
+        compute_advance(&raw)
     }
 
     /// Shape a font-homogeneous UTF-8 string using `harfrust` (with deterministic memoization).
     pub fn shape_run(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, false, false, None, &[], &[], None)
+        self.shape_cached_inner(id, text, font_size_pt, ShapeParams::horizontal(), None)
     }
 
     /// Shape a font-homogeneous UTF-8 string horizontally with explicit OpenType features.
@@ -382,11 +400,10 @@ impl FontBundle {
             id,
             text,
             font_size_pt,
-            false,
-            false,
-            None,
-            features,
-            &[],
+            ShapeParams {
+                features,
+                ..ShapeParams::horizontal()
+            },
             None,
         )
     }
@@ -406,11 +423,13 @@ impl FontBundle {
             id,
             text,
             font_size_pt,
-            false,
-            rtl,
-            None,
-            features,
-            variations,
+            ShapeParams {
+                vertical: false,
+                rtl,
+                lang: None,
+                features,
+                variations,
+            },
             None,
         )
     }
@@ -433,11 +452,13 @@ impl FontBundle {
             id,
             text,
             font_size_pt,
-            false,
-            rtl,
-            lang,
-            features,
-            variations,
+            ShapeParams {
+                vertical: false,
+                rtl,
+                lang,
+                features,
+                variations,
+            },
             None,
         )
     }
@@ -448,7 +469,7 @@ impl FontBundle {
     /// moves downward along the column), while [`ShapedGlyphRun::advance_pt`] reports the positive
     /// downward vertical span in points (`pt`).
     pub fn shape_run_vertical(&self, id: FontId, text: &str, font_size_pt: f32) -> ShapedGlyphRun {
-        self.shape_cached_inner(id, text, font_size_pt, true, false, None, &[], &[], None)
+        self.shape_cached_inner(id, text, font_size_pt, ShapeParams::vertical(), None)
     }
 
     /// Shape a font-homogeneous UTF-8 string vertically with explicit OpenType features
@@ -464,11 +485,10 @@ impl FontBundle {
             id,
             text,
             font_size_pt,
-            true,
-            false,
-            None,
-            features,
-            &[],
+            ShapeParams {
+                features,
+                ..ShapeParams::vertical()
+            },
             None,
         )
     }
@@ -487,11 +507,13 @@ impl FontBundle {
             id,
             text,
             font_size_pt,
-            true,
-            false,
-            None,
-            features,
-            variations,
+            ShapeParams {
+                vertical: true,
+                rtl: false,
+                lang: None,
+                features,
+                variations,
+            },
             None,
         )
     }
@@ -511,13 +533,46 @@ impl FontBundle {
             id,
             text,
             font_size_pt,
-            true,
-            false,
-            lang,
-            features,
-            variations,
+            ShapeParams {
+                vertical: true,
+                rtl: false,
+                lang,
+                features,
+                variations,
+            },
             None,
         )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShapeParams<'a> {
+    pub vertical: bool,
+    pub rtl: bool,
+    pub lang: Option<&'a str>,
+    pub features: &'a [OpenTypeFeature],
+    pub variations: &'a [FontVariation],
+}
+
+impl ShapeParams<'static> {
+    pub(super) const fn horizontal() -> Self {
+        Self {
+            vertical: false,
+            rtl: false,
+            lang: None,
+            features: &[],
+            variations: &[],
+        }
+    }
+
+    pub(super) const fn vertical() -> Self {
+        Self {
+            vertical: true,
+            rtl: false,
+            lang: None,
+            features: &[],
+            variations: &[],
+        }
     }
 }
 
@@ -561,11 +616,10 @@ impl<'a> ShapingSession<'a> {
             id,
             text,
             font_size_pt,
-            false,
-            false,
-            None,
-            features,
-            &[],
+            ShapeParams {
+                features,
+                ..ShapeParams::horizontal()
+            },
             shaper,
         )
     }
@@ -589,11 +643,10 @@ impl<'a> ShapingSession<'a> {
             id,
             text,
             font_size_pt,
-            true,
-            false,
-            None,
-            features,
-            &[],
+            ShapeParams {
+                features,
+                ..ShapeParams::vertical()
+            },
             shaper,
         )
     }
@@ -627,11 +680,13 @@ impl<'a> ShapingSession<'a> {
             id,
             text,
             font_size_pt,
-            false,
-            rtl,
-            lang,
-            features,
-            variations,
+            ShapeParams {
+                vertical: false,
+                rtl,
+                lang,
+                features,
+                variations,
+            },
             shaper,
         )
     }
@@ -655,10 +710,13 @@ impl<'a> ShapingSession<'a> {
             id,
             text,
             font_size_pt,
-            rtl,
-            lang,
-            features,
-            variations,
+            ShapeParams {
+                vertical: false,
+                rtl,
+                lang,
+                features,
+                variations,
+            },
             letter_spacing_pt,
             shaper,
         )

@@ -888,7 +888,7 @@ fn attr_ends_with(a: &str, b: &str, ci: bool) -> bool {
 
 fn attr_contains(a: &str, b: &str, ci: bool) -> bool {
     if ci {
-        crate::css::values::find_ascii_ci(a, b).is_some()
+        crate::util::find_ascii_ci(a, b).is_some()
     } else {
         a.contains(b)
     }

@@ -15,15 +15,15 @@ use crate::{
 
 use super::types::{
     AlignItemsStyle, BlendMode, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
-    BoxDecorationBreak, BreakInside, BreakValue, CaptionSide, ClearValue, ColumnFill, ColumnSpan,
-    ComputedStyle, Direction, Display, FlexDirectionStyle, FlexWrapStyle, FloatValue,
+    BoxDecorationBreak, BoxSizing, BreakInside, BreakValue, CaptionSide, ClearValue, ColumnFill,
+    ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle, FlexWrapStyle, FloatValue,
     FontOpticalSizing, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
     JustifyContentStyle, LineBreak, LineGrid, LineSnap, ListStylePosition, LogicalEdges,
-    MarginTrim, ObjectFit, Overflow, OverflowWrap, PhysicalEdges, PositionValue, QuotesValue,
-    RubyAlign, RubyMerge, RubyOverhang, RubyPosition, TableLayout, TextAlign, TextAlignLast,
-    TextAutospace, TextCombineUpright, TextDecorationStyle, TextEmphasisPosition, TextOrientation,
-    TextSpacingTrim, TextTransform, TextUnderlinePosition, TextWrap, UnicodeBidi, VerticalAlign,
-    Visibility, WritingMode,
+    MarginTrim, ObjectFit, Overflow, OverflowWrap, PhysicalEdges, PositionValue, PrintColorAdjust,
+    QuotesValue, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, TableLayout, TextAlign,
+    TextAlignLast, TextAutospace, TextCombineUpright, TextDecorationStyle, TextEmphasisPosition,
+    TextOrientation, TextSpacingTrim, TextTransform, TextUnderlinePosition, TextWrap, UnicodeBidi,
+    VerticalAlign, Visibility, WritingMode,
 };
 
 pub(super) fn resolve_font_size_pt(raw: &str, parent_pt: f32, root_pt: f32) -> Option<f32> {
@@ -152,13 +152,16 @@ pub(super) fn apply_property(
     if trimmed.is_empty() {
         return;
     }
-    let _ = apply_typography_and_visual_property(style, name, trimmed, fs, root_fs)
-        || apply_box_model_property(style, name, trimmed, wm, fs, root_fs)
+    let _ = apply_display_and_table_property(style, name, trimmed, fs, root_fs)
+        || apply_cjk_and_font_property(style, name, trimmed)
+        || apply_text_and_visual_property(style, name, trimmed, fs, root_fs)
+        || apply_sizing_and_spacing_property(style, name, trimmed, wm, fs, root_fs)
+        || apply_border_and_background_property(style, name, trimmed, wm, fs, root_fs)
         || apply_paged_and_layout_property(style, name, trimmed, fs, root_fs)
         || apply_sorane_extension_property(style, name, trimmed);
 }
 
-fn apply_typography_and_visual_property(
+fn apply_display_and_table_property(
     style: &mut ComputedStyle,
     name: &str,
     trimmed: &str,
@@ -317,6 +320,13 @@ fn apply_typography_and_visual_property(
                 }
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_cjk_and_font_property(style: &mut ComputedStyle, name: &str, trimmed: &str) -> bool {
+    match name {
         "text-orientation" => {
             style.text_orientation = match trimmed.to_ascii_lowercase().as_str() {
                 "upright" => TextOrientation::Upright,
@@ -619,6 +629,19 @@ fn apply_typography_and_visual_property(
                 Some(TAGS),
             );
         }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_text_and_visual_property(
+    style: &mut ComputedStyle,
+    name: &str,
+    trimmed: &str,
+    fs: f32,
+    root_fs: f32,
+) -> bool {
+    match name {
         "line-height" => style.line_height = Some(trimmed.to_owned()),
         "text-align" => {
             style.text_align = match trimmed.to_ascii_lowercase().as_str() {
@@ -951,13 +974,18 @@ fn apply_typography_and_visual_property(
             }
         }
         "color" => style.color = Some(trimmed.to_owned()),
+        "print-color-adjust" | "-webkit-print-color-adjust" | "color-adjust" => {
+            if let Some(mode) = PrintColorAdjust::parse_css(trimmed) {
+                style.inherited_ext_mut().print_color_adjust = mode;
+            }
+        }
 
         _ => return false,
     }
     true
 }
 
-fn apply_box_model_property(
+fn apply_sizing_and_spacing_property(
     style: &mut ComputedStyle,
     name: &str,
     trimmed: &str,
@@ -966,6 +994,17 @@ fn apply_box_model_property(
     root_fs: f32,
 ) -> bool {
     match name {
+        "box-sizing" => {
+            if let Some(bs) = BoxSizing::parse_css(trimmed) {
+                if bs == BoxSizing::BorderBox {
+                    if let Some(ext) = style.local_ext.as_deref_mut() {
+                        ext.box_sizing = BoxSizing::BorderBox;
+                    }
+                } else {
+                    style.local_ext_mut().box_sizing = bs;
+                }
+            }
+        }
         // Logical & physical sizing normalized to logical axes using resolved `wm`
         "inline-size" => {
             if let Some(v) = parse_length_or_math(trimmed, fs, root_fs) {
@@ -1157,6 +1196,20 @@ fn apply_box_model_property(
         }
 
         // Border widths, style, radius, and colors
+        _ => return false,
+    }
+    true
+}
+
+fn apply_border_and_background_property(
+    style: &mut ComputedStyle,
+    name: &str,
+    trimmed: &str,
+    wm: WritingMode,
+    fs: f32,
+    root_fs: f32,
+) -> bool {
+    match name {
         "border" => {
             mark_explicit_border(style);
             if let Some(bs) = extract_border_style_token(trimmed) {
@@ -1372,6 +1425,11 @@ fn apply_box_model_property(
         "background-position" => {
             if !trimmed.is_empty() {
                 style.local_ext_mut().background_position = Some(trimmed.to_owned());
+            }
+        }
+        "background-repeat" => {
+            if !trimmed.is_empty() {
+                style.local_ext_mut().background_repeat = Some(trimmed.to_owned());
             }
         }
         "background" => {
@@ -1814,13 +1872,67 @@ fn apply_paged_and_layout_property(
             let lower = trimmed.to_ascii_lowercase();
             style.grid_template_columns = (lower != "none").then(|| trimmed.to_owned());
         }
+        "grid-template-rows" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                if let Some(ext) = style.local_ext.as_deref_mut() {
+                    ext.grid_template_rows = None;
+                }
+            } else {
+                style.local_ext_mut().grid_template_rows = Some(trimmed.to_owned());
+            }
+        }
+        "grid-column" => {
+            if trimmed.eq_ignore_ascii_case("auto") {
+                if let Some(ext) = style.local_ext.as_deref_mut() {
+                    ext.grid_column = None;
+                }
+            } else {
+                style.local_ext_mut().grid_column = Some(trimmed.to_owned());
+            }
+        }
+        "grid-row" => {
+            if trimmed.eq_ignore_ascii_case("auto") {
+                if let Some(ext) = style.local_ext.as_deref_mut() {
+                    ext.grid_row = None;
+                }
+            } else {
+                style.local_ext_mut().grid_row = Some(trimmed.to_owned());
+            }
+        }
         "align-items" => {
-            style.align_items = match trimmed.to_ascii_lowercase().as_str() {
-                "start" | "flex-start" => AlignItemsStyle::Start,
-                "end" | "flex-end" => AlignItemsStyle::End,
-                "center" => AlignItemsStyle::Center,
-                _ => AlignItemsStyle::Stretch,
-            };
+            style.align_items =
+                parse_align_items_keyword(trimmed).unwrap_or(AlignItemsStyle::Stretch);
+        }
+        "align-self" => {
+            if trimmed.eq_ignore_ascii_case("auto") {
+                if let Some(ext) = style.local_ext.as_deref_mut() {
+                    ext.align_self = None;
+                }
+            } else if let Some(align) = parse_align_items_keyword(trimmed) {
+                style.local_ext_mut().align_self = Some(align);
+            }
+        }
+        "justify-items" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "normal" | "legacy") {
+                if let Some(ext) = style.local_ext.as_deref_mut() {
+                    ext.justify_items = None;
+                }
+            } else if let Some(align) = parse_align_items_keyword(&lower) {
+                style.local_ext_mut().justify_items = Some(align);
+            }
+        }
+        "place-items" => {
+            let mut toks = trimmed.split_ascii_whitespace();
+            if let Some(first) = toks.next() {
+                if let Some(align) = parse_align_items_keyword(first) {
+                    style.align_items = align;
+                }
+                let second = toks.next().unwrap_or(first);
+                if let Some(justify) = parse_align_items_keyword(second) {
+                    style.local_ext_mut().justify_items = Some(justify);
+                }
+            }
         }
         "justify-content" => {
             style.justify_content = match trimmed.to_ascii_lowercase().as_str() {
@@ -1835,6 +1947,16 @@ fn apply_paged_and_layout_property(
         _ => return false,
     }
     true
+}
+
+fn parse_align_items_keyword(raw: &str) -> Option<AlignItemsStyle> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "start" | "flex-start" | "self-start" | "left" => Some(AlignItemsStyle::Start),
+        "end" | "flex-end" | "self-end" | "right" => Some(AlignItemsStyle::End),
+        "center" => Some(AlignItemsStyle::Center),
+        "stretch" => Some(AlignItemsStyle::Stretch),
+        _ => None,
+    }
 }
 
 fn apply_sorane_extension_property(style: &mut ComputedStyle, name: &str, trimmed: &str) -> bool {

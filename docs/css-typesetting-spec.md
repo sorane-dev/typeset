@@ -99,7 +99,7 @@ sorane-mark (Markdown -> HTML / CSS / Metadata IR)
 
 ### 画面専用プロパティの扱い
 
-`assets/sorane-mark.css`（`BASE_CSS`）は Web プレビューと印刷の双方を担うため、画面専用プロパティ（例: `cursor`, `transition`, `user-select`, `overflow-x`, `overflow-y`, `scroll-margin-top`, `outline*`, `appearance`, `pointer-events`, `-webkit-overflow-scrolling`, `filter`, `fill`, `stroke` 等）を含む。印刷組版エンジンではこれらをエラーとせず、**安全に無視（graceful ignore）** する契約とする。`sorane-dev/mark` 側の `tests/typesetting_conformance.rs`（および本リポジトリの `crates/sorane-typeset/tests/phase1b_conformance.rs`）の静的検査では、`@media print` 内は厳格なサブセット許可リスト、`BASE_CSS` 全体は「サブセット許可リスト ∪ 画面専用無視リスト」で全プロパティの分類漏れを検知する。
+`assets/sorane-mark.css`（`BASE_CSS`）は Web プレビューと印刷の双方を担うため、画面専用プロパティ（例: `cursor`, `transition`, `user-select`, `overflow-x`, `overflow-y`, `scroll-margin-top`, `outline*`, `appearance`, `pointer-events`, `-webkit-overflow-scrolling`, `filter`, `fill`, `stroke` 等）を含む。印刷組版エンジンではこれらをエラーとせず、**安全に無視（graceful ignore）** する契約とする。`sorane-dev/mark` 側の `tests/typesetting_conformance.rs`（および本リポジトリの `crates/sorane-typeset/tests/layout_and_css/phase1b_conformance.rs`）の静的検査では、`@media print` 内は厳格なサブセット許可リスト、`BASE_CSS` 全体は「サブセット許可リスト ∪ 画面専用無視リスト」で全プロパティの分類漏れを検知する。
 
 ### `font` 省略記法と HTML の文書情報
 
@@ -232,7 +232,7 @@ Phase 0 の検証資産は `tests/fixtures/typesetting/` と `tests/typesetting_
 2. **CSS サブセット静的検査ゲート**: `cssparser` を用いて生成済み `<style>` および `build_paged_media_css` 全組み合わせを走査し、構文エラー（`BadString` / `BadUrl` / 不正トークン）ゼロと、許可リスト逸脱プロパティゼロを検証する。
 3. **HTML/CSS 契約・日本語/IVS 保持ゲート**: マニフェスト定義の必須出力（`role="doc-*"`, `float: footnote`, `target-counter()`, `writing-mode: vertical-rl`, `text-combine-upright: all`, `text-emphasis`, `line-break: strict`, `hanging-punctuation: allow-end`）および IVS 文字（`葛\u{E0100}飾区`, `葛\u{E0101}城市`, `渡邉\u{E0100}`）の完全保持を検証する。
 4. **`soraneDocs` 互換 & ギャップ追跡ゲート**: `03-soranedocs-compat.md` の互換動作と、`04-soranedocs-gaps.md` のセキュリティブロック解消（`tracked_gaps: []`）を検証する。
-5. **PDF テキスト抽出・IVS 復元・幾何監査ゲート（`crates/sorane-typeset/tests/phase12_audit_and_gate5.rs`）**: `hayro_syntax` を用いた Pure Rust PDF テキスト抽出により、縦書き `/ToUnicode` CMap・`/ActualText` 経由の IVS 復元、本文/図表の重なりゼロ・余白はみ出しゼロ・`.notdef` ゼロ、および `hayro` ラスタライズ検証を実施する。
+5. **PDF テキスト抽出・IVS 復元・幾何監査ゲート（`crates/sorane-typeset/tests/pdf_and_prepress/phase12_audit_and_gate5.rs`）**: `hayro_syntax` を用いた Pure Rust PDF テキスト抽出により、縦書き `/ToUnicode` CMap・`/ActualText` 経由の IVS 復元、本文/図表の重なりゼロ・余白はみ出しゼロ・`.notdef` ゼロ、および `hayro` ラスタライズ検証を実施する。
 
 ## Phase 1〜5 ロードマップ要約
 

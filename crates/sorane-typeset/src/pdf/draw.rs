@@ -141,7 +141,54 @@ pub(super) fn build_krilla_glyphs(
     let inv = 1.0 / font_size_pt;
     let text_len = text.len();
 
-    // Precompute sorted unique cluster start offsets to assign valid UTF-8 byte ranges.
+    // Fast path (~99.9% of runs): clusters are already non-decreasing, so each glyph's
+    // cluster end is simply the next strictly larger cluster offset with zero heap allocations.
+    let is_monotonic = glyphs.windows(2).all(|w| w[0].cluster <= w[1].cluster);
+    if is_monotonic {
+        let mut out = Vec::with_capacity(glyphs.len());
+        let mut next_distinct_idx = 0usize;
+        for (i, g) in glyphs.iter().enumerate() {
+            if (skip_notdef && g.glyph_id == 0)
+                || g.glyph_id > u32::from(u16::MAX)
+                || !g.x_advance_pt.is_finite()
+                || !g.y_advance_pt.is_finite()
+                || !g.x_offset_pt.is_finite()
+                || !g.y_offset_pt.is_finite()
+            {
+                continue;
+            }
+            let start = (g.cluster as usize).min(text_len);
+            if next_distinct_idx <= i {
+                next_distinct_idx = i + 1;
+            }
+            while next_distinct_idx < glyphs.len()
+                && (glyphs[next_distinct_idx].cluster as usize).min(text_len) == start
+            {
+                next_distinct_idx += 1;
+            }
+            let end = glyphs
+                .get(next_distinct_idx)
+                .map_or(text_len, |ng| (ng.cluster as usize).min(text_len));
+            let range =
+                if start <= end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    start..end
+                } else {
+                    0..text_len
+                };
+            out.push(KrillaGlyph::new(
+                GlyphId::new(g.glyph_id),
+                g.x_advance_pt * inv,
+                g.x_offset_pt * inv,
+                g.y_offset_pt * inv,
+                g.y_advance_pt * inv,
+                range,
+                None,
+            ));
+        }
+        return out;
+    }
+
+    // Fallback for reordered/RTL runs: precompute sorted unique cluster start offsets.
     let mut clusters: Vec<usize> = glyphs
         .iter()
         .map(|g| (g.cluster as usize).min(text_len))

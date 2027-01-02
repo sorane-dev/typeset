@@ -1460,6 +1460,9 @@ fn finalize_pdf_postprocess(
     Ok(bytes)
 }
 
+/// Render a laid-out [`FragmentTree`] into deterministic PDF bytes with explicit [`PdfMetadata`]
+/// and commercial offset [`PrepressOptions`] (including print marks, overprint, ICC CMYK
+/// separation, OCG processing steps, and 2-up imposition).
 pub fn render_pdf_with_prepress(
     tree: &FragmentTree,
     fonts: &FontBundle,

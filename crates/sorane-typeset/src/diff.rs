@@ -107,9 +107,7 @@ struct PageLineAtom<'a> {
     paints: Vec<RunPaint<'a>>,
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    crate::util::fnv1a_64(bytes)
-}
+use crate::util::fnv1a_64;
 
 fn extract_page_atoms(page: &PageFragment, is_vertical: bool) -> Vec<PageLineAtom<'_>> {
     struct Bucket<'a> {

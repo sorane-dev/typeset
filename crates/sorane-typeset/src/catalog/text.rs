@@ -275,274 +275,361 @@ pub(super) fn measure_mixed_text(
     total_adv
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_segments_linked(
-    items: &mut Vec<TaggedDrawItem>,
-    tag: SemanticTag,
-    segs: Vec<ShapedSegment>,
-    mut x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    color: ColorRgba,
-    href: Option<&str>,
-) {
-    for (idx, seg) in segs.into_iter().enumerate() {
-        let adv = seg.advance_pt;
-        let run_href = if idx == 0 {
-            href.map(str::to_owned)
-        } else {
-            None
-        };
-        items.push(TaggedDrawItem {
-            tag: tag.clone(),
-            item: DrawItem::TextRun {
-                x,
-                baseline_y,
-                font_id: seg.font_id,
-                font_size_pt,
-                color: PaintColor::Rgba(color),
-                text: seg.text,
-                glyphs: seg.glyphs,
-                advance_pt: adv,
-                rotation_deg: 0.0,
-                href: run_href,
-                font_variations: seg.variations,
-                lang: None,
-            },
-        });
-        x += adv;
+/// Reusable text styling bundle for [`CatalogCanvas`] drawing helpers.
+#[derive(Clone, Copy)]
+pub(super) struct TextStyle {
+    pub(super) role: TextRole,
+    pub(super) font_size_pt: f32,
+    pub(super) color: ColorRgba,
+}
+
+impl TextStyle {
+    pub(super) const fn new(role: TextRole, font_size_pt: f32, color: ColorRgba) -> Self {
+        Self {
+            role,
+            font_size_pt,
+            color,
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    color: ColorRgba,
-) -> f32 {
-    draw_text_linked(
-        items,
-        matcher,
-        session,
-        tag,
-        role,
-        text,
-        x,
-        baseline_y,
-        font_size_pt,
-        color,
-        None,
-    )
+/// Parameters for drawing running header, outer-edge thumb tab, and footer folio chrome.
+pub(super) struct ChromeSpec<'a> {
+    pub(super) page_size: PageSize,
+    pub(super) margins: PhysicalEdges<f32>,
+    pub(super) section_title: &'a str,
+    pub(super) range_label: &'a str,
+    pub(super) thumb_label: &'a str,
+    pub(super) thumb_slot: usize,
+    pub(super) total_sections: usize,
+    pub(super) page_num: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_linked(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    color: ColorRgba,
-    href: Option<&str>,
-) -> f32 {
-    let (segs, adv) = shape_mixed_text(matcher, session, role, text, font_size_pt);
-    push_segments_linked(items, tag, segs, x, baseline_y, font_size_pt, color, href);
-    adv
+/// Borrowing canvas pairing a page's draw-item buffer with font matching and shaping state.
+pub(super) struct CatalogCanvas<'a, 'm, 's> {
+    pub(super) items: &'a mut Vec<TaggedDrawItem>,
+    pub(super) matcher: &'a CatalogFontMatcher<'m>,
+    pub(super) session: &'a mut ShapingSession<'s>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_right(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    right_x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    color: ColorRgba,
-) -> f32 {
-    let (segs, adv) = shape_mixed_text(matcher, session, role, text, font_size_pt);
-    push_segments_linked(
-        items,
-        tag,
-        segs,
-        right_x - adv,
-        baseline_y,
-        font_size_pt,
-        color,
-        None,
-    );
-    adv
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_centered(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    center_x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    color: ColorRgba,
-) -> f32 {
-    let (segs, adv) = shape_mixed_text(matcher, session, role, text, font_size_pt);
-    push_segments_linked(
-        items,
-        tag,
-        segs,
-        center_x - adv * 0.5,
-        baseline_y,
-        font_size_pt,
-        color,
-        None,
-    );
-    adv
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_fit(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    max_w: f32,
-    color: ColorRgba,
-) -> f32 {
-    let (mut segs, mut adv) = shape_mixed_text(matcher, session, role, text, font_size_pt);
-    let mut actual_fs = font_size_pt;
-    if max_w > 0.0 && adv > max_w {
-        let scale = (max_w / adv).clamp(0.70, 1.0);
-        actual_fs = font_size_pt * scale;
-        (segs, adv) = shape_mixed_text(matcher, session, role, text, actual_fs);
+impl<'a, 'm, 's> CatalogCanvas<'a, 'm, 's> {
+    pub(super) fn new(
+        items: &'a mut Vec<TaggedDrawItem>,
+        matcher: &'a CatalogFontMatcher<'m>,
+        session: &'a mut ShapingSession<'s>,
+    ) -> Self {
+        Self {
+            items,
+            matcher,
+            session,
+        }
     }
-    push_segments_linked(items, tag, segs, x, baseline_y, actual_fs, color, None);
-    adv
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_right_fit(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    right_x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    max_w: f32,
-    color: ColorRgba,
-) -> f32 {
-    let (mut segs, mut adv) = shape_mixed_text(matcher, session, role, text, font_size_pt);
-    let mut actual_fs = font_size_pt;
-    if max_w > 0.0 && adv > max_w {
-        let scale = (max_w / adv).clamp(0.70, 1.0);
-        actual_fs = font_size_pt * scale;
-        (segs, adv) = shape_mixed_text(matcher, session, role, text, actual_fs);
+    pub(super) fn push_segments_linked(
+        &mut self,
+        tag: SemanticTag,
+        segs: Vec<ShapedSegment>,
+        pos: (f32, f32),
+        font_size_pt: f32,
+        color: ColorRgba,
+        href: Option<&str>,
+    ) {
+        let (mut x, baseline_y) = pos;
+        for (idx, seg) in segs.into_iter().enumerate() {
+            let adv = seg.advance_pt;
+            let run_href = if idx == 0 {
+                href.map(str::to_owned)
+            } else {
+                None
+            };
+            self.items.push(TaggedDrawItem {
+                tag: tag.clone(),
+                item: DrawItem::TextRun {
+                    x,
+                    baseline_y,
+                    font_id: seg.font_id,
+                    font_size_pt,
+                    color: PaintColor::Rgba(color),
+                    text: seg.text,
+                    glyphs: seg.glyphs,
+                    advance_pt: adv,
+                    rotation_deg: 0.0,
+                    href: run_href,
+                    font_variations: seg.variations,
+                    lang: None,
+                },
+            });
+            x += adv;
+        }
     }
-    push_segments_linked(
-        items,
-        tag,
-        segs,
-        right_x - adv,
-        baseline_y,
-        actual_fs,
-        color,
-        None,
-    );
-    adv
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_centered_fit(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    tag: SemanticTag,
-    role: TextRole,
-    text: &str,
-    center_x: f32,
-    baseline_y: f32,
-    font_size_pt: f32,
-    max_w: f32,
-    color: ColorRgba,
-    href: Option<&str>,
-) -> f32 {
-    let (mut segs, mut adv) = shape_mixed_text(matcher, session, role, text, font_size_pt);
-    let mut actual_fs = font_size_pt;
-    if max_w > 0.0 && adv > max_w {
-        let scale = (max_w / adv).clamp(0.70, 1.0);
-        actual_fs = font_size_pt * scale;
-        (segs, adv) = shape_mixed_text(matcher, session, role, text, actual_fs);
+    pub(super) fn draw_text(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        pos: (f32, f32),
+    ) -> f32 {
+        self.draw_text_linked(tag, style, text, pos, None)
     }
-    push_segments_linked(
-        items,
-        tag,
-        segs,
-        center_x - adv * 0.5,
-        baseline_y,
-        actual_fs,
-        color,
-        href,
-    );
-    adv
-}
 
-/// Center a specimen glyph visually inside `(box_x, box_y, box_w, box_h)` using font metrics.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_glyph_centered_in_box(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    glyph: &str,
-    box_x: f32,
-    box_y: f32,
-    box_w: f32,
-    box_h: f32,
-    font_size_pt: f32,
-    color: ColorRgba,
-    href: Option<&str>,
-) {
-    if glyph.is_empty() {
-        return;
+    pub(super) fn draw_text_linked(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        pos: (f32, f32),
+        href: Option<&str>,
+    ) -> f32 {
+        let (segs, adv) = shape_mixed_text(
+            self.matcher,
+            self.session,
+            style.role,
+            text,
+            style.font_size_pt,
+        );
+        self.push_segments_linked(tag, segs, pos, style.font_size_pt, style.color, href);
+        adv
     }
-    let (segs, adv) = shape_mixed_text(matcher, session, TextRole::Glyph, glyph, font_size_pt);
-    let fid = segs.first().map(|s| s.font_id).unwrap_or(FontId(0));
-    let m = matcher.fonts.metrics(fid, font_size_pt);
-    // Optical vertical center between ascent and descent.
-    let baseline_y = box_y + box_h * 0.5 + (m.ascent_pt - m.descent_pt) * 0.5;
-    let x = box_x + (box_w - adv) * 0.5;
-    push_segments_linked(
-        items,
-        SemanticTag::Paragraph,
-        segs,
-        x,
-        baseline_y,
-        font_size_pt,
-        color,
-        href,
-    );
+
+    pub(super) fn draw_text_right(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        right_pos: (f32, f32),
+    ) -> f32 {
+        let (segs, adv) = shape_mixed_text(
+            self.matcher,
+            self.session,
+            style.role,
+            text,
+            style.font_size_pt,
+        );
+        self.push_segments_linked(
+            tag,
+            segs,
+            (right_pos.0 - adv, right_pos.1),
+            style.font_size_pt,
+            style.color,
+            None,
+        );
+        adv
+    }
+
+    pub(super) fn draw_text_centered(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        center_pos: (f32, f32),
+    ) -> f32 {
+        let (segs, adv) = shape_mixed_text(
+            self.matcher,
+            self.session,
+            style.role,
+            text,
+            style.font_size_pt,
+        );
+        self.push_segments_linked(
+            tag,
+            segs,
+            (center_pos.0 - adv * 0.5, center_pos.1),
+            style.font_size_pt,
+            style.color,
+            None,
+        );
+        adv
+    }
+
+    fn shape_fitted(
+        &mut self,
+        style: TextStyle,
+        text: &str,
+        max_w: f32,
+    ) -> (Vec<ShapedSegment>, f32, f32) {
+        let (mut segs, mut adv) = shape_mixed_text(
+            self.matcher,
+            self.session,
+            style.role,
+            text,
+            style.font_size_pt,
+        );
+        let mut actual_fs = style.font_size_pt;
+        if max_w > 0.0 && adv > max_w {
+            let scale = (max_w / adv).clamp(0.70, 1.0);
+            actual_fs = style.font_size_pt * scale;
+            (segs, adv) = shape_mixed_text(self.matcher, self.session, style.role, text, actual_fs);
+        }
+        (segs, adv, actual_fs)
+    }
+
+    pub(super) fn draw_text_fit(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        pos: (f32, f32),
+        max_w: f32,
+    ) -> f32 {
+        let (segs, adv, actual_fs) = self.shape_fitted(style, text, max_w);
+        self.push_segments_linked(tag, segs, pos, actual_fs, style.color, None);
+        adv
+    }
+
+    pub(super) fn draw_text_right_fit(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        right_pos: (f32, f32),
+        max_w: f32,
+    ) -> f32 {
+        let (segs, adv, actual_fs) = self.shape_fitted(style, text, max_w);
+        self.push_segments_linked(
+            tag,
+            segs,
+            (right_pos.0 - adv, right_pos.1),
+            actual_fs,
+            style.color,
+            None,
+        );
+        adv
+    }
+
+    pub(super) fn draw_text_centered_fit(
+        &mut self,
+        tag: SemanticTag,
+        style: TextStyle,
+        text: &str,
+        center_pos: (f32, f32),
+        max_w: f32,
+        href: Option<&str>,
+    ) -> f32 {
+        let (segs, adv, actual_fs) = self.shape_fitted(style, text, max_w);
+        self.push_segments_linked(
+            tag,
+            segs,
+            (center_pos.0 - adv * 0.5, center_pos.1),
+            actual_fs,
+            style.color,
+            href,
+        );
+        adv
+    }
+
+    /// Center a specimen glyph visually inside `rect` using font metrics.
+    pub(super) fn draw_glyph_centered_in_box(
+        &mut self,
+        glyph: &str,
+        rect: RectPt,
+        font_size_pt: f32,
+        color: ColorRgba,
+        href: Option<&str>,
+    ) {
+        if glyph.is_empty() {
+            return;
+        }
+        let (segs, adv) = shape_mixed_text(
+            self.matcher,
+            self.session,
+            TextRole::Glyph,
+            glyph,
+            font_size_pt,
+        );
+        let fid = segs.first().map(|s| s.font_id).unwrap_or(FontId(0));
+        let m = self.matcher.fonts.metrics(fid, font_size_pt);
+        // Optical vertical center between ascent and descent.
+        let baseline_y = rect.y + rect.h * 0.5 + (m.ascent_pt - m.descent_pt) * 0.5;
+        let x = rect.x + (rect.w - adv) * 0.5;
+        self.push_segments_linked(
+            SemanticTag::Paragraph,
+            segs,
+            (x, baseline_y),
+            font_size_pt,
+            color,
+            href,
+        );
+    }
+
+    pub(super) fn draw_chrome(&mut self, spec: &ChromeSpec<'_>) {
+        let left_x = spec.margins.left;
+        let right_x = spec.page_size.width_pt - spec.margins.right;
+        let header_y = (spec.margins.top - 10.0).max(16.0);
+
+        // Running header text + hairline rule
+        self.draw_text(
+            SemanticTag::Artifact,
+            TextStyle::new(TextRole::UiBold, 7.0, COLOR_ACCENT),
+            spec.section_title,
+            (left_x, header_y),
+        );
+        if !spec.range_label.is_empty() {
+            self.draw_text_right(
+                SemanticTag::Artifact,
+                TextStyle::new(TextRole::Mono, 6.5, COLOR_MUTED),
+                spec.range_label,
+                (right_x, header_y),
+            );
+        }
+        push_line(
+            self.items,
+            left_x,
+            header_y + 4.0,
+            right_x,
+            header_y + 4.0,
+            COLOR_ACCENT,
+            0.65,
+        );
+
+        // Outer-edge thumb index tab
+        if !spec.thumb_label.is_empty() {
+            let usable_h =
+                (spec.page_size.height_pt - spec.margins.top - spec.margins.bottom - 24.0)
+                    .max(60.0);
+            let tab_h = (usable_h / spec.total_sections.max(4) as f32).clamp(32.0, 62.0);
+            let tab_y = spec.margins.top + 8.0 + (spec.thumb_slot as f32) * (tab_h + 6.0);
+            let tab_w = 18.0_f32;
+            let tab_x = spec.page_size.width_pt - tab_w;
+            push_rect(
+                self.items,
+                RectPt {
+                    x: tab_x,
+                    y: tab_y,
+                    w: tab_w,
+                    h: tab_h,
+                },
+                Some(COLOR_ACCENT),
+                None,
+            );
+            // Stack chars vertically inside the outer-edge tab for crisp reading.
+            let chars: Vec<char> = spec.thumb_label.chars().collect();
+            let fs = 6.2_f32;
+            let step = 8.4_f32;
+            let total_txt_h = chars.len() as f32 * step;
+            let mut cy = tab_y + (tab_h - total_txt_h) * 0.5 + 6.6;
+            for ch in chars {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                self.draw_text_centered(
+                    SemanticTag::Artifact,
+                    TextStyle::new(TextRole::UiBold, fs, COLOR_WHITE),
+                    s,
+                    (tab_x + tab_w * 0.5, cy),
+                );
+                cy += step;
+            }
+        }
+
+        // Footer folio
+        let footer_y = spec.page_size.height_pt - spec.margins.bottom * 0.45;
+        self.draw_text_centered(
+            SemanticTag::Artifact,
+            TextStyle::new(TextRole::Mono, 7.0, COLOR_MUTED),
+            &format!("— {} —", spec.page_num),
+            (spec.page_size.width_pt * 0.5, footer_y),
+        );
+    }
 }
 
 pub(super) fn push_rect(
@@ -584,120 +671,6 @@ pub(super) fn push_line(
             width_pt,
         },
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_chrome(
-    items: &mut Vec<TaggedDrawItem>,
-    matcher: &CatalogFontMatcher<'_>,
-    session: &mut ShapingSession<'_>,
-    page_size: PageSize,
-    margins: PhysicalEdges<f32>,
-    section_title: &str,
-    range_label: &str,
-    thumb_label: &str,
-    thumb_slot: usize,
-    total_sections: usize,
-    page_num: usize,
-) {
-    let left_x = margins.left;
-    let right_x = page_size.width_pt - margins.right;
-    let header_y = (margins.top - 10.0).max(16.0);
-
-    // Running header text + hairline rule
-    draw_text(
-        items,
-        matcher,
-        session,
-        SemanticTag::Artifact,
-        TextRole::UiBold,
-        section_title,
-        left_x,
-        header_y,
-        7.0,
-        COLOR_ACCENT,
-    );
-    if !range_label.is_empty() {
-        draw_text_right(
-            items,
-            matcher,
-            session,
-            SemanticTag::Artifact,
-            TextRole::Mono,
-            range_label,
-            right_x,
-            header_y,
-            6.5,
-            COLOR_MUTED,
-        );
-    }
-    push_line(
-        items,
-        left_x,
-        header_y + 4.0,
-        right_x,
-        header_y + 4.0,
-        COLOR_ACCENT,
-        0.65,
-    );
-
-    // Outer-edge thumb index tab
-    if !thumb_label.is_empty() {
-        let usable_h = (page_size.height_pt - margins.top - margins.bottom - 24.0).max(60.0);
-        let tab_h = (usable_h / total_sections.max(4) as f32).clamp(32.0, 62.0);
-        let tab_y = margins.top + 8.0 + (thumb_slot as f32) * (tab_h + 6.0);
-        let tab_w = 18.0_f32;
-        let tab_x = page_size.width_pt - tab_w;
-        push_rect(
-            items,
-            RectPt {
-                x: tab_x,
-                y: tab_y,
-                w: tab_w,
-                h: tab_h,
-            },
-            Some(COLOR_ACCENT),
-            None,
-        );
-        // Stack chars vertically inside the outer-edge tab for crisp reading.
-        let chars: Vec<char> = thumb_label.chars().collect();
-        let fs = 6.2_f32;
-        let step = 8.4_f32;
-        let total_txt_h = chars.len() as f32 * step;
-        let mut cy = tab_y + (tab_h - total_txt_h) * 0.5 + 6.6;
-        for ch in chars {
-            let mut buf = [0u8; 4];
-            let s = ch.encode_utf8(&mut buf);
-            draw_text_centered(
-                items,
-                matcher,
-                session,
-                SemanticTag::Artifact,
-                TextRole::UiBold,
-                s,
-                tab_x + tab_w * 0.5,
-                cy,
-                fs,
-                COLOR_WHITE,
-            );
-            cy += step;
-        }
-    }
-
-    // Footer folio
-    let footer_y = page_size.height_pt - margins.bottom * 0.45;
-    draw_text_centered(
-        items,
-        matcher,
-        session,
-        SemanticTag::Artifact,
-        TextRole::Mono,
-        &format!("— {page_num} —"),
-        page_size.width_pt * 0.5,
-        footer_y,
-        7.0,
-        COLOR_MUTED,
-    );
 }
 
 pub(super) fn new_page(

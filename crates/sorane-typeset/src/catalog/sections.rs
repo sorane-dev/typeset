@@ -19,9 +19,8 @@ use super::{
     COLOR_ACCENT, COLOR_ACCENT_BG, COLOR_BORDER, COLOR_GUIDE, COLOR_INK, COLOR_MUTED,
     CatalogDocument, CatalogEntry, CatalogTone, VariantGroup,
     text::{
-        CatalogFontMatcher, TextRole, draw_chrome, draw_glyph_centered_in_box, draw_text,
-        draw_text_centered_fit, draw_text_fit, draw_text_right, draw_text_right_fit,
-        measure_mixed_text, new_page, push_line, push_rect,
+        CatalogCanvas, CatalogFontMatcher, ChromeSpec, TextRole, TextStyle, measure_mixed_text,
+        new_page, push_line, push_rect,
     },
 };
 
@@ -92,19 +91,16 @@ pub(super) fn paginate_grid_section(
             first_id.to_owned()
         };
 
-        draw_chrome(
-            &mut items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut items, matcher, session).draw_chrome(&ChromeSpec {
             page_size,
             margins,
-            title,
-            &range,
+            section_title: title,
+            range_label: &range,
             thumb_label,
-            sec_idx,
+            thumb_slot: sec_idx,
             total_sections,
             page_num,
-        );
+        });
 
         // 1. Cell fills + header bands
         for (i, entry) in chunk.iter().enumerate() {
@@ -246,41 +242,28 @@ pub(super) fn paginate_grid_section(
                 });
             }
 
-            draw_text(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_text(
                 SemanticTag::Paragraph,
-                TextRole::UiBold,
+                TextStyle::new(TextRole::UiBold, 4.9, COLOR_INK),
                 &entry.id,
-                x + 2.8,
-                y + header_h - 3.0,
-                4.9,
-                COLOR_INK,
+                (x + 2.8, y + header_h - 3.0),
             );
             if !entry.badge.is_empty() {
-                draw_text_right(
-                    &mut items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(&mut items, matcher, session).draw_text_right(
                     SemanticTag::Paragraph,
-                    TextRole::UiBold,
+                    TextStyle::new(TextRole::UiBold, 4.5, entry.tone.badge_color()),
                     &entry.badge,
-                    x + cell_w - 2.6,
-                    y + header_h - 3.0,
-                    4.5,
-                    entry.tone.badge_color(),
+                    (x + cell_w - 2.6, y + header_h - 3.0),
                 );
             }
-            draw_glyph_centered_in_box(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_glyph_centered_in_box(
                 &entry.glyph,
-                x,
-                y + header_h,
-                cell_w,
-                glyph_box_h,
+                RectPt {
+                    x,
+                    y: y + header_h,
+                    w: cell_w,
+                    h: glyph_box_h,
+                },
                 glyph_fs,
                 COLOR_INK,
                 None,
@@ -291,34 +274,22 @@ pub(super) fn paginate_grid_section(
             } else {
                 fy + footer_h * 0.42
             };
-            draw_text_centered_fit(
-                &mut items,
-                matcher,
-                session,
+            CatalogCanvas::new(&mut items, matcher, session).draw_text_centered_fit(
                 SemanticTag::Paragraph,
-                TextRole::Mono,
+                TextStyle::new(TextRole::Mono, 4.55, COLOR_INK),
                 &entry.codepoint,
-                x + cell_w * 0.5,
-                cp_y,
-                4.55,
+                (x + cell_w * 0.5, cp_y),
                 cell_w - 4.0,
-                COLOR_INK,
                 None,
             );
             if !entry.sub_line.is_empty() {
                 let sub_href = entry.group_key.as_ref().map(|gk| format!("#group-{gk}"));
-                draw_text_centered_fit(
-                    &mut items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(&mut items, matcher, session).draw_text_centered_fit(
                     SemanticTag::Paragraph,
-                    TextRole::Ui,
+                    TextStyle::new(TextRole::Ui, 4.55, COLOR_MUTED),
                     &entry.sub_line,
-                    x + cell_w * 0.5,
-                    fy + footer_h * 0.80,
-                    4.55,
+                    (x + cell_w * 0.5, fy + footer_h * 0.80),
                     cell_w - 4.0,
-                    COLOR_MUTED,
                     sub_href.as_deref(),
                 );
             }
@@ -386,19 +357,16 @@ pub(super) fn paginate_variant_groups_section(
             first.clone()
         };
         let mut final_items = Vec::with_capacity(cur_items.len() + 16);
-        draw_chrome(
-            &mut final_items,
-            matcher,
-            session,
+        CatalogCanvas::new(&mut final_items, matcher, session).draw_chrome(&ChromeSpec {
             page_size,
             margins,
-            title,
-            &range,
+            section_title: title,
+            range_label: &range,
             thumb_label,
-            sec_idx,
+            thumb_slot: sec_idx,
             total_sections,
             page_num,
-        );
+        });
         final_items.append(cur_items);
         pages.push(new_page(page_num, page_size, margins, final_items));
         first.clear();
@@ -441,30 +409,18 @@ pub(super) fn paginate_variant_groups_section(
             COLOR_ACCENT,
             0.6,
         );
-        let gx_adv = draw_text(
-            items,
-            matcher,
-            session,
+        let gx_adv = CatalogCanvas::new(items, matcher, session).draw_text(
             SemanticTag::Heading(2),
-            TextRole::Glyph,
+            TextStyle::new(TextRole::Glyph, 14.0, COLOR_INK),
             &g.head_glyph,
-            body_left + 8.0,
-            y + band_h - 5.5,
-            14.0,
-            COLOR_INK,
+            (body_left + 8.0, y + band_h - 5.5),
         );
         let mut cx = body_left + 8.0 + gx_adv + 7.0;
-        let cp_adv = draw_text(
-            items,
-            matcher,
-            session,
+        let cp_adv = CatalogCanvas::new(items, matcher, session).draw_text(
             SemanticTag::Paragraph,
-            TextRole::Mono,
+            TextStyle::new(TextRole::Mono, 7.5, COLOR_ACCENT),
             &g.head_codepoint,
-            cx,
-            y + band_h - 7.0,
-            7.5,
-            COLOR_ACCENT,
+            (cx, y + band_h - 7.0),
         );
         cx += cp_adv + 7.0;
         let lbl = if cont {
@@ -473,17 +429,11 @@ pub(super) fn paginate_variant_groups_section(
             g.head_label.clone()
         };
         if !lbl.is_empty() {
-            draw_text(
-                items,
-                matcher,
-                session,
+            CatalogCanvas::new(items, matcher, session).draw_text(
                 SemanticTag::Paragraph,
-                TextRole::UiBold,
+                TextStyle::new(TextRole::UiBold, 7.2, COLOR_MUTED),
                 &lbl,
-                cx,
-                y + band_h - 7.0,
-                7.2,
-                COLOR_MUTED,
+                (cx, y + band_h - 7.0),
             );
         }
         let right_text = if g.note.is_empty() {
@@ -491,17 +441,11 @@ pub(super) fn paginate_variant_groups_section(
         } else {
             format!("{}　|　{} 字", g.note, g.members.len())
         };
-        draw_text_right(
-            items,
-            matcher,
-            session,
+        CatalogCanvas::new(items, matcher, session).draw_text_right(
             SemanticTag::Paragraph,
-            TextRole::Ui,
+            TextStyle::new(TextRole::Ui, 6.8, COLOR_MUTED),
             &right_text,
-            body_left + body_w - 7.0,
-            y + band_h - 7.0,
-            6.8,
-            COLOR_MUTED,
+            (body_left + body_w - 7.0, y + band_h - 7.0),
         );
     };
 
@@ -590,44 +534,26 @@ pub(super) fn paginate_variant_groups_section(
                 COLOR_ACCENT,
                 0.5,
             );
-            let gx_adv = draw_text(
-                cur_items,
-                matcher,
-                session,
+            let gx_adv = CatalogCanvas::new(cur_items, matcher, session).draw_text(
                 SemanticTag::Heading(2),
-                TextRole::Glyph,
+                TextStyle::new(TextRole::Glyph, 13.0, COLOR_INK),
                 &g.head_glyph,
-                sx + 6.0,
-                row_y + compact_band_h - 5.0,
-                13.0,
-                COLOR_INK,
+                (sx + 6.0, row_y + compact_band_h - 5.0),
             );
             let mut hx = sx + 6.0 + gx_adv + 5.0;
-            let cp_adv = draw_text(
-                cur_items,
-                matcher,
-                session,
+            let cp_adv = CatalogCanvas::new(cur_items, matcher, session).draw_text(
                 SemanticTag::Paragraph,
-                TextRole::Mono,
+                TextStyle::new(TextRole::Mono, 6.8, COLOR_ACCENT),
                 &g.head_codepoint,
-                hx,
-                row_y + compact_band_h - 6.3,
-                6.8,
-                COLOR_ACCENT,
+                (hx, row_y + compact_band_h - 6.3),
             );
             hx += cp_adv + 5.0;
             if !g.head_label.is_empty() {
-                let lbl_adv = draw_text(
-                    cur_items,
-                    matcher,
-                    session,
+                let lbl_adv = CatalogCanvas::new(cur_items, matcher, session).draw_text(
                     SemanticTag::Paragraph,
-                    TextRole::UiBold,
+                    TextStyle::new(TextRole::UiBold, 6.4, COLOR_MUTED),
                     &g.head_label,
-                    hx,
-                    row_y + compact_band_h - 6.3,
-                    6.4,
-                    COLOR_MUTED,
+                    (hx, row_y + compact_band_h - 6.3),
                 );
                 hx += lbl_adv;
             }
@@ -643,17 +569,11 @@ pub(super) fn paginate_variant_groups_section(
             } else {
                 short_right
             };
-            draw_text_right(
-                cur_items,
-                matcher,
-                session,
+            CatalogCanvas::new(cur_items, matcher, session).draw_text_right(
                 SemanticTag::Paragraph,
-                TextRole::Ui,
+                TextStyle::new(TextRole::Ui, 6.2, COLOR_MUTED),
                 &right_text,
-                sx + slot_w - 5.0,
-                row_y + compact_band_h - 6.3,
-                6.2,
-                COLOR_MUTED,
+                (sx + slot_w - 5.0, row_y + compact_band_h - 6.3),
             );
 
             // Compact chip row inside slot
@@ -696,63 +616,44 @@ pub(super) fn paginate_variant_groups_section(
                     Some(member.tone.header_band_bg()),
                     None,
                 );
-                draw_text_fit(
-                    cur_items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(cur_items, matcher, session).draw_text_fit(
                     SemanticTag::Paragraph,
-                    TextRole::UiBold,
+                    TextStyle::new(TextRole::UiBold, 4.1, COLOR_INK),
                     &member.id,
-                    cx + 2.0,
-                    cy + 6.7,
-                    4.1,
+                    (cx + 2.0, cy + 6.7),
                     cc_w * 0.56,
-                    COLOR_INK,
                 );
                 if !member.tag.is_empty() {
-                    draw_text_right_fit(
-                        cur_items,
-                        matcher,
-                        session,
+                    CatalogCanvas::new(cur_items, matcher, session).draw_text_right_fit(
                         SemanticTag::Paragraph,
-                        TextRole::UiBold,
+                        TextStyle::new(TextRole::UiBold, 3.8, member.tone.badge_color()),
                         &member.tag,
-                        cx + cc_w - 1.8,
-                        cy + 6.7,
-                        3.8,
+                        (cx + cc_w - 1.8, cy + 6.7),
                         cc_w * 0.38,
-                        member.tone.badge_color(),
                     );
                 }
                 let chip_href = member
                     .href
                     .clone()
                     .or_else(|| (!member.id.is_empty()).then(|| format!("#{}", member.id)));
-                draw_glyph_centered_in_box(
-                    cur_items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(cur_items, matcher, session).draw_glyph_centered_in_box(
                     &member.glyph,
-                    cx,
-                    cy + 9.0,
-                    cc_w,
-                    29.0,
+                    RectPt {
+                        x: cx,
+                        y: cy + 9.0,
+                        w: cc_w,
+                        h: 29.0,
+                    },
                     g_fs,
                     COLOR_INK,
                     chip_href.as_deref(),
                 );
-                draw_text_centered_fit(
-                    cur_items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(cur_items, matcher, session).draw_text_centered_fit(
                     SemanticTag::Paragraph,
-                    TextRole::Mono,
+                    TextStyle::new(TextRole::Mono, 4.0, COLOR_MUTED),
                     &member.codepoint,
-                    cx + cc_w * 0.5,
-                    cy + compact_chip_h - 3.8,
-                    4.0,
+                    (cx + cc_w * 0.5, cy + compact_chip_h - 3.8),
                     cc_w - 3.5,
-                    COLOR_MUTED,
                     None,
                 );
             }
@@ -902,61 +803,42 @@ pub(super) fn paginate_variant_groups_section(
                     Some(member.tone.header_band_bg()),
                     None,
                 );
-                draw_text(
-                    &mut cur_items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(&mut cur_items, matcher, session).draw_text(
                     SemanticTag::Paragraph,
-                    TextRole::UiBold,
+                    TextStyle::new(TextRole::UiBold, 4.5, COLOR_INK),
                     &member.id,
-                    cx + 2.5,
-                    cy + 7.1,
-                    4.5,
-                    COLOR_INK,
+                    (cx + 2.5, cy + 7.1),
                 );
                 if !member.tag.is_empty() {
-                    draw_text_right(
-                        &mut cur_items,
-                        matcher,
-                        session,
+                    CatalogCanvas::new(&mut cur_items, matcher, session).draw_text_right(
                         SemanticTag::Paragraph,
-                        TextRole::UiBold,
+                        TextStyle::new(TextRole::UiBold, 4.2, member.tone.badge_color()),
                         &member.tag,
-                        cx + chip_w - 2.3,
-                        cy + 7.1,
-                        4.2,
-                        member.tone.badge_color(),
+                        (cx + chip_w - 2.3, cy + 7.1),
                     );
                 }
                 let chip_href = member
                     .href
                     .clone()
                     .or_else(|| (!member.id.is_empty()).then(|| format!("#{}", member.id)));
-                draw_glyph_centered_in_box(
-                    &mut cur_items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(&mut cur_items, matcher, session).draw_glyph_centered_in_box(
                     &member.glyph,
-                    cx,
-                    cy + 9.5,
-                    chip_w,
-                    30.0,
+                    RectPt {
+                        x: cx,
+                        y: cy + 9.5,
+                        w: chip_w,
+                        h: 30.0,
+                    },
                     19.0,
                     COLOR_INK,
                     chip_href.as_deref(),
                 );
-                draw_text_centered_fit(
-                    &mut cur_items,
-                    matcher,
-                    session,
+                CatalogCanvas::new(&mut cur_items, matcher, session).draw_text_centered_fit(
                     SemanticTag::Paragraph,
-                    TextRole::Mono,
+                    TextStyle::new(TextRole::Mono, 4.3, COLOR_MUTED),
                     &member.codepoint,
-                    cx + chip_w * 0.5,
-                    cy + chip_h - 4.2,
-                    4.3,
+                    (cx + chip_w * 0.5, cy + chip_h - 4.2),
                     chip_w - 4.0,
-                    COLOR_MUTED,
                     None,
                 );
             }
