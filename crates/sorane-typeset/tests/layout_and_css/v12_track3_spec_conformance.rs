@@ -10,11 +10,12 @@ use std::collections::BTreeSet;
 
 use sorane_typeset::{
     css::MarginBoxType,
+    layout::{DrawItem, paginate_document},
     prepare_document,
     style::{
-        BorderCollapse, CaptionSide, Direction, FootnoteDisplay, Hyphens, RubyAlign, RubyPosition,
-        TableLayout, TextAlign, TextTransform, TextWrap, UnicodeBidi, VerticalAlign, Visibility,
-        WritingMode,
+        AlignItemsStyle, BorderCollapse, BoxSizing, CaptionSide, Direction, FootnoteDisplay,
+        Hyphens, PrintColorAdjust, RubyAlign, RubyPosition, TableLayout, TextAlign, TextTransform,
+        TextWrap, UnicodeBidi, VerticalAlign, Visibility, WritingMode,
     },
 };
 
@@ -23,10 +24,14 @@ const SPEC_MD: &str = include_str!("../../../../docs/css-typesetting-spec.md");
 /// Properties implemented directly in `style/cascade.rs` or `@page` / `css/` descriptors.
 const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "align-items",
+    "align-self",
     "aspect-ratio",
     "background",
     "background-color",
     "background-image",
+    "background-position",
+    "background-repeat",
+    "background-size",
     "bleed",
     "block-size",
     "bookmark-label",
@@ -40,6 +45,7 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "bottom",
     "box-decoration-break",
     "box-shadow",
+    "box-sizing",
     "break-after",
     "break-before",
     "break-inside",
@@ -75,13 +81,17 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "footnote-display",
     "footnote-policy",
     "gap",
+    "grid-column",
+    "grid-row",
     "grid-template-columns",
+    "grid-template-rows",
     "hanging-punctuation",
     "height",
     "hyphens",
     "inline-size",
     "inset*",
     "justify-content",
+    "justify-items",
     "lang", // HTML attribute referenced in the vertical-mode section
     "left",
     "letter-spacing",
@@ -105,12 +115,15 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "min-width",
     "mix-blend-mode",
     "object-fit",
+    "opacity",
     "orphans",
     "overflow",
     "overflow-wrap",
     "padding*",
     "page",
+    "place-items",
     "position",
+    "print-color-adjust",
     "quotes",
     "right",
     "row-gap",
@@ -144,25 +157,12 @@ const IMPLEMENTED_PROPERTIES: &[&str] = &[
     "word-break",
     "word-spacing",
     "writing-mode",
+    "z-index",
 ];
 
 /// Properties explicitly accepted under the graceful-default subset (no runtime error,
 /// awaiting dedicated layout behavior or intentionally defaulted in print output).
-const GRACEFUL_DEFAULT_PROPERTIES: &[&str] = &[
-    "align-self",
-    "background-position",
-    "background-repeat",
-    "background-size",
-    "box-sizing",
-    "grid-column",
-    "grid-row",
-    "grid-template-rows",
-    "justify-items",
-    "opacity",
-    "place-items",
-    "print-color-adjust",
-    "z-index",
-];
+const GRACEFUL_DEFAULT_PROPERTIES: &[&str] = &[];
 
 fn extract_top_level_spec_tokens(spec: &str) -> BTreeSet<String> {
     let start = spec
@@ -357,4 +357,182 @@ rtc.under { ruby-position: under; ruby-align: space-between; }
     let rtc = find_by_class("under");
     assert_eq!(rtc.style.ruby_position, RubyPosition::Under);
     assert_eq!(rtc.style.ruby_align, RubyAlign::SpaceBetween);
+}
+
+#[test]
+fn promoted_grid_flex_box_sizing_bg_repeat_and_print_color_adjust_work() {
+    let svg_tile = "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2020%2020'%3E%3Crect%20width='20'%20height='20'%20fill='%23225588'/%3E%3C/svg%3E";
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<style>
+@page {{ size: A4; margin: 20mm; }}
+body {{ print-color-adjust: exact; }}
+.grid {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 40pt 80pt;
+    gap: 10pt;
+    place-items: center end;
+}}
+.span-all {{
+    grid-column: 1 / span 2;
+    grid-row: 1;
+    align-self: stretch;
+    background-color: #eef3fa;
+}}
+.row-two {{
+    grid-column: 2;
+    grid-row: 2;
+    align-self: stretch;
+    background-color: #dde8f6;
+}}
+.box-border {{
+    box-sizing: border-box;
+    width: 120pt;
+    padding: 10pt;
+    border: 2pt solid #222;
+    background-color: #f4f4f4;
+}}
+.box-content {{
+    box-sizing: content-box;
+    width: 120pt;
+    padding: 10pt;
+    border: 2pt solid #222;
+    background-color: #f4f4f4;
+}}
+.tiled {{
+    width: 100pt;
+    height: 60pt;
+    background-image: url("{svg_tile}");
+    background-size: 25pt 25pt;
+    background-repeat: repeat;
+}}
+.single-bg {{
+    width: 100pt;
+    height: 60pt;
+    background-image: url("{svg_tile}");
+    background-size: 25pt 25pt;
+    background-repeat: no-repeat;
+}}
+</style>
+</head>
+<body>
+<div class="grid">
+    <div class="span-all"><p>Header Span</p></div>
+    <div class="row-two"><p>Row Two Cell</p></div>
+</div>
+<div class="box-border"><p>Border box</p></div>
+<div class="box-content"><p>Content box</p></div>
+<div class="tiled"><p>Tiled</p></div>
+<div class="single-bg"><p>Single</p></div>
+</body>
+</html>"#
+    );
+
+    let doc = prepare_document(&html, &[]);
+    let find_by_class = |cls: &str| {
+        doc.box_tree
+            .boxes
+            .iter()
+            .find(|b| b.dom_node.is_some_and(|nid| doc.dom.has_class(nid, cls)))
+            .unwrap_or_else(|| panic!("missing box with class .{cls}"))
+    };
+
+    let grid = find_by_class("grid");
+    assert_eq!(grid.style.align_items, AlignItemsStyle::Center);
+    assert_eq!(grid.style.justify_items(), Some(AlignItemsStyle::End));
+    assert_eq!(grid.style.grid_template_rows(), Some("40pt 80pt"));
+    assert_eq!(grid.style.print_color_adjust(), PrintColorAdjust::Exact);
+
+    let span_all = find_by_class("span-all");
+    assert_eq!(span_all.style.grid_column(), Some("1 / span 2"));
+    assert_eq!(span_all.style.grid_row(), Some("1"));
+    assert_eq!(span_all.style.align_self(), Some(AlignItemsStyle::Stretch));
+
+    let box_border = find_by_class("box-border");
+    assert_eq!(box_border.style.box_sizing(), BoxSizing::BorderBox);
+    let box_content = find_by_class("box-content");
+    assert_eq!(box_content.style.box_sizing(), BoxSizing::ContentBox);
+
+    let tiled = find_by_class("tiled");
+    assert_eq!(tiled.style.background_repeat(), Some("repeat"));
+
+    let fonts = crate::common::load_standard_fonts();
+    let tree1 = paginate_document(&doc, &fonts).expect("paginate promoted CSS properties");
+    let tree2 = paginate_document(&doc, &fonts).expect("determinism second run");
+    assert_eq!(
+        serde_json::to_string(&tree1).expect("serialize tree1"),
+        serde_json::to_string(&tree2).expect("serialize tree2"),
+        "promoted CSS properties must produce byte-identical fragment trees"
+    );
+
+    let items = &tree1.pages[0].items;
+    // Grid span-all rect should be roughly twice as wide as row-two rect, and row-two height ~80pt.
+    let mut span_rect = None;
+    let mut row2_rect = None;
+    let mut border_box_w = None;
+    let mut content_box_w = None;
+    let mut svg_count = 0usize;
+    for ti in items {
+        match &ti.item {
+            DrawItem::Rect {
+                rect,
+                fill: Some(f),
+                ..
+            } => {
+                let c = f.to_rgba_fallback();
+                if (c.r, c.g, c.b) == (0xee, 0xf3, 0xfa) {
+                    span_rect = Some(*rect);
+                } else if (c.r, c.g, c.b) == (0xdd, 0xe8, 0xf6) {
+                    row2_rect = Some(*rect);
+                } else if (c.r, c.g, c.b) == (0xf4, 0xf4, 0xf4) {
+                    if border_box_w.is_none() {
+                        border_box_w = Some(rect.w);
+                    } else if content_box_w.is_none() {
+                        content_box_w = Some(rect.w);
+                    }
+                }
+            }
+            DrawItem::Svg { .. } => {
+                svg_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let sr = span_rect.expect("span-all grid cell rect");
+    let r2 = row2_rect.expect("row-two grid cell rect");
+    assert!(
+        sr.w > r2.w * 1.8,
+        "grid-column: 1 / span 2 width ({}) should span both columns (single col {})",
+        sr.w,
+        r2.w
+    );
+    assert!(
+        (sr.h - 40.0).abs() < 2.0 && (r2.h - 80.0).abs() < 2.0,
+        "grid-template-rows: 40pt 80pt should size rows (~40pt, ~80pt), got ({}, {})",
+        sr.h,
+        r2.h
+    );
+    assert!(
+        r2.x > sr.x + r2.w * 0.8,
+        "grid-column: 2 should place cell in second column (r2.x={}, sr.x={})",
+        r2.x,
+        sr.x
+    );
+
+    let bw = border_box_w.expect("border-box rect");
+    let cw = content_box_w.expect("content-box rect");
+    assert!(
+        (bw - 120.0).abs() < 1.0 && (cw - 144.0).abs() < 1.0,
+        "box-sizing: border-box ({bw}) vs content-box ({cw}) should differ by padding+border (24pt)"
+    );
+
+    // Tiled box (100x60 with 25x25 tiles -> 4x3 = 12 tiles) + single-bg box (1 tile) = 13 SVG items.
+    assert_eq!(
+        svg_count, 13,
+        "background-repeat: repeat should emit 12 tiles + 1 no-repeat tile = 13 SVG items, got {svg_count}"
+    );
 }

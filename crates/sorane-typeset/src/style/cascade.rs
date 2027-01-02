@@ -734,6 +734,7 @@ fn is_shorthand(name: &str) -> bool {
             | "-webkit-text-emphasis"
             | "gap"
             | "flex"
+            | "place-items"
             | "columns"
     )
 }

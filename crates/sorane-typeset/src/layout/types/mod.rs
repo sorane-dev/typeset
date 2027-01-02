@@ -880,6 +880,7 @@ pub(super) struct ContainerChromeSpec {
     pub(super) background_image: Option<String>,
     pub(super) background_size: Option<String>,
     pub(super) background_position: Option<String>,
+    pub(super) background_repeat: Option<String>,
     pub(super) box_shadow: Option<String>,
     pub(super) stroke: Option<(PaintColor, f32)>,
     pub(super) border_style: crate::style::BorderStyle,
@@ -915,7 +916,7 @@ pub(super) struct ActiveContainerFrame {
 }
 
 /// Resolve a block/replaced box's horizontal `(box_x, box_w)` within `[avail_x, avail_x + avail_w]`,
-/// honoring `width` (`inline_size`), `min-width`, `max-width`, and `margin-left`/`margin-right` (`auto` centering).
+/// honoring `width` (`inline_size`), `min-width`, `max-width`, `box-sizing`, and `margin-left`/`margin-right` (`auto` centering).
 pub(super) fn resolve_horizontal_box_bounds(
     style: &ComputedStyle,
     avail_x: f32,
@@ -939,21 +940,43 @@ pub(super) fn resolve_horizontal_box_bounds(
         .unwrap_or(0.0)
         .max(0.0);
 
+    let extra_inline_pt = if style.box_sizing() == crate::style::BoxSizing::ContentBox {
+        let pad_l = style
+            .padding
+            .inline_start
+            .to_pt(fs, root_fs, Some(safe_avail))
+            .unwrap_or(0.0)
+            .max(0.0);
+        let pad_r = style
+            .padding
+            .inline_end
+            .to_pt(fs, root_fs, Some(safe_avail))
+            .unwrap_or(0.0)
+            .max(0.0);
+        pad_l
+            + pad_r
+            + style.border_width.inline_start.max(0.0)
+            + style.border_width.inline_end.max(0.0)
+    } else {
+        0.0
+    };
+
     let mut w = style
         .inline_size
         .to_pt(fs, root_fs, Some(safe_avail))
+        .map(|v| v + extra_inline_pt)
         .unwrap_or_else(|| (safe_avail - ml_pt - mr_pt).max(24.0));
     if let Some(max_w) = style
         .max_inline_size
         .and_then(|lp| lp.to_pt(fs, root_fs, Some(safe_avail)))
     {
-        w = w.min(max_w);
+        w = w.min(max_w + extra_inline_pt);
     }
     if let Some(min_w) = style
         .min_inline_size
         .and_then(|lp| lp.to_pt(fs, root_fs, Some(safe_avail)))
     {
-        w = w.max(min_w);
+        w = w.max(min_w + extra_inline_pt);
     }
     w = w.clamp(24.0, safe_avail);
 
@@ -1975,27 +1998,21 @@ pub(super) fn make_box_chrome_items(
     stroke: Option<(PaintColor, f32)>,
     border_style: crate::style::BorderStyle,
 ) -> Vec<DrawItem> {
-    make_box_chrome_items_with_bg(
-        rect,
-        radii_pt,
-        fill,
-        background_image,
-        None,
-        None,
-        stroke,
-        border_style,
-    )
+    let bg = background_image.map(|image| BgImageSpec {
+        image,
+        size: None,
+        position: None,
+        repeat: None,
+    });
+    make_box_chrome_items_with_bg(rect, radii_pt, fill, bg, stroke, border_style)
 }
 
-/// Extended box chrome emitter supporting `background-size` and `background-position`.
-#[allow(clippy::too_many_arguments)]
+/// Extended box chrome emitter supporting `background-size`, `background-position`, and `background-repeat`.
 pub(super) fn make_box_chrome_items_with_bg(
     rect: RectPt,
     radii_pt: [f32; 4],
     fill: Option<PaintColor>,
-    background_image: Option<&str>,
-    background_size: Option<&str>,
-    background_position: Option<&str>,
+    background: Option<BgImageSpec<'_>>,
     stroke: Option<(PaintColor, f32)>,
     border_style: crate::style::BorderStyle,
 ) -> Vec<DrawItem> {
@@ -2018,7 +2035,7 @@ pub(super) fn make_box_chrome_items_with_bg(
         None
     };
 
-    if background_image.is_some() {
+    if let Some(bg_spec) = background {
         // CSS painting order: background-color -> background-image -> border.
         if fill.is_some() {
             if uniform {
@@ -2033,16 +2050,7 @@ pub(super) fn make_box_chrome_items_with_bg(
                 });
             }
         }
-        if let Some(bg_img) = background_image {
-            emit_css_background_image_in_box(
-                &mut out,
-                rect,
-                uniform_radius,
-                bg_img,
-                background_size,
-                background_position,
-            );
-        }
+        emit_css_background_image_in_box(&mut out, rect, uniform_radius, bg_spec);
         if inline_stroke.is_some() {
             if uniform {
                 out.push(make_rect_item(rect, radii_pt[0], None, inline_stroke));

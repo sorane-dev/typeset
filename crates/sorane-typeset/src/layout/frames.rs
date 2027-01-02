@@ -82,9 +82,16 @@ impl<'a> Paginator<'a> {
                         frame_rect,
                         radii,
                         frame.spec.fill.clone(),
-                        frame.spec.background_image.as_deref(),
-                        frame.spec.background_size.as_deref(),
-                        frame.spec.background_position.as_deref(),
+                        frame
+                            .spec
+                            .background_image
+                            .as_deref()
+                            .map(|image| BgImageSpec {
+                                image,
+                                size: frame.spec.background_size.as_deref(),
+                                position: frame.spec.background_position.as_deref(),
+                                repeat: frame.spec.background_repeat.as_deref(),
+                            }),
                         frame.spec.stroke.clone(),
                         frame.spec.border_style,
                     ));
@@ -177,9 +184,16 @@ impl<'a> Paginator<'a> {
                         frame_rect,
                         radii,
                         frame.spec.fill.clone(),
-                        frame.spec.background_image.as_deref(),
-                        frame.spec.background_size.as_deref(),
-                        frame.spec.background_position.as_deref(),
+                        frame
+                            .spec
+                            .background_image
+                            .as_deref()
+                            .map(|image| BgImageSpec {
+                                image,
+                                size: frame.spec.background_size.as_deref(),
+                                position: frame.spec.background_position.as_deref(),
+                                repeat: frame.spec.background_repeat.as_deref(),
+                            }),
                         frame.spec.stroke.clone(),
                         frame.spec.border_style,
                     ));

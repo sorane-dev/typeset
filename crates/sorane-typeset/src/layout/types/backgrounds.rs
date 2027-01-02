@@ -4,28 +4,203 @@
 
 use super::*;
 
+/// Grouped CSS background image layer properties (`background-image`, `background-size`,
+/// `background-position`, `background-repeat`).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::layout) struct BgImageSpec<'a> {
+    pub(in crate::layout) image: &'a str,
+    pub(in crate::layout) size: Option<&'a str>,
+    pub(in crate::layout) position: Option<&'a str>,
+    pub(in crate::layout) repeat: Option<&'a str>,
+}
+
+const MAX_BG_TILES: usize = 64;
+
+fn parse_bg_repeat(raw: Option<&str>) -> Option<(bool, bool)> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let mut toks = lower.split_ascii_whitespace();
+    let first = toks.next()?;
+    if let Some(second) = toks.next() {
+        let rx = matches!(first, "repeat" | "space" | "round");
+        let ry = matches!(second, "repeat" | "space" | "round");
+        return Some((rx, ry));
+    }
+    match first {
+        "repeat" | "space" | "round" => Some((true, true)),
+        "repeat-x" => Some((true, false)),
+        "repeat-y" => Some((false, true)),
+        "no-repeat" => Some((false, false)),
+        _ => None,
+    }
+}
+
+fn parse_explicit_bg_tile_size(
+    raw: Option<&str>,
+    rect: RectPt,
+    intrinsic: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto" | "cover" | "contain") {
+        return None;
+    }
+    let toks: Vec<&str> = lower.split_ascii_whitespace().take(2).collect();
+    let parse_dim = |tok: &str, axis_len: f32| -> Option<f32> {
+        if tok == "auto" {
+            return None;
+        }
+        parse_length_percentage(tok)
+            .and_then(|lp| lp.to_pt(12.0, 12.0, Some(axis_len)))
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let w_opt = toks.first().and_then(|t| parse_dim(t, rect.w));
+    let h_opt = toks.get(1).and_then(|t| parse_dim(t, rect.h));
+    match (w_opt, h_opt) {
+        (Some(w), Some(h)) => Some((w.clamp(1.0, 14_400.0), h.clamp(1.0, 14_400.0))),
+        (Some(w), None) => {
+            let h = intrinsic
+                .filter(|&(iw, ih)| iw > 0.0 && ih > 0.0)
+                .map_or(w, |(iw, ih)| w * (ih / iw));
+            Some((w.clamp(1.0, 14_400.0), h.clamp(1.0, 14_400.0)))
+        }
+        (None, Some(h)) => {
+            let w = intrinsic
+                .filter(|&(iw, ih)| iw > 0.0 && ih > 0.0)
+                .map_or(h, |(iw, ih)| h * (iw / ih));
+            Some((w.clamp(1.0, 14_400.0), h.clamp(1.0, 14_400.0)))
+        }
+        (None, None) => None,
+    }
+}
+
+fn position_tile_in_rect(
+    rect: RectPt,
+    tw: f32,
+    th: f32,
+    background_position: Option<&str>,
+) -> RectPt {
+    let mut x = rect.x;
+    let mut y = rect.y;
+    if let Some(pos) = background_position {
+        let toks: Vec<&str> = pos.split_ascii_whitespace().take(2).collect();
+        let align_axis = |tok: &str, origin: f32, box_len: f32, tile_len: f32, is_x: bool| -> f32 {
+            let low = tok.trim().to_ascii_lowercase();
+            match (is_x, low.as_str()) {
+                (true, "left") | (false, "top") => origin,
+                (_, "center") => origin + (box_len - tile_len) * 0.5,
+                (true, "right") | (false, "bottom") => origin + (box_len - tile_len),
+                _ => {
+                    if let Some(pct) = low.strip_suffix('%')
+                        && let Ok(p) = pct.trim().parse::<f32>()
+                        && p.is_finite()
+                    {
+                        origin + (box_len - tile_len) * (p / 100.0)
+                    } else if let Some(pt) = parse_length_percentage(&low)
+                        .and_then(|lp| lp.to_pt(12.0, 12.0, Some(box_len)))
+                        && pt.is_finite()
+                    {
+                        origin + pt
+                    } else {
+                        origin
+                    }
+                }
+            }
+        };
+        if let Some(t0) = toks.first() {
+            x = align_axis(t0, rect.x, rect.w, tw, true);
+        }
+        if let Some(t1) = toks.get(1) {
+            y = align_axis(t1, rect.y, rect.h, th, false);
+        } else if toks
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("center"))
+        {
+            y = rect.y + (rect.h - th) * 0.5;
+        }
+    }
+    RectPt { x, y, w: tw, h: th }
+}
+
+fn build_bg_tile_rects(rect: RectPt, base_tile: RectPt, rep_x: bool, rep_y: bool) -> Vec<RectPt> {
+    if !rep_x && !rep_y {
+        return vec![base_tile];
+    }
+    let tw = base_tile.w.max(1.0);
+    let th = base_tile.h.max(1.0);
+    let mut xs = Vec::new();
+    if rep_x {
+        let mut x = base_tile.x;
+        let mut back = 0usize;
+        while x > rect.x && back < MAX_BG_TILES {
+            x -= tw;
+            back += 1;
+        }
+        while x < rect.x + rect.w && xs.len() < MAX_BG_TILES {
+            xs.push(x);
+            x += tw;
+        }
+    } else {
+        xs.push(base_tile.x);
+    }
+
+    let mut ys = Vec::new();
+    if rep_y {
+        let mut y = base_tile.y;
+        let mut back = 0usize;
+        while y > rect.y && back < MAX_BG_TILES {
+            y -= th;
+            back += 1;
+        }
+        while y < rect.y + rect.h && ys.len() < MAX_BG_TILES {
+            ys.push(y);
+            y += th;
+        }
+    } else {
+        ys.push(base_tile.y);
+    }
+
+    let mut out = Vec::with_capacity((xs.len() * ys.len()).min(MAX_BG_TILES));
+    for &y in &ys {
+        for &x in &xs {
+            if out.len() >= MAX_BG_TILES {
+                return out;
+            }
+            out.push(RectPt { x, y, w: tw, h: th });
+        }
+    }
+    if out.is_empty() {
+        out.push(base_tile);
+    }
+    out
+}
+
 /// Emit one or more comma-separated CSS `background-image` layers (painted back-to-front per CSS
 /// Backgrounds & Borders) clipped to `(rect, radius_pt)` when needed.
 pub(in crate::layout) fn emit_css_background_image_in_box(
     out: &mut Vec<DrawItem>,
     rect: RectPt,
     radius_pt: f32,
-    raw: &str,
-    background_size: Option<&str>,
-    background_position: Option<&str>,
+    spec: BgImageSpec<'_>,
 ) {
     if rect.w <= 0.5 || rect.h <= 0.5 {
         return;
     }
     const MAX_BACKGROUND_LAYERS: usize = 8;
-    let mut layers = split_top_level_commas(raw.trim());
+    let mut layers = split_top_level_commas(spec.image.trim());
     layers.truncate(MAX_BACKGROUND_LAYERS);
-    let size_layers: Vec<&str> = background_size
+    let size_layers: Vec<&str> = spec.size.map(split_top_level_commas).unwrap_or_default();
+    let pos_layers: Vec<&str> = spec
+        .position
         .map(split_top_level_commas)
         .unwrap_or_default();
-    let pos_layers: Vec<&str> = background_position
-        .map(split_top_level_commas)
-        .unwrap_or_default();
+    let repeat_layers: Vec<&str> = spec.repeat.map(split_top_level_commas).unwrap_or_default();
 
     // CSS paints background layers from last (bottom-most) to first (top-most).
     for (idx, layer) in layers.iter().enumerate().rev() {
@@ -39,7 +214,22 @@ pub(in crate::layout) fn emit_css_background_image_in_box(
         } else {
             Some(pos_layers[idx % pos_layers.len()])
         };
-        emit_single_background_layer(out, rect, radius_pt, layer, layer_size, layer_pos);
+        let layer_repeat = if repeat_layers.is_empty() {
+            None
+        } else {
+            Some(repeat_layers[idx % repeat_layers.len()])
+        };
+        emit_single_background_layer(
+            out,
+            rect,
+            radius_pt,
+            BgImageSpec {
+                image: layer,
+                size: layer_size,
+                position: layer_pos,
+                repeat: layer_repeat,
+            },
+        );
     }
 }
 
@@ -47,11 +237,9 @@ pub(in crate::layout) fn emit_single_background_layer(
     out: &mut Vec<DrawItem>,
     rect: RectPt,
     radius_pt: f32,
-    layer: &str,
-    background_size: Option<&str>,
-    background_position: Option<&str>,
+    spec: BgImageSpec<'_>,
 ) {
-    let trimmed = layer.trim();
+    let trimmed = spec.image.trim();
     let lower = trimmed.to_ascii_lowercase();
     for (prefix, is_radial, repeating) in [
         ("repeating-linear-gradient(", false, true),
@@ -79,63 +267,101 @@ pub(in crate::layout) fn emit_single_background_layer(
                 .trim()
                 .trim_matches('"')
                 .trim_matches('\'');
-            let bg_size_low = background_size.map(|s| s.trim().to_ascii_lowercase());
+            let bg_size_low = spec.size.map(|s| s.trim().to_ascii_lowercase());
             let is_cover = bg_size_low.as_deref() == Some("cover");
             let is_contain = bg_size_low.as_deref() == Some("contain");
+            let repeat_pair = parse_bg_repeat(spec.repeat);
+            let (rep_x, rep_y) = repeat_pair.unwrap_or((false, false));
+            let is_tiling = rep_x || rep_y;
             match decode_image_data_uri(uri) {
                 Some(DecodedImageData::Svg(svg_bytes)) => {
-                    let draw_rect = if is_cover || is_contain {
-                        if let Some((iw, ih)) = parse_svg_viewbox_or_dims(&svg_bytes) {
-                            compute_cover_or_contain_rect(
-                                rect,
-                                iw,
-                                ih,
-                                is_cover,
-                                background_position,
-                            )
+                    let intrinsic = parse_svg_viewbox_or_dims(&svg_bytes);
+                    let base_rect = if is_cover || is_contain {
+                        if let Some((iw, ih)) = intrinsic {
+                            compute_cover_or_contain_rect(rect, iw, ih, is_cover, spec.position)
                         } else {
                             rect
                         }
+                    } else if let Some((tw, th)) =
+                        parse_explicit_bg_tile_size(spec.size, rect, intrinsic)
+                    {
+                        position_tile_in_rect(rect, tw, th, spec.position)
+                    } else if is_tiling {
+                        let (tw, th) = intrinsic
+                            .map(|(iw, ih)| (iw.clamp(1.0, rect.w), ih.clamp(1.0, rect.h)))
+                            .unwrap_or((rect.w, rect.h));
+                        position_tile_in_rect(rect, tw, th, spec.position)
                     } else {
                         rect
                     };
-                    let needs_clip = radius_pt > 0.05 || is_cover;
+                    let tiles = build_bg_tile_rects(rect, base_rect, rep_x, rep_y);
+                    let needs_clip = radius_pt > 0.05 || is_cover || is_tiling;
                     if needs_clip {
                         out.push(DrawItem::ClipPush { rect, radius_pt });
                     }
-                    out.push(DrawItem::Svg {
-                        rect: draw_rect,
-                        svg_bytes,
-                    });
+                    if tiles.len() == 1 {
+                        out.push(DrawItem::Svg {
+                            rect: tiles[0],
+                            svg_bytes,
+                        });
+                    } else {
+                        for tile_rect in tiles {
+                            out.push(DrawItem::Svg {
+                                rect: tile_rect,
+                                svg_bytes: svg_bytes.clone(),
+                            });
+                        }
+                    }
                     if needs_clip {
                         out.push(DrawItem::ClipPop);
                     }
                 }
                 Some(DecodedImageData::Raster(data, format)) => {
-                    let draw_rect = if is_cover || is_contain {
-                        if let Some((pw, ph)) = detect_raster_dimensions(&data, format) {
-                            compute_cover_or_contain_rect(
-                                rect,
-                                pw as f32,
-                                ph as f32,
-                                is_cover,
-                                background_position,
-                            )
+                    let intrinsic = detect_raster_dimensions(&data, format)
+                        .map(|(pw, ph)| (pw as f32, ph as f32));
+                    let base_rect = if is_cover || is_contain {
+                        if let Some((iw, ih)) = intrinsic {
+                            compute_cover_or_contain_rect(rect, iw, ih, is_cover, spec.position)
                         } else {
                             rect
                         }
+                    } else if let Some((tw, th)) =
+                        parse_explicit_bg_tile_size(spec.size, rect, intrinsic)
+                    {
+                        position_tile_in_rect(rect, tw, th, spec.position)
+                    } else if is_tiling {
+                        let (tw, th) = intrinsic
+                            .map(|(pw, ph)| {
+                                (
+                                    (pw * 0.75).clamp(1.0, rect.w),
+                                    (ph * 0.75).clamp(1.0, rect.h),
+                                )
+                            })
+                            .unwrap_or((rect.w, rect.h));
+                        position_tile_in_rect(rect, tw, th, spec.position)
                     } else {
                         rect
                     };
-                    let needs_clip = radius_pt > 0.05 || is_cover;
+                    let tiles = build_bg_tile_rects(rect, base_rect, rep_x, rep_y);
+                    let needs_clip = radius_pt > 0.05 || is_cover || is_tiling;
                     if needs_clip {
                         out.push(DrawItem::ClipPush { rect, radius_pt });
                     }
-                    out.push(DrawItem::RasterImage {
-                        rect: draw_rect,
-                        data,
-                        format,
-                    });
+                    if tiles.len() == 1 {
+                        out.push(DrawItem::RasterImage {
+                            rect: tiles[0],
+                            data,
+                            format,
+                        });
+                    } else {
+                        for tile_rect in tiles {
+                            out.push(DrawItem::RasterImage {
+                                rect: tile_rect,
+                                data: data.clone(),
+                                format,
+                            });
+                        }
+                    }
                     if needs_clip {
                         out.push(DrawItem::ClipPop);
                     }

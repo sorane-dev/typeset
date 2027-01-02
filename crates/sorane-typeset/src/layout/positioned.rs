@@ -287,9 +287,15 @@ impl<'a> Paginator<'a> {
                 box_local_rect,
                 radii,
                 fill,
-                b.style.background_image.as_deref(),
-                b.style.background_size(),
-                b.style.background_position(),
+                b.style
+                    .background_image
+                    .as_deref()
+                    .map(|image| BgImageSpec {
+                        image,
+                        size: b.style.background_size(),
+                        position: b.style.background_position(),
+                        repeat: b.style.background_repeat(),
+                    }),
                 stroke,
                 b.style.border_style,
             ));

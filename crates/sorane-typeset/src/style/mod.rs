@@ -18,16 +18,16 @@ pub use page::{
 pub(crate) use types::apply_text_transform;
 pub use types::{
     AlignItemsStyle, BlendMode, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
-    BoxDecorationBreak, BreakInside, BreakValue, CaptionSide, ClearValue, ColumnFill, ColumnSpan,
-    ComputedStyle, Direction, Display, FlexDirectionStyle, FlexWrapStyle, FloatValue,
+    BoxDecorationBreak, BoxSizing, BreakInside, BreakValue, CaptionSide, ClearValue, ColumnFill,
+    ColumnSpan, ComputedStyle, Direction, Display, FlexDirectionStyle, FlexWrapStyle, FloatValue,
     FontOpticalSizing, FootnoteDisplay, FootnotePolicy, HangingPunctuation, Hyphens,
     JustifyContentStyle, LineBreak, LineGrid, LineSnap, ListStylePosition, LogicalEdges,
     MarginTrim, MojigumiPreset, ObjectFit, Overflow, OverflowWrap, OverprintMode,
-    ParagraphStartBracket, PhysicalEdges, PositionValue, ProcessingStep, PseudoStyles, RubyAlign,
-    RubyMerge, RubyOverhang, RubyPosition, RunningFit, StyledTree, TableLayout, TextAlign,
-    TextAlignLast, TextAutospace, TextCombineUpright, TextDecorationStyle, TextEmphasisPosition,
-    TextOrientation, TextSpacingTrim, TextTransform, TextUnderlinePosition, TextWrap, UnicodeBidi,
-    VerticalAlign, Visibility, WritingMode,
+    ParagraphStartBracket, PhysicalEdges, PositionValue, PrintColorAdjust, ProcessingStep,
+    PseudoStyles, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, RunningFit, StyledTree,
+    TableLayout, TextAlign, TextAlignLast, TextAutospace, TextCombineUpright, TextDecorationStyle,
+    TextEmphasisPosition, TextOrientation, TextSpacingTrim, TextTransform, TextUnderlinePosition,
+    TextWrap, UnicodeBidi, VerticalAlign, Visibility, WritingMode,
 };
 
 /// Minimal user-agent print stylesheet establishing HTML element defaults.

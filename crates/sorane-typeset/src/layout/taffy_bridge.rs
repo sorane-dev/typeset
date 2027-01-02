@@ -9,17 +9,17 @@ use crate::{
     inline::{ColorRgba, InlineSpan, PaintColor, layout_inline_spans, parse_css_paint_color},
     math::{MathEnv, layout_math, parse_mathml_xml},
     style::{
-        AlignItemsStyle, BreakInside, FlexDirectionStyle, FlexWrapStyle, JustifyContentStyle,
-        ObjectFit, TextAlign,
+        AlignItemsStyle, BoxSizing, BreakInside, FlexDirectionStyle, FlexWrapStyle,
+        JustifyContentStyle, ObjectFit, TextAlign,
     },
 };
 
 use super::{
     Paginator,
     types::{
-        DomClassExt, DrawItem, RectPt, SemanticTag, SvgFontDb, TaggedDrawItem, collect_plain_text,
-        contains_replaced, detect_raster_dimensions, emit_math_box, measure_svg_intrinsic_size,
-        resolve_line_height_mult,
+        BgImageSpec, DomClassExt, DrawItem, RectPt, SemanticTag, SvgFontDb, TaggedDrawItem,
+        collect_plain_text, contains_replaced, detect_raster_dimensions, emit_math_box,
+        measure_svg_intrinsic_size, resolve_line_height_mult,
     },
 };
 
@@ -27,6 +27,64 @@ const MAX_TAFFY_NEST_DEPTH: usize = 16;
 const MAX_TAFFY_SUBTREE_DEPTH: usize = 64;
 const MAX_TAFFY_LEN_PT: f32 = 14_400.0;
 const MAX_GRID_TRACKS: usize = 64;
+
+#[inline]
+fn to_taffy_align_items(a: AlignItemsStyle) -> taffy::AlignItems {
+    match a {
+        AlignItemsStyle::Stretch => taffy::AlignItems::STRETCH,
+        AlignItemsStyle::Start => taffy::AlignItems::START,
+        AlignItemsStyle::End => taffy::AlignItems::END,
+        AlignItemsStyle::Center => taffy::AlignItems::CENTER,
+    }
+}
+
+#[inline]
+fn to_taffy_box_sizing(bs: BoxSizing) -> taffy::BoxSizing {
+    match bs {
+        BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
+        BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
+    }
+}
+
+fn parse_grid_placement_part(raw: &str) -> taffy::GridPlacement<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return taffy::GridPlacement::Auto;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("span")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let count = rest
+            .split_ascii_whitespace()
+            .find_map(|tok| tok.parse::<u16>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1)
+            .min(MAX_GRID_TRACKS as u16);
+        return taffy::style_helpers::span(count);
+    }
+    if let Ok(line_num) = lower.parse::<i16>()
+        && line_num != 0
+    {
+        let clamped = line_num.clamp(-(MAX_GRID_TRACKS as i16), MAX_GRID_TRACKS as i16);
+        return taffy::style_helpers::line(clamped);
+    }
+    taffy::GridPlacement::Auto
+}
+
+fn parse_grid_placement(raw: &str) -> taffy::Line<taffy::GridPlacement<String>> {
+    if let Some((start_s, end_s)) = raw.split_once('/') {
+        taffy::Line {
+            start: parse_grid_placement_part(start_s),
+            end: parse_grid_placement_part(end_s),
+        }
+    } else {
+        taffy::Line {
+            start: parse_grid_placement_part(raw),
+            end: taffy::GridPlacement::Auto,
+        }
+    }
+}
 
 #[inline]
 fn sanitize_taffy_ratio(v: f32, fallback: f32) -> f32 {
@@ -210,9 +268,27 @@ impl Paginator<'_> {
                         .clamp(0.0, MAX_TAFFY_LEN_PT),
                 ),
             };
+            let leaf_grid_column =
+                cs.grid_column()
+                    .map(parse_grid_placement)
+                    .unwrap_or(taffy::Line {
+                        start: taffy::GridPlacement::Auto,
+                        end: taffy::GridPlacement::Auto,
+                    });
+            let leaf_grid_row = cs
+                .grid_row()
+                .map(parse_grid_placement)
+                .unwrap_or(taffy::Line {
+                    start: taffy::GridPlacement::Auto,
+                    end: taffy::GridPlacement::Auto,
+                });
             let leaf_style = Style {
+                box_sizing: to_taffy_box_sizing(cs.box_sizing()),
                 flex_grow: sanitize_taffy_ratio(cs.flex_grow, 0.0),
                 flex_shrink: sanitize_taffy_ratio(cs.flex_shrink, 1.0),
+                align_self: cs.align_self().map(to_taffy_align_items),
+                grid_column: leaf_grid_column,
+                grid_row: leaf_grid_row,
                 aspect_ratio: sanitize_taffy_aspect(cs.aspect_ratio()),
                 size: Size {
                     width: leaf_w,
@@ -281,6 +357,7 @@ impl Paginator<'_> {
             } else {
                 taffy::Display::Flex
             },
+            box_sizing: to_taffy_box_sizing(b.style.box_sizing()),
             aspect_ratio: sanitize_taffy_aspect(b.style.aspect_ratio()),
             size: Size {
                 width: Dimension::length(container_w),
@@ -306,12 +383,12 @@ impl Paginator<'_> {
                 FlexWrapStyle::Wrap => FlexWrap::Wrap,
                 FlexWrapStyle::WrapReverse => FlexWrap::WrapReverse,
             },
-            align_items: match b.style.align_items {
-                AlignItemsStyle::Stretch => AlignItems::STRETCH,
-                AlignItemsStyle::Start => AlignItems::START,
-                AlignItemsStyle::End => AlignItems::END,
-                AlignItemsStyle::Center => AlignItems::CENTER,
-            },
+            align_items: to_taffy_align_items(b.style.align_items),
+            justify_items: b
+                .style
+                .justify_items()
+                .map(to_taffy_align_items)
+                .unwrap_or_default(),
             justify_content: match b.style.justify_content {
                 JustifyContentStyle::Start => JustifyContent::START,
                 JustifyContentStyle::End => JustifyContent::END,
@@ -331,6 +408,14 @@ impl Paginator<'_> {
                 .unwrap_or("repeat(2, 1fr)");
             root_style.grid_template_columns =
                 parse_grid_template_columns(spec, b.style.font_size_pt, root_fs, container_w);
+            if let Some(row_spec) = b.style.grid_template_rows() {
+                root_style.grid_template_rows = parse_grid_template_columns(
+                    row_spec,
+                    b.style.font_size_pt,
+                    root_fs,
+                    eff_h.unwrap_or(container_w),
+                );
+            }
         }
 
         let taffy_children: Vec<taffy::NodeId> = child_nodes.iter().map(|(n, _)| *n).collect();
@@ -453,6 +538,16 @@ impl Paginator<'_> {
                 } else {
                     [b.style.border_radius_pt; 4]
                 };
+                let bg_spec = b
+                    .style
+                    .background_image
+                    .as_deref()
+                    .map(|image| BgImageSpec {
+                        image,
+                        size: b.style.background_size(),
+                        position: b.style.background_position(),
+                        repeat: b.style.background_repeat(),
+                    });
                 for item in super::types::make_box_chrome_items_with_bg(
                     RectPt {
                         x: origin_x,
@@ -462,9 +557,7 @@ impl Paginator<'_> {
                     },
                     radii,
                     bg,
-                    b.style.background_image.as_deref(),
-                    b.style.background_size(),
-                    b.style.background_position(),
+                    bg_spec,
                     stroke,
                     b.style.border_style,
                 ) {
@@ -645,13 +738,21 @@ impl Paginator<'_> {
                 } else {
                     [b.style.border_radius_pt; 4]
                 };
+                let bg_spec = b
+                    .style
+                    .background_image
+                    .as_deref()
+                    .map(|image| BgImageSpec {
+                        image,
+                        size: b.style.background_size(),
+                        position: b.style.background_position(),
+                        repeat: b.style.background_repeat(),
+                    });
                 for item in super::types::make_box_chrome_items_with_bg(
                     rect,
                     radii,
                     fill,
-                    b.style.background_image.as_deref(),
-                    b.style.background_size(),
-                    b.style.background_position(),
+                    bg_spec,
                     stroke,
                     b.style.border_style,
                 ) {

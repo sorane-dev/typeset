@@ -21,9 +21,9 @@ use inline_collect::InlineStyleCtx;
 use super::{
     MAX_PAGES, Paginator,
     types::{
-        ActiveContainerAxis, ContainerChromeSpec, DrawItem, PreparedFootnote, RectPt, SemanticTag,
-        TaggedDrawItem, collect_plain_text, make_box_chrome_items_with_bg, make_rect_item,
-        push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
+        ActiveContainerAxis, BgImageSpec, ContainerChromeSpec, DrawItem, PreparedFootnote, RectPt,
+        SemanticTag, TaggedDrawItem, collect_plain_text, make_box_chrome_items_with_bg,
+        make_rect_item, push_decorated_run, push_styled_line, resolve_horizontal_box_bounds,
         resolve_line_height_mult,
     },
 };
@@ -400,9 +400,15 @@ impl Paginator<'_> {
                 },
                 radii,
                 bg_fill,
-                b.style.background_image.as_deref(),
-                b.style.background_size(),
-                b.style.background_position(),
+                b.style
+                    .background_image
+                    .as_deref()
+                    .map(|image| BgImageSpec {
+                        image,
+                        size: b.style.background_size(),
+                        position: b.style.background_position(),
+                        repeat: b.style.background_repeat(),
+                    }),
                 None,
                 b.style.border_style,
             ) {
@@ -1446,6 +1452,7 @@ impl Paginator<'_> {
                 background_image: b.style.background_image.clone(),
                 background_size: b.style.background_size().map(str::to_owned),
                 background_position: b.style.background_position().map(str::to_owned),
+                background_repeat: b.style.background_repeat().map(str::to_owned),
                 box_shadow: b.style.box_shadow().map(str::to_owned),
                 stroke: Some((stroke_color, stroke_w)),
                 border_style: b.style.border_style,
@@ -1603,6 +1610,7 @@ impl Paginator<'_> {
                     background_image: b.style.background_image.clone(),
                     background_size: b.style.background_size().map(str::to_owned),
                     background_position: b.style.background_position().map(str::to_owned),
+                    background_repeat: b.style.background_repeat().map(str::to_owned),
                     box_shadow: b.style.box_shadow().map(str::to_owned),
                     stroke: outer_stroke,
                     border_style: b.style.border_style,
@@ -1740,6 +1748,7 @@ impl Paginator<'_> {
                     background_image: b.style.background_image.clone(),
                     background_size: b.style.background_size().map(str::to_owned),
                     background_position: b.style.background_position().map(str::to_owned),
+                    background_repeat: b.style.background_repeat().map(str::to_owned),
                     box_shadow: b.style.box_shadow().map(str::to_owned),
                     stroke,
                     border_style: b.style.border_style,

@@ -39,9 +39,9 @@ use crate::{
 pub use impose::{BindingSide, ImpositionMode, ImpositionOptions, impose_fragment_tree};
 use taffy_bridge::can_delegate_to_taffy;
 use types::{
-    ActiveContainerAxis, ActiveContainerFrame, ActiveInlineFloat, AnchorText, ContainerChromeSpec,
-    CounterState, PreparedFootnote, PreparedPageFloat, RunningElementData, RunningEntry,
-    SavedColumnState, SvgFontDb, apply_opacity_to_draw_items, contains_replaced,
+    ActiveContainerAxis, ActiveContainerFrame, ActiveInlineFloat, AnchorText, BgImageSpec,
+    ContainerChromeSpec, CounterState, PreparedFootnote, PreparedPageFloat, RunningElementData,
+    RunningEntry, SavedColumnState, SvgFontDb, apply_opacity_to_draw_items, contains_replaced,
     emit_box_drop_shadows, emit_box_inset_shadows, make_box_chrome_items,
     make_box_chrome_items_with_bg, parse_column_rule, parse_css_transform_matrix,
     push_decorated_run, resolve_horizontal_box_bounds, resolve_target_id, shift_draw_items_xy,
