@@ -1480,6 +1480,7 @@ fn webpub_and_wasm_options_wire_prepress_imposition_and_preflight() {
             },
         ],
         resources: Vec::new(),
+        prepress: None,
     };
     let chapters = vec![
         (

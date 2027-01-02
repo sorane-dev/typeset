@@ -371,7 +371,10 @@ impl<'a> SerializeCtx<'a> {
         // Track whether we are inside a footnotes section for EPUB popup footnote semantics.
         let prev_in_footnotes = self.in_footnotes;
         let is_footnotes_container = el.namespace == NamespaceKind::Html
-            && (el.has_class("footnotes") || el.has_class("footnote-definition"));
+            && (el.has_class("footnotes")
+                || el.has_class("footnote-definition")
+                || el.has_class("sorane-endnotes")
+                || el.attr("role").map(str::trim) == Some("doc-endnotes"));
         if is_footnotes_container {
             self.in_footnotes = true;
         }
@@ -539,8 +542,8 @@ impl<'a> SerializeCtx<'a> {
             out.push('"');
         }
 
-        // Inject EPUB 3 semantic attributes (`epub:type` + DPUB-ARIA `role`) for footnotes
-        // so Apple Books, Kobo, and Thorium render interactive popup footnotes.
+        // Inject EPUB 3 semantic attributes (`epub:type` + DPUB-ARIA `role`) for footnotes,
+        // matter divisions, epigraphs, bibliographies, and table of contents.
         if el.namespace == NamespaceKind::Html && !has_epub_type {
             if el.tag == "a" && is_footnote_ref_anchor(el) {
                 out.push_str(" epub:type=\"noteref\"");
@@ -554,6 +557,35 @@ impl<'a> SerializeCtx<'a> {
                 if !has_role {
                     out.push_str(" role=\"doc-footnote\"");
                 }
+            } else if el.tag == "section"
+                && let Some(matter) = el
+                    .attr("data-matter")
+                    .map(|m| m.trim().to_ascii_lowercase())
+            {
+                let epub_matter = match matter.as_str() {
+                    "front" => Some("frontmatter"),
+                    "main" => Some("bodymatter"),
+                    "appendix" => Some("appendix"),
+                    "back" => Some("backmatter"),
+                    _ => None,
+                };
+                if let Some(val) = epub_matter {
+                    out.push_str(" epub:type=\"");
+                    out.push_str(val);
+                    out.push('"');
+                }
+            } else if el.tag == "section"
+                && (el.has_class("sorane-bibliography")
+                    || el.attr("role").map(str::trim) == Some("doc-bibliography"))
+            {
+                out.push_str(" epub:type=\"bibliography\"");
+            } else if el.tag == "figure" && el.has_class("sorane-epigraph") {
+                out.push_str(" epub:type=\"epigraph\"");
+            } else if el.tag == "nav"
+                && (el.has_class("table-of-contents")
+                    || el.attr("role").map(str::trim) == Some("doc-toc"))
+            {
+                out.push_str(" epub:type=\"toc\"");
             }
         }
 
@@ -713,24 +745,39 @@ fn is_safe_svg_epub_uri(raw: &str) -> bool {
 }
 
 fn is_footnote_ref_anchor(el: &ElementData) -> bool {
-    if el.has_class("footnote-ref") || el.has_class("noteref") {
+    if el.has_class("footnote-ref")
+        || el.has_class("noteref")
+        || el.attr("role").map(str::trim) == Some("doc-noteref")
+    {
         return true;
     }
     el.attr("href").is_some_and(|h| {
         let h = h.trim();
-        h.starts_with("#fn-") || h.starts_with("#fn:") || h.starts_with("#fnref")
+        h.starts_with("#fn-")
+            || h.starts_with("#fn:")
+            || h.starts_with("#fnref")
+            || h.starts_with("#sorane-fn-")
+            || h.starts_with("#sorane-en-")
     })
 }
 
 fn is_footnote_item(el: &ElementData, in_footnotes: bool) -> bool {
-    if el.has_class("footnote") || el.has_class("sidenote") {
-        return matches!(el.tag.as_str(), "aside" | "li" | "div" | "span");
+    let role = el.attr("role").map(str::trim);
+    if el.has_class("footnote")
+        || el.has_class("sidenote")
+        || el.has_class("sorane-sidenote")
+        || el.has_class("endnote-definition")
+        || matches!(role, Some("doc-footnote" | "doc-endnote"))
+    {
+        return matches!(el.tag.as_str(), "aside" | "li" | "div" | "span" | "p");
     }
-    if in_footnotes && el.tag == "li" {
-        return el
-            .id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("fn") || id.starts_with("note"));
+    if in_footnotes && matches!(el.tag.as_str(), "li" | "div" | "p") {
+        return el.id.as_deref().is_some_and(|id| {
+            id.starts_with("fn")
+                || id.starts_with("note")
+                || id.starts_with("sorane-fn-")
+                || id.starts_with("sorane-en-")
+        });
     }
     false
 }

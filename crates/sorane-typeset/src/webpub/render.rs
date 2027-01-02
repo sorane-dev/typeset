@@ -87,6 +87,10 @@ pub fn render_webpub_chapters_to_pdf_with_prepress(
     let tree = paginate_document(&doc, &effective_fonts)?;
 
     let mut effective_opts = pdf_options.clone();
+    let mut effective_prepress = prepress.clone();
+    if let Some(ref manifest_prepress) = manifest.prepress {
+        manifest_prepress.apply_defaults(&mut effective_prepress, &mut effective_opts);
+    }
     if effective_opts.title.is_none() {
         effective_opts.title = manifest.name.clone();
     }
@@ -101,7 +105,7 @@ pub fn render_webpub_chapters_to_pdf_with_prepress(
         &effective_fonts,
         &effective_opts,
         &effective_meta,
-        prepress,
+        &effective_prepress,
     )?;
     Ok((tree, pdf_bytes))
 }

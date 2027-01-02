@@ -149,6 +149,111 @@ ruby rt {
   font-size: 0.55em;
 }
 
+ruby rtc {
+  font-size: 0.55em;
+}
+
+.sorane-nobr {
+  white-space: nowrap;
+}
+
+.sorane-horizontal {
+  writing-mode: horizontal-tb;
+  -epub-writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+}
+
+.sorane-smallcaps {
+  font-variant-caps: small-caps;
+}
+
+.sorane-dropcap {
+  float: left;
+  font-size: 2.6em;
+  line-height: 0.9;
+  padding-inline-end: 0.12em;
+}
+
+.sorane-equation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1em;
+  margin-block: 0.8em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-equation-body {
+  flex: 1 1 auto;
+  text-align: center;
+}
+
+.sorane-equation-number {
+  flex: 0 0 auto;
+}
+
+.sorane-theorem {
+  margin-block: 0.9em;
+  padding: 0.65em 0.9em;
+  border-inline-start: 3px solid #7c3aed;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-theorem-header {
+  font-weight: bold;
+  margin-block-end: 0.35em;
+}
+
+.sorane-theorem-badge {
+  font-weight: bold;
+  margin-inline-end: 0.4em;
+}
+
+.sorane-proof {
+  margin-block: 0.75em;
+  padding-inline-start: 0.8em;
+  border-inline-start: 2px solid #999;
+}
+
+.sorane-proof-header {
+  font-style: italic;
+  font-weight: bold;
+}
+
+.sorane-qed {
+  float: right;
+}
+
+.sorane-epigraph {
+  margin-block: 1em;
+  margin-inline-start: auto;
+  max-inline-size: 70%;
+  text-align: end;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-epigraph blockquote {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-style: italic;
+}
+
+.sorane-epigraph figcaption {
+  margin-block-start: 0.3em;
+  font-size: 0.9em;
+}
+
+table > caption {
+  caption-side: top;
+  text-align: start;
+  font-weight: bold;
+  margin-block-end: 0.35em;
+}
+
 .footnotes, section[epub|type~="footnotes"] {
   margin-top: 2em;
   padding-top: 0.8em;
@@ -175,6 +280,85 @@ nav#toc ol ol {
   margin: 0;
   padding: 0;
   text-align: center;
+}
+
+/* Canonical soraneMark v2 callout containers */
+aside.callout, details.callout {
+  margin: 1em 0;
+  padding: 0.65em 0.9em;
+  border-inline-start: 4px solid #2563eb;
+  background-color: #f2f6fd;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.callout-title, .callout > summary {
+  font-weight: 700;
+  margin-block-end: 0.35em;
+}
+
+.callout-note {
+  border-inline-start-color: #2563eb;
+  background-color: #f2f6fd;
+}
+
+.callout-tip {
+  border-inline-start-color: #16a34a;
+  background-color: #f0fdf4;
+}
+
+.callout-important {
+  border-inline-start-color: #7c3aed;
+  background-color: #f5f3ff;
+}
+
+.callout-warning {
+  border-inline-start-color: #d97706;
+  background-color: #fffbeb;
+}
+
+.callout-caution {
+  border-inline-start-color: #dc2626;
+  background-color: #fef2f2;
+}
+
+/* CJK inline helpers in horizontal EPUB */
+.sorane-emphasis {
+  -webkit-text-emphasis: filled dot;
+  text-emphasis: filled dot;
+}
+
+.sorane-tcy {
+  text-combine-upright: all;
+}
+
+.sorane-warichu {
+  font-size: 0.72em;
+}
+
+/* Sidenotes, bibliographies, and endnotes */
+.sorane-sidenote {
+  font-size: 0.88em;
+  color: #475569;
+  background-color: #f4f6f8;
+  border-inline-start: 2px solid #94a3b8;
+  padding: 0.15em 0.5em;
+  margin-inline: 0.35em;
+}
+
+aside.sorane-sidenote {
+  display: block;
+  margin: 0.8em 0;
+  padding: 0.5em 0.75em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-bibliography, .sorane-endnotes {
+  margin-block-start: 1.8em;
+  padding-block-start: 0.8em;
+  border-block-start: 1px solid #d0d7de;
+  font-size: 0.9em;
 }
 "#;
 
@@ -280,6 +464,111 @@ ruby rt {
   font-size: 0.5em;
 }
 
+ruby rtc {
+  font-size: 0.5em;
+}
+
+.sorane-nobr {
+  white-space: nowrap;
+}
+
+.sorane-horizontal {
+  writing-mode: horizontal-tb;
+  -epub-writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+}
+
+.sorane-smallcaps {
+  font-variant-caps: small-caps;
+}
+
+.sorane-dropcap {
+  float: left;
+  font-size: 2.6em;
+  line-height: 0.9;
+  padding-inline-end: 0.12em;
+}
+
+.sorane-equation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1em;
+  margin-block: 0.8em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-equation-body {
+  flex: 1 1 auto;
+  text-align: center;
+}
+
+.sorane-equation-number {
+  flex: 0 0 auto;
+}
+
+.sorane-theorem {
+  margin-block: 0.9em;
+  padding: 0.65em 0.9em;
+  border-inline-start: 3px solid #7c3aed;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-theorem-header {
+  font-weight: bold;
+  margin-block-end: 0.35em;
+}
+
+.sorane-theorem-badge {
+  font-weight: bold;
+  margin-inline-end: 0.4em;
+}
+
+.sorane-proof {
+  margin-block: 0.75em;
+  padding-inline-start: 0.8em;
+  border-inline-start: 2px solid #999;
+}
+
+.sorane-proof-header {
+  font-style: italic;
+  font-weight: bold;
+}
+
+.sorane-qed {
+  float: right;
+}
+
+.sorane-epigraph {
+  margin-block: 1em;
+  margin-inline-start: auto;
+  max-inline-size: 70%;
+  text-align: end;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-epigraph blockquote {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-style: italic;
+}
+
+.sorane-epigraph figcaption {
+  margin-block-start: 0.3em;
+  font-size: 0.9em;
+}
+
+table > caption {
+  caption-side: top;
+  text-align: start;
+  font-weight: bold;
+  margin-block-end: 0.35em;
+}
+
 blockquote {
   margin-block: 1em;
   margin-inline: 1.5em 0.5em;
@@ -378,6 +667,72 @@ nav#toc ol ol {
   margin: 0;
   padding: 0;
   text-align: center;
+}
+
+/* Canonical soraneMark v2 callout containers */
+aside.callout, details.callout {
+  margin-block: 1em;
+  padding: 0.65em 0.9em;
+  border-inline-start: 4px solid #2563eb;
+  background-color: #f2f6fd;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.callout-title, .callout > summary {
+  font-weight: 700;
+  margin-block-end: 0.35em;
+  text-indent: 0;
+}
+
+.callout-note {
+  border-inline-start-color: #2563eb;
+  background-color: #f2f6fd;
+}
+
+.callout-tip {
+  border-inline-start-color: #16a34a;
+  background-color: #f0fdf4;
+}
+
+.callout-important {
+  border-inline-start-color: #7c3aed;
+  background-color: #f5f3ff;
+}
+
+.callout-warning {
+  border-inline-start-color: #d97706;
+  background-color: #fffbeb;
+}
+
+.callout-caution {
+  border-inline-start-color: #dc2626;
+  background-color: #fef2f2;
+}
+
+/* Sidenotes, bibliographies, and endnotes */
+.sorane-sidenote {
+  font-size: 0.88em;
+  color: #475569;
+  background-color: #f4f6f8;
+  border-inline-start: 2px solid #94a3b8;
+  padding: 0.15em 0.5em;
+  margin-inline: 0.35em;
+}
+
+aside.sorane-sidenote {
+  display: block;
+  margin-block: 0.8em;
+  padding: 0.5em 0.75em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-bibliography, .sorane-endnotes {
+  margin-block-start: 1.8em;
+  padding-block-start: 0.8em;
+  border-block-start: 1px solid #ccc;
+  font-size: 0.9em;
 }
 "#;
 

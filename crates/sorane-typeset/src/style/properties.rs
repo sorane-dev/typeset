@@ -1618,6 +1618,8 @@ fn apply_paged_and_layout_property(
                 if !stream.is_empty() {
                     style.footnote_stream = Some(stream.to_owned());
                 }
+            } else if lower.starts_with("snap-block(") {
+                style.float = FloatValue::SnapBlock;
             } else {
                 style.float = match lower.as_str() {
                     "left" => FloatValue::Left,
@@ -1630,6 +1632,7 @@ fn apply_paged_and_layout_property(
                     "block-end" => FloatValue::BlockEnd,
                     "inline-start" => FloatValue::InlineStart,
                     "inline-end" => FloatValue::InlineEnd,
+                    "snap-block" => FloatValue::SnapBlock,
                     _ => FloatValue::None,
                 };
             }

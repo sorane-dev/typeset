@@ -82,6 +82,28 @@ impl<'a> Paginator<'a> {
         );
         let mut items = std::mem::replace(&mut self.current.items, saved_items);
         self.current.has_content = saved_has_content;
+        let mut float_w = float_w;
+        if explicit_w.is_none() {
+            let mut max_x = 0.0_f32;
+            for ti in &items {
+                let x_end = match &ti.item {
+                    DrawItem::TextRun { x, advance_pt, .. } => *x + *advance_pt,
+                    DrawItem::Rect { rect, .. }
+                    | DrawItem::RoundedRect { rect, .. }
+                    | DrawItem::Svg { rect, .. }
+                    | DrawItem::RasterImage { rect, .. } => rect.x + rect.w,
+                    DrawItem::Line { x1, x2, .. } => x1.max(*x2),
+                    _ => 0.0,
+                };
+                if x_end > max_x {
+                    max_x = x_end;
+                }
+            }
+            let content_w = max_x + pad_h;
+            if max_x > 0.0 && content_w + 1.0 < float_w && content_w < default_w - 8.0 {
+                float_w = content_w.clamp(fs.max(10.0), float_w);
+            }
+        }
         let height_pt = (cur_y + pad_bot).max(12.0);
         if fill.is_some() || b.style.background_image.is_some() || stroke.is_some() {
             let radii = if b.style.border_radii_pt.iter().any(|&r| r > 0.0) {

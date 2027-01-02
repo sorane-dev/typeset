@@ -2193,3 +2193,28 @@ pub(super) fn compute_cover_or_contain_rect(
         h: draw_h,
     }
 }
+
+/// Default `(accent_bar, background)` colors for canonical v2 callout tone classes when
+/// author CSS does not specify explicit `border-inline-start-color` / `background-color`.
+pub(in crate::layout) fn default_callout_chrome_colors(
+    dom: &crate::dom::Dom,
+    node: Option<crate::dom::NodeId>,
+) -> Option<(PaintColor, PaintColor)> {
+    let id = node?;
+    if dom.has_class(id, "callout-caution") {
+        Some((PaintColor::rgb(220, 38, 38), PaintColor::rgb(254, 242, 242)))
+    } else if dom.has_class(id, "callout-warning") {
+        Some((PaintColor::rgb(217, 119, 6), PaintColor::rgb(255, 251, 235)))
+    } else if dom.has_class(id, "callout-important") {
+        Some((
+            PaintColor::rgb(124, 58, 237),
+            PaintColor::rgb(245, 243, 255),
+        ))
+    } else if dom.has_class(id, "callout-tip") {
+        Some((PaintColor::rgb(22, 163, 74), PaintColor::rgb(240, 253, 244)))
+    } else if dom.has_class(id, "callout-note") {
+        Some((PaintColor::rgb(37, 99, 235), PaintColor::rgb(242, 246, 253)))
+    } else {
+        None
+    }
+}

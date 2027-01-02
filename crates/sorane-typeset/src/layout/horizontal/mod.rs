@@ -590,11 +590,29 @@ impl Paginator<'_> {
             return;
         }
 
+        let first_letter_style = self.tree.first_letter_styles.get(&b.id).cloned();
+        let leading_dropcap_child = if first_letter_style.is_none() {
+            self.find_leading_dropcap_child(b)
+        } else {
+            None
+        };
+
         let mut spans = Vec::new();
-        self.collect_inline_spans(b.id, &mut spans, bold, false, None, false);
-        if spans.iter().all(|s| {
-            s.text.trim().is_empty() && s.leader_pattern.is_none() && s.inline_math.is_none()
-        }) {
+        if let Some((dc_id, _, _)) = &leading_dropcap_child {
+            for &cid in &b.children {
+                if cid == *dc_id {
+                    continue;
+                }
+                self.collect_inline_spans(cid, &mut spans, bold, false, None, false);
+            }
+        } else {
+            self.collect_inline_spans(b.id, &mut spans, bold, false, None, false);
+        }
+        if leading_dropcap_child.is_none()
+            && spans.iter().all(|s| {
+                s.text.trim().is_empty() && s.leader_pattern.is_none() && s.inline_math.is_none()
+            })
+        {
             self.emit_nested_visual_replaced(b.id, indent_pt);
             return;
         }
@@ -647,7 +665,24 @@ impl Paginator<'_> {
             .max(0.0);
 
         let first_line_style = self.tree.first_line_styles.get(&b.id).cloned();
-        let first_letter_style = self.tree.first_letter_styles.get(&b.id).cloned();
+
+        if let Some((_, dc_text, dc_style)) = leading_dropcap_child {
+            let fl_fs = dc_style.font_size_pt.clamp(6.0, 96.0);
+            let fl_text = crate::style::apply_text_transform(&dc_text, dc_style.text_transform());
+            let base_paint = b
+                .style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or_else(|| PaintColor::rgb(26, 26, 26));
+            let fl_paint = dc_style
+                .color
+                .as_deref()
+                .and_then(parse_css_paint_color)
+                .unwrap_or(base_paint);
+            let fl_span = self.build_dropcap_span(fl_text, &dc_style, fl_fs, false, fl_paint, None);
+            self.place_dropcap_span(&fl_span, &dc_style, fl_fs, max_w, eff_indent, &mut mt, &tag);
+        }
 
         if let Some(ref fl_style) = first_letter_style
             && let Some((span_idx, start_b, end_b)) = find_first_letter_span(&spans)
@@ -661,25 +696,14 @@ impl Paginator<'_> {
                 .as_deref()
                 .and_then(parse_css_paint_color)
                 .unwrap_or_else(|| spans[span_idx].effective_paint());
-            let fl_bold = fl_style.font_weight >= 600;
-            let fl_italic = matches!(fl_style.font_style.as_str(), "italic" | "oblique");
-            let mut fl_span =
-                InlineSpan::plain_paint(fl_text, fl_fs, fl_bold, spans[span_idx].mono, fl_paint);
-            fl_span.font_weight = fl_style.font_weight;
-            fl_span.italic = fl_italic;
-            fl_span.font_family = fl_style
-                .font_family
-                .clone()
-                .or_else(|| spans[span_idx].font_family.clone());
-            fl_span.font_features = fl_style.resolved_font_features();
-            fl_span.font_variations = fl_style.font_variation_settings.clone();
-            fl_span.letter_spacing_pt = fl_style.letter_spacing_pt;
-            fl_span.inline_bg = fl_style
-                .background_color
-                .as_deref()
-                .and_then(parse_css_paint_color);
-            fl_span.overprint = fl_style.overprint();
-            fl_span.processing_step = fl_style.processing_step();
+            let fl_span = self.build_dropcap_span(
+                fl_text,
+                fl_style,
+                fl_fs,
+                spans[span_idx].mono,
+                fl_paint,
+                spans[span_idx].font_family.as_deref(),
+            );
 
             let trailing = spans[span_idx].text[end_b..].to_owned();
             let is_drop_cap = matches!(
@@ -691,108 +715,9 @@ impl Paginator<'_> {
                 if spans[span_idx].text.is_empty() {
                     spans.remove(span_idx);
                 }
-                let cap_lines = crate::inline::layout_inline_spans_with_policy_session(
-                    std::slice::from_ref(&fl_span),
-                    max_w,
-                    InlineLayoutOptions {
-                        align: TextAlign::Left,
-                        align_last: crate::style::TextAlignLast::Auto,
-                        line_height_override: Some(1.0),
-                        first_line_indent_pt: 0.0,
-                    },
-                    HorizontalTextPolicy::from(fl_style),
-                    &mut self.shaping.borrow_mut(),
+                self.place_dropcap_span(
+                    &fl_span, fl_style, fl_fs, max_w, eff_indent, &mut mt, &tag,
                 );
-                if let Some(cap_line) = cap_lines.first() {
-                    let pad_t = fl_style
-                        .padding
-                        .block_start
-                        .to_pt(fl_fs, 12.0, None)
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    let pad_b = fl_style
-                        .padding
-                        .block_end
-                        .to_pt(fl_fs, 12.0, None)
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    let pad_l = fl_style
-                        .padding
-                        .inline_start
-                        .to_pt(fl_fs, 12.0, None)
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    let pad_r = fl_style
-                        .padding
-                        .inline_end
-                        .to_pt(fl_fs, 12.0, None)
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    let mr = fl_style
-                        .margin
-                        .inline_end
-                        .to_pt(fl_fs, 12.0, None)
-                        .unwrap_or(4.0)
-                        .max(0.0);
-                    let mb_cap = fl_style
-                        .margin
-                        .block_end
-                        .to_pt(fl_fs, 12.0, None)
-                        .unwrap_or(2.0)
-                        .max(0.0);
-                    let cap_w = cap_line.inline_size_pt + pad_l + pad_r;
-                    let cap_h = (cap_line.ascent_pt + cap_line.descent_pt).max(fl_fs * 0.95)
-                        + pad_t
-                        + pad_b;
-                    if mt > 0.0 && self.current.has_content {
-                        self.current.cursor_y += mt;
-                    }
-                    mt = 0.0;
-                    if cap_h > self.current.remaining_h() && self.current.has_content {
-                        self.advance_column_or_page();
-                    }
-                    let cap_x = self.current.content_x() + eff_indent;
-                    let cap_y = self.current.cursor_y;
-                    if let Some(ref bg) = fl_span.inline_bg {
-                        self.current.items.push(TaggedDrawItem {
-                            tag: SemanticTag::Artifact,
-                            item: make_rect_item(
-                                RectPt {
-                                    x: cap_x,
-                                    y: cap_y,
-                                    w: cap_w,
-                                    h: cap_h,
-                                },
-                                fl_style.border_radius_pt,
-                                Some(bg.clone()),
-                                None,
-                            ),
-                        });
-                    }
-                    let mut cap_no_bg = cap_line.clone();
-                    for r in &mut cap_no_bg.runs {
-                        r.inline_bg = None;
-                    }
-                    let cap_baseline_y = cap_y + pad_t + cap_line.ascent_pt;
-                    for run in &cap_no_bg.runs {
-                        push_decorated_run(
-                            &mut self.current.items,
-                            run,
-                            cap_x + pad_l,
-                            cap_baseline_y,
-                            &tag,
-                        );
-                    }
-                    self.current.has_content = true;
-                    self.current
-                        .inline_floats
-                        .push(super::types::ActiveInlineFloat {
-                            top_y: cap_y,
-                            bottom_y: cap_y + cap_h + mb_cap,
-                            width_pt: cap_w + mr,
-                            is_right: false,
-                        });
-                }
             } else {
                 spans[span_idx].text = trailing;
                 if spans[span_idx].text.is_empty() {
@@ -1555,13 +1480,20 @@ impl Paginator<'_> {
         let box_right_offset = (self.current.content_w() - box_left_offset - box_w).max(0.0);
         let inner_indent = box_left_offset + eff_pad_left;
 
+        let callout_defaults = if is_quote {
+            None
+        } else {
+            super::types::default_callout_chrome_colors(&self.doc.dom, b.dom_node)
+        };
         let bar_color = b
             .style
             .border_inline_start_color
             .as_deref()
             .and_then(parse_css_paint_color)
             .unwrap_or_else(|| {
-                if is_quote {
+                if let Some((accent, _)) = callout_defaults.as_ref() {
+                    accent.clone()
+                } else if is_quote {
                     PaintColor::rgb(160, 170, 185)
                 } else {
                     PaintColor::rgb(66, 133, 244)
@@ -1578,7 +1510,9 @@ impl Paginator<'_> {
             .as_deref()
             .and_then(parse_css_paint_color)
             .unwrap_or_else(|| {
-                if is_quote {
+                if let Some((_, bg)) = callout_defaults.as_ref() {
+                    bg.clone()
+                } else if is_quote {
                     PaintColor::rgb(250, 250, 252)
                 } else {
                     PaintColor::rgb(242, 246, 253)
@@ -2096,6 +2030,199 @@ impl Paginator<'_> {
         let fs = style.font_size_pt.clamp(6.0, 48.0);
         let lh = resolve_line_height_mult(style.line_height.as_deref(), fs, 1.5);
         (fs * lh).max(12.0)
+    }
+
+    /// Detect a leading left-floated plain-text inline/inline-block child (such as
+    /// `<span class="sorane-dropcap">本</span>`) so paragraphs can wrap around it.
+    fn find_leading_dropcap_child(
+        &self,
+        b: &LayoutBox,
+    ) -> Option<(crate::box_tree::BoxId, String, crate::style::ComputedStyle)> {
+        fn has_complex_descendant(
+            tree: &crate::box_tree::LogicalBoxTree,
+            id: crate::box_tree::BoxId,
+        ) -> bool {
+            let bx = tree.get(id);
+            if bx.kind.is_block_level()
+                || matches!(
+                    bx.kind,
+                    BoxKind::Replaced(_) | BoxKind::Footnote | BoxKind::Sidenote | BoxKind::Ruby
+                )
+            {
+                return true;
+            }
+            bx.children
+                .iter()
+                .any(|&cid| has_complex_descendant(tree, cid))
+        }
+
+        for &cid in &b.children {
+            let child = self.tree.get(cid);
+            if let BoxKind::Text(t) = &child.kind {
+                if t.chars().all(char::is_whitespace) {
+                    continue;
+                }
+                return None;
+            }
+            if matches!(child.kind, BoxKind::Inline | BoxKind::InlineBlock)
+                && matches!(
+                    child.style.float,
+                    crate::style::FloatValue::Left | crate::style::FloatValue::InlineStart
+                )
+                && !has_complex_descendant(self.tree, cid)
+            {
+                let text = collect_plain_text(self.tree, cid);
+                if !text.trim().is_empty() {
+                    return Some((cid, text, child.style.clone()));
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    fn build_dropcap_span(
+        &self,
+        fl_text: String,
+        fl_style: &crate::style::ComputedStyle,
+        fl_fs: f32,
+        fallback_mono: bool,
+        fl_paint: PaintColor,
+        fallback_family: Option<&str>,
+    ) -> InlineSpan {
+        let fl_bold = fl_style.font_weight >= 600;
+        let fl_italic = matches!(fl_style.font_style.as_str(), "italic" | "oblique");
+        let mut fl_span = InlineSpan::plain_paint(fl_text, fl_fs, fl_bold, fallback_mono, fl_paint);
+        fl_span.font_weight = fl_style.font_weight;
+        fl_span.italic = fl_italic;
+        fl_span.font_family = fl_style
+            .font_family
+            .clone()
+            .or_else(|| fallback_family.map(str::to_owned));
+        fl_span.font_features = fl_style.resolved_font_features();
+        fl_span.font_variations = fl_style.font_variation_settings.clone();
+        fl_span.letter_spacing_pt = fl_style.letter_spacing_pt;
+        fl_span.inline_bg = fl_style
+            .background_color
+            .as_deref()
+            .and_then(parse_css_paint_color);
+        fl_span.overprint = fl_style.overprint();
+        fl_span.processing_step = fl_style.processing_step();
+        fl_span
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_dropcap_span(
+        &mut self,
+        fl_span: &InlineSpan,
+        fl_style: &crate::style::ComputedStyle,
+        fl_fs: f32,
+        max_w: f32,
+        eff_indent: f32,
+        mt: &mut f32,
+        tag: &SemanticTag,
+    ) {
+        let cap_lines = crate::inline::layout_inline_spans_with_policy_session(
+            std::slice::from_ref(fl_span),
+            max_w,
+            InlineLayoutOptions {
+                align: TextAlign::Left,
+                align_last: crate::style::TextAlignLast::Auto,
+                line_height_override: Some(1.0),
+                first_line_indent_pt: 0.0,
+            },
+            HorizontalTextPolicy::from(fl_style),
+            &mut self.shaping.borrow_mut(),
+        );
+        if let Some(cap_line) = cap_lines.first() {
+            let pad_t = fl_style
+                .padding
+                .block_start
+                .to_pt(fl_fs, 12.0, None)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let pad_b = fl_style
+                .padding
+                .block_end
+                .to_pt(fl_fs, 12.0, None)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let pad_l = fl_style
+                .padding
+                .inline_start
+                .to_pt(fl_fs, 12.0, None)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let pad_r = fl_style
+                .padding
+                .inline_end
+                .to_pt(fl_fs, 12.0, None)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let mr = fl_style
+                .margin
+                .inline_end
+                .to_pt(fl_fs, 12.0, None)
+                .unwrap_or(4.0)
+                .max(0.0);
+            let mb_cap = fl_style
+                .margin
+                .block_end
+                .to_pt(fl_fs, 12.0, None)
+                .unwrap_or(2.0)
+                .max(0.0);
+            let cap_w = cap_line.inline_size_pt + pad_l + pad_r;
+            let cap_h =
+                (cap_line.ascent_pt + cap_line.descent_pt).max(fl_fs * 0.95) + pad_t + pad_b;
+            if *mt > 0.0 && self.current.has_content {
+                self.current.cursor_y += *mt;
+            }
+            *mt = 0.0;
+            if cap_h > self.current.remaining_h() && self.current.has_content {
+                self.advance_column_or_page();
+            }
+            let cap_x = self.current.content_x() + eff_indent;
+            let cap_y = self.current.cursor_y;
+            if let Some(ref bg) = fl_span.inline_bg {
+                self.current.items.push(TaggedDrawItem {
+                    tag: SemanticTag::Artifact,
+                    item: make_rect_item(
+                        RectPt {
+                            x: cap_x,
+                            y: cap_y,
+                            w: cap_w,
+                            h: cap_h,
+                        },
+                        fl_style.border_radius_pt,
+                        Some(bg.clone()),
+                        None,
+                    ),
+                });
+            }
+            let mut cap_no_bg = cap_line.clone();
+            for r in &mut cap_no_bg.runs {
+                r.inline_bg = None;
+            }
+            let cap_baseline_y = cap_y + pad_t + cap_line.ascent_pt;
+            for run in &cap_no_bg.runs {
+                push_decorated_run(
+                    &mut self.current.items,
+                    run,
+                    cap_x + pad_l,
+                    cap_baseline_y,
+                    tag,
+                );
+            }
+            self.current.has_content = true;
+            self.current
+                .inline_floats
+                .push(super::types::ActiveInlineFloat {
+                    top_y: cap_y,
+                    bottom_y: cap_y + cap_h + mb_cap,
+                    width_pt: cap_w + mr,
+                    is_right: false,
+                });
+        }
     }
 }
 

@@ -175,6 +175,7 @@ fn webpub_href_rewriting_escapes_decoded_quotes_and_skips_comment_imgs() {
             page_break_before: None,
         }],
         resources: Vec::new(),
+        prepress: None,
     };
     let chapters = vec![(
         "ch1.html".to_owned(),

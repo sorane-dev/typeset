@@ -510,6 +510,13 @@ pub fn combine_webpub_chapters(
         .collect();
 
     let mut merged_css: Vec<String> = Vec::new();
+    if let Some(page_css) = manifest
+        .prepress
+        .as_ref()
+        .and_then(super::WebPubPrepress::to_page_css)
+    {
+        push_unique_css(&mut merged_css, &page_css);
+    }
     for css in resource_css {
         push_unique_css(&mut merged_css, css);
     }
