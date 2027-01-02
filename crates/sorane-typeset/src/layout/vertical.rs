@@ -630,14 +630,14 @@ impl Paginator<'_> {
         let mut prefix = String::new();
         let mut suffix = String::new();
         for &cid in &b.children {
-            let child = self.tree.get(cid).clone();
+            let child = self.tree.get(cid);
             if let BoxKind::Generated {
                 pseudo,
                 ref content,
             } = child.kind
                 && let ContentValue::Items(ref items) = *content
             {
-                let txt = self.eval_content_items_text(&child, items, None);
+                let txt = self.eval_content_items_text(child, items, None);
                 match pseudo {
                     PseudoElement::Before => prefix.push_str(&txt),
                     PseudoElement::After => suffix.push_str(&txt),

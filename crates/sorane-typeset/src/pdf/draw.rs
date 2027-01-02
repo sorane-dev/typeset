@@ -32,6 +32,25 @@ use super::{
 type VarFontCacheKey = (usize, Vec<([u8; 4], i32)>);
 pub(super) type VarFontCache = BTreeMap<VarFontCacheKey, Font>;
 
+/// Per-document deterministic caches reused across pages during PDF emission.
+pub(super) struct PdfDrawCaches<'a> {
+    pub(super) var_fonts: VarFontCache,
+    #[cfg(feature = "svg")]
+    pub(super) svgs: BTreeMap<&'a [u8], Option<usvg::Tree>>,
+    pub(super) images: BTreeMap<(&'a [u8], u8), Option<Image>>,
+}
+
+impl PdfDrawCaches<'_> {
+    pub(super) fn new() -> Self {
+        Self {
+            var_fonts: BTreeMap::new(),
+            #[cfg(feature = "svg")]
+            svgs: BTreeMap::new(),
+            images: BTreeMap::new(),
+        }
+    }
+}
+
 /// Maximum distinct variable font instances cached/embedded per PDF document.
 const MAX_VAR_FONT_INSTANCES: usize = 64;
 
@@ -246,13 +265,13 @@ pub(super) fn resolve_krilla_font(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_item_onto_surface(
+pub(super) fn draw_item_onto_surface<'a>(
     surface: &mut Surface<'_>,
-    item: &DrawItem,
+    item: &'a DrawItem,
     color_ctx: ColorRenderContext<'_>,
     fonts: &FontBundle,
     krilla_fonts: &[Font],
-    var_font_cache: &mut VarFontCache,
+    caches: &mut PdfDrawCaches<'a>,
     is_validated: bool,
     #[cfg(feature = "svg")] usvg_fontdb: &std::sync::Arc<usvg::fontdb::Database>,
     #[cfg(feature = "svg")] svg_settings: SvgSettings,
@@ -395,7 +414,7 @@ pub(super) fn draw_item_onto_surface(
                     font_variations,
                     fonts,
                     krilla_fonts,
-                    var_font_cache,
+                    &mut caches.var_fonts,
                 )
                 && !glyphs.is_empty()
             {
@@ -576,25 +595,38 @@ pub(super) fn draw_item_onto_surface(
         }
         #[cfg(feature = "svg")]
         DrawItem::Svg { rect, svg_bytes } => {
-            if let Some(svg_tree) =
+            let cached = caches.svgs.entry(svg_bytes.as_slice()).or_insert_with(|| {
                 crate::svg_compat::parse_hardened_svg_tree(svg_bytes, usvg_fontdb.clone())
+            });
+            if let Some(svg_tree) = cached.as_ref()
                 && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
             {
                 surface.push_transform(&Transform::from_translate(rect.x, rect.y));
-                surface.draw_svg(&svg_tree, size, svg_settings);
+                surface.draw_svg(svg_tree, size, svg_settings);
                 surface.pop();
             }
         }
         #[cfg(not(feature = "svg"))]
         DrawItem::Svg { .. } => {}
         DrawItem::RasterImage { rect, data, format } => {
-            let interpolate = !is_validated;
-            let img = match format {
-                ImageFormat::Png => Image::from_png(data.clone().into(), interpolate),
-                ImageFormat::Jpeg => Image::from_jpeg(data.clone().into(), interpolate),
-                ImageFormat::Webp => Image::from_webp(data.clone().into(), interpolate),
+            let fmt_key: u8 = match format {
+                ImageFormat::Png => 0,
+                ImageFormat::Jpeg => 1,
+                ImageFormat::Webp => 2,
             };
-            if let Ok(image) = img
+            let interpolate = !is_validated;
+            let cached = caches
+                .images
+                .entry((data.as_slice(), fmt_key))
+                .or_insert_with(|| {
+                    let img = match format {
+                        ImageFormat::Png => Image::from_png(data.clone().into(), interpolate),
+                        ImageFormat::Jpeg => Image::from_jpeg(data.clone().into(), interpolate),
+                        ImageFormat::Webp => Image::from_webp(data.clone().into(), interpolate),
+                    };
+                    img.ok()
+                });
+            if let Some(image) = cached.clone()
                 && let Some(size) = Size::from_wh(rect.w.max(1.0), rect.h.max(1.0))
             {
                 surface.push_transform(&Transform::from_translate(rect.x, rect.y));

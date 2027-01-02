@@ -176,14 +176,14 @@ impl Paginator<'_> {
         let mut prefix = String::new();
         let mut suffix = String::new();
         for &cid in &b.children {
-            let child = self.tree.get(cid).clone();
+            let child = self.tree.get(cid);
             if let BoxKind::Generated {
                 pseudo,
                 ref content,
             } = child.kind
                 && let ContentValue::Items(ref items) = *content
             {
-                let txt = self.eval_content_items_text(&child, items, None);
+                let txt = self.eval_content_items_text(child, items, None);
                 match pseudo {
                     PseudoElement::Before => prefix.push_str(&txt),
                     PseudoElement::After => suffix.push_str(&txt),
@@ -1289,14 +1289,13 @@ impl Paginator<'_> {
         if depth >= super::MAX_LAYOUT_DEPTH || self.completed.len() >= MAX_PAGES {
             return;
         }
-        let children = self.tree.get(box_id).children.clone();
-        for cid in children {
-            let child = self.tree.get(cid).clone();
+        for &cid in &self.tree.get(box_id).children {
+            let child = self.tree.get(cid);
             match &child.kind {
                 BoxKind::Replaced(
                     kind @ (ReplacedKind::Image { .. } | ReplacedKind::Svg { .. }),
                 ) => {
-                    self.layout_replaced(&child, kind, indent_pt);
+                    self.layout_replaced(child, kind, indent_pt);
                 }
                 BoxKind::Replaced(ReplacedKind::MathMl { .. }) => {}
                 k if !k.is_block_level() => {

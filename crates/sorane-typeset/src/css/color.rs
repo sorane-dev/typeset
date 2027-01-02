@@ -583,31 +583,32 @@ fn parse_css_rgba_color(raw: &str) -> Option<ColorRgba> {
 /// `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`, and common named colors.
 pub fn parse_css_paint_color(raw: &str) -> Option<PaintColor> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    if let Some(inner_start) = lower.strip_prefix("device-cmyk(")
-        && lower.ends_with(')')
-    {
-        let start = trimmed.len() - inner_start.len();
-        return parse_device_cmyk(&trimmed[start..trimmed.len() - 1]);
-    }
-    if let Some(inner_start) = lower.strip_prefix("spot(")
-        && lower.ends_with(')')
-    {
-        let start = trimmed.len() - inner_start.len();
-        return parse_spot_color(&trimmed[start..trimmed.len() - 1]);
-    }
-    if let Some(inner_start) = lower.strip_prefix("color(")
-        && lower.ends_with(')')
-    {
-        let start = trimmed.len() - inner_start.len();
-        let inner = trimmed[start..trimmed.len() - 1].trim();
-        let inner_lower = inner.to_ascii_lowercase();
-        if inner_lower.starts_with("--spot") {
-            return parse_spot_color(inner);
+    if trimmed.ends_with(')') {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "device-cmyk(") {
+            return parse_device_cmyk(&rest[..rest.len() - 1]);
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "spot(") {
+            return parse_spot_color(&rest[..rest.len() - 1]);
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "color(") {
+            let inner = rest[..rest.len() - 1].trim();
+            if strip_ascii_prefix_ci(inner, "--spot").is_some() {
+                return parse_spot_color(inner);
+            }
         }
     }
     parse_css_rgba_color(trimmed).map(PaintColor::Rgba)
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 /// Parse common CSS color literals (`#rgb`, `#rrggbb`, `rgb(r, g, b)`, and basic named colors).

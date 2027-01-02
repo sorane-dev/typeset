@@ -599,10 +599,10 @@ impl Paginator<'_> {
         if nest_depth >= MAX_TAFFY_NEST_DEPTH {
             return rect.y + rect.h;
         }
-        let b = self.tree.get(box_id).clone();
+        let b = self.tree.get(box_id);
         let saved_y = self.current.cursor_y;
         self.current.cursor_y = rect.y;
-        self.record_anchor(&b);
+        self.record_anchor(b);
         self.current.cursor_y = saved_y;
 
         let opacity = b.style.opacity();
@@ -663,7 +663,7 @@ impl Paginator<'_> {
             }
         }
 
-        let (pad_l, pad_r, pad_t, pad_b) = resolved_inner_padding_4(&b, is_card);
+        let (pad_l, pad_r, pad_t, pad_b) = resolved_inner_padding_4(b, is_card);
         let inner_x = rect.x + pad_l;
         let inner_y = rect.y + pad_t;
         let inner_w = (rect.w - pad_l - pad_r).max(16.0);
@@ -671,7 +671,7 @@ impl Paginator<'_> {
 
         let bottom = if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
             let (nested_h, nested_bottom) = self.layout_taffy_in_bounds(
-                &b,
+                b,
                 inner_x,
                 inner_y,
                 inner_w,
@@ -731,10 +731,10 @@ impl Paginator<'_> {
         if depth >= MAX_TAFFY_SUBTREE_DEPTH {
             return;
         }
-        let b = self.tree.get(box_id).clone();
+        let b = self.tree.get(box_id);
         if matches!(b.kind, BoxKind::FlexContainer | BoxKind::GridContainer) {
             let (nested_h, nested_bottom) = self.layout_taffy_in_bounds(
-                &b,
+                b,
                 x,
                 *cur_y,
                 max_w,
@@ -771,7 +771,7 @@ impl Paginator<'_> {
                 w,
                 h,
             };
-            let radius_pt = effective_replaced_radius(&b.style);
+            let radius_pt = super::types::effective_replaced_radius(&b.style);
             let is_cover = b.style.object_fit == ObjectFit::Cover;
             let draw_rect = if is_cover {
                 super::types::compute_cover_or_contain_rect(
@@ -819,7 +819,7 @@ impl Paginator<'_> {
                     w,
                     h,
                 };
-                let radius_pt = effective_replaced_radius(&b.style);
+                let radius_pt = super::types::effective_replaced_radius(&b.style);
                 let is_cover = b.style.object_fit == ObjectFit::Cover;
                 let draw_rect = if is_cover {
                     super::types::compute_cover_or_contain_rect(
@@ -1022,10 +1022,10 @@ impl Paginator<'_> {
         }
 
         for &cid in &b.children {
-            let child = self.tree.get(cid).clone();
+            let child = self.tree.get(cid);
             let saved_y = self.current.cursor_y;
             self.current.cursor_y = *cur_y;
-            self.record_anchor(&child);
+            self.record_anchor(child);
             self.current.cursor_y = saved_y;
             self.render_subtree_in_column_depth(
                 cid,
@@ -1114,10 +1114,6 @@ pub(super) fn resolved_inner_padding_4(b: &LayoutBox, is_card: bool) -> (f32, f3
         .unwrap_or(default_pad)
         .max(default_pad);
     (pad_l, pad_r, pad_t, pad_b)
-}
-
-fn effective_replaced_radius(style: &crate::style::ComputedStyle) -> f32 {
-    super::types::effective_replaced_radius(style)
 }
 
 fn fit_replaced_in_bounds(

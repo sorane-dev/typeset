@@ -1415,6 +1415,7 @@ fn place_text_chunk(
                     }
                     // Pick the widest fitting hyphenation break point inside `rest_trim`.
                     let mut best_bp: Option<usize> = None;
+                    let mut with_hyphen = String::with_capacity(clean.len() - rest_start + 1);
                     for &bp in &breaks {
                         if bp <= rest_start || bp >= clean.len() {
                             continue;
@@ -1423,7 +1424,9 @@ fn place_text_chunk(
                         if prefix.trim().is_empty() {
                             continue;
                         }
-                        let with_hyphen = format!("{prefix}-");
+                        with_hyphen.clear();
+                        with_hyphen.push_str(prefix);
+                        with_hyphen.push('-');
                         let w = measure_run_width(fid, &with_hyphen, span, session);
                         if cur.cursor_x + w <= avail + 0.001 {
                             best_bp = Some(bp);
@@ -1432,7 +1435,9 @@ fn place_text_chunk(
                         }
                     }
                     if let Some(bp) = best_bp {
-                        let with_hyphen = format!("{}-", &clean[rest_start..bp]);
+                        with_hyphen.clear();
+                        with_hyphen.push_str(&clean[rest_start..bp]);
+                        with_hyphen.push('-');
                         cur.push_run(&with_hyphen, fid, span, session, line_height_override, None);
                         let next = cur.next_line(max_w);
                         let finished = std::mem::replace(cur, next);

@@ -3,6 +3,7 @@
 //! OpenType format capability inspection (`CFF2`, `COLR` v0/v1, Beyond-64K, CJK GSUB/GPOS),
 //! glyph outline extraction, `COLR` paint command recording, and `usvg::fontdb` construction.
 
+#[cfg(feature = "svg")]
 use std::{collections::HashMap, sync::Arc};
 
 use serde::Serialize;
@@ -12,10 +13,11 @@ use skrifa::{
     raw::TableProvider as _,
 };
 
+#[cfg(feature = "svg")]
+use super::container::{container_has_opentype_table, validate_ttc_header_bounds};
 use super::{
     FontBundle, FontId, FontRole, FontVariation, MAX_CHARMAP_CACHE_ENTRIES,
-    container::{container_has_opentype_table, decode_font_container, validate_ttc_header_bounds},
-    types::parse_font_family_list,
+    container::decode_font_container, types::parse_font_family_list,
 };
 
 impl FontBundle {
@@ -451,6 +453,11 @@ impl FontBundle {
     /// to `Options::default()` and perform local filesystem reads while flattening SVG glyphs.
     #[cfg(feature = "svg")]
     pub fn build_usvg_fontdb(&self) -> Arc<usvg::fontdb::Database> {
+        if let Ok(cache) = self.cache.lock()
+            && let Some(db) = cache.usvg_fontdb.as_ref()
+        {
+            return Arc::clone(db);
+        }
         let mut db = usvg::fontdb::Database::new();
         let mut regular = None;
         let mut mono = None;
@@ -489,7 +496,11 @@ impl FontBundle {
             db.set_sans_serif_family(family.clone());
             db.set_monospace_family(mono.unwrap_or(family));
         }
-        Arc::new(db)
+        let arc = Arc::new(db);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.usvg_fontdb = Some(Arc::clone(&arc));
+        }
+        arc
     }
 }
 

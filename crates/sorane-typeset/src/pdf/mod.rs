@@ -28,7 +28,7 @@ use color::{
     to_krilla_stroke,
 };
 use draw::{
-    VarFontCache, build_krilla_glyphs, draw_item_onto_surface, emit_prepress_sentinel,
+    PdfDrawCaches, build_krilla_glyphs, draw_item_onto_surface, emit_prepress_sentinel,
     item_draws_content, push_circle_path, push_rounded_rect_path,
 };
 use marks::{
@@ -1555,7 +1555,7 @@ pub fn render_pdf_with_prepress(
         configure_pdf_metadata(&mut doc, options, metadata, tree, prepress);
     embed_pdf_attachments(&mut doc, metadata)?;
     let krilla_fonts = build_krilla_fonts(fonts)?;
-    let mut var_font_cache: VarFontCache = BTreeMap::new();
+    let mut draw_caches = PdfDrawCaches::new();
     #[cfg(not(feature = "svg"))]
     if tree.pages.iter().any(|p| {
         p.items
@@ -1744,7 +1744,7 @@ pub fn render_pdf_with_prepress(
                         color_ctx,
                         fonts,
                         &krilla_fonts,
-                        &mut var_font_cache,
+                        &mut draw_caches,
                         is_validated,
                         #[cfg(feature = "svg")]
                         &usvg_fontdb,
@@ -1763,7 +1763,7 @@ pub fn render_pdf_with_prepress(
                     color_ctx,
                     fonts,
                     &krilla_fonts,
-                    &mut var_font_cache,
+                    &mut draw_caches,
                     is_validated,
                     #[cfg(feature = "svg")]
                     &usvg_fontdb,

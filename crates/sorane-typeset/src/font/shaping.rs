@@ -149,16 +149,29 @@ impl FontBundle {
         let can_cache_text = text.len() <= MAX_CACHED_SHAPE_TEXT_BYTES;
         if is_simple {
             let flags = u8::from(vertical) | (u8::from(rtl) << 1);
-            let lang_key = lang
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase());
+            let trimmed_lang = lang.map(str::trim).filter(|s| !s.is_empty());
+            let mut lang_stack = [0u8; 32];
+            let lang_heap: String;
+            let lang_str: &str = match trimmed_lang {
+                None => "",
+                Some(s) if s.is_ascii() && s.len() <= lang_stack.len() => {
+                    for (dst, &src) in lang_stack.iter_mut().zip(s.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&lang_stack[..s.len()]).unwrap_or("")
+                }
+                Some(s) => {
+                    lang_heap = s.to_ascii_lowercase();
+                    lang_heap.as_str()
+                }
+            };
+            let lang_opt = (!lang_str.is_empty()).then_some(lang_str);
             if can_cache_text
                 && let Ok(mut cache) = self.cache.lock()
                 && let Some(raw) = cache
                     .simple_shapes
                     .get(&(id, flags))
-                    .and_then(|buckets| buckets.get(&lang_key))
+                    .and_then(|buckets| buckets.get(lang_str))
                     .and_then(|m| m.get(text))
                     .cloned()
             {
@@ -166,19 +179,10 @@ impl FontBundle {
                 return Some(raw);
             }
             let raw = match preparsed_shaper {
-                Some(s) => {
-                    Self::shape_raw_with_shaper(s, text, vertical, rtl, lang_key.as_deref(), &[])
-                }
+                Some(s) => Self::shape_raw_with_shaper(s, text, vertical, rtl, lang_opt, &[]),
                 None => {
                     let owned_shaper = harfrust::ShaperFont::new(hr_font);
-                    Self::shape_raw_with_shaper(
-                        &owned_shaper,
-                        text,
-                        vertical,
-                        rtl,
-                        lang_key.as_deref(),
-                        &[],
-                    )
+                    Self::shape_raw_with_shaper(&owned_shaper, text, vertical, rtl, lang_opt, &[])
                 }
             };
             if let Ok(mut cache) = self.cache.lock() {
@@ -189,7 +193,10 @@ impl FontBundle {
                         cache.simple_shape_count = 0;
                     }
                     let buckets = cache.simple_shapes.entry((id, flags)).or_default();
-                    let map = buckets.entry(lang_key).or_default();
+                    let map = match buckets.get_mut(lang_str) {
+                        Some(m) => m,
+                        None => buckets.entry(lang_str.to_owned()).or_default(),
+                    };
                     if map.insert(text.to_owned(), Arc::clone(&raw)).is_none() {
                         cache.simple_shape_count += 1;
                     }

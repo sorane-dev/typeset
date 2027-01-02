@@ -1001,11 +1001,18 @@ impl<'a> VerticalLineBuilder<'a> {
                 }
             }
 
+            let mut is_emph_run = vec![false; self.runs.len()];
+            for &(ei, _, _) in &self.emph_anchors {
+                if let Some(slot) = is_emph_run.get_mut(ei) {
+                    *slot = true;
+                }
+            }
+
             // Apply run-level inline_offset shifts caused by Step 1 / Step 2 in-run shrinks.
             if run_shrink_deltas.iter().any(|&d| d > 0.0) {
                 let mut cum = 0.0_f32;
                 for (ri, run) in self.runs.iter_mut().enumerate() {
-                    if !self.emph_anchors.iter().any(|&(ei, _, _)| ei == ri) {
+                    if !is_emph_run[ri] {
                         run.inline_offset_pt -= cum;
                     }
                     cum += run_shrink_deltas[ri];
@@ -1039,7 +1046,7 @@ impl<'a> VerticalLineBuilder<'a> {
                             shift += trim;
                             self.cursor_y -= trim;
                         }
-                        if !self.emph_anchors.iter().any(|&(ei, _, _)| ei == ri) {
+                        if !is_emph_run[ri] {
                             run.inline_offset_pt -= shift;
                         }
                         shift += in_run_deltas[ri];
@@ -1078,10 +1085,16 @@ impl<'a> VerticalLineBuilder<'a> {
                 let (deltas, _) =
                     crate::ja::distribute_jlreq_justification(&tiers, slack, tier1_cap);
                 if deltas.iter().any(|&d| d > 0.0) {
+                    let mut is_emph_run = vec![false; self.runs.len()];
+                    for &(ei, _, _) in &self.emph_anchors {
+                        if let Some(slot) = is_emph_run.get_mut(ei) {
+                            *slot = true;
+                        }
+                    }
                     let mut seen_glyphs = 0usize;
                     let mut cum_shift = 0.0_f32;
                     for (ri, run) in self.runs.iter_mut().enumerate() {
-                        if self.emph_anchors.iter().any(|&(ei, _, _)| ei == ri) {
+                        if is_emph_run[ri] {
                             continue;
                         }
                         run.inline_offset_pt += cum_shift;

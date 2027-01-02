@@ -70,7 +70,7 @@ struct CachedRawGlyph {
 }
 
 type SimpleShapeMap = HashMap<String, Arc<[CachedRawGlyph]>>;
-type SimpleShapeLangBuckets = HashMap<Option<String>, SimpleShapeMap>;
+type SimpleShapeLangBuckets = HashMap<String, SimpleShapeMap>;
 
 /// Maximum text byte length eligible for memoization in `FontCache` to bound memory.
 const MAX_CACHED_SHAPE_TEXT_BYTES: usize = 4096;
@@ -85,6 +85,8 @@ struct FontCache {
     shapes: HashMap<ShapeCacheKey, Arc<[CachedRawGlyph]>>,
     simple_shapes: HashMap<(FontId, u8), SimpleShapeLangBuckets>,
     table_cache: HashMap<(usize, std::any::TypeId), CachedFontTable>,
+    #[cfg(feature = "svg")]
+    usvg_fontdb: Option<Arc<usvg::fontdb::Database>>,
     simple_shape_count: usize,
     shape_hits: usize,
     shape_misses: usize,
@@ -98,6 +100,10 @@ impl FontCache {
         self.shapes.clear();
         self.simple_shapes.clear();
         self.table_cache.clear();
+        #[cfg(feature = "svg")]
+        {
+            self.usvg_fontdb = None;
+        }
         self.simple_shape_count = 0;
     }
 }

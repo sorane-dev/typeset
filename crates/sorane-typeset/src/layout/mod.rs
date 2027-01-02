@@ -2144,12 +2144,12 @@ impl<'a> Paginator<'a> {
                 }
                 "dl" => {
                     for &cid in &b.children {
-                        let child = self.tree.get(cid).clone();
+                        let child = self.tree.get(cid);
                         match child.tag.as_deref() {
                             Some("dt") => {
-                                let d = self.enter_box_counters(&child);
+                                let d = self.enter_box_counters(child);
                                 self.layout_paragraph_box(
-                                    &child,
+                                    child,
                                     SemanticTag::Paragraph,
                                     indent_pt,
                                     true,
@@ -2158,9 +2158,9 @@ impl<'a> Paginator<'a> {
                                 self.leave_box_counters(d);
                             }
                             Some("dd") => {
-                                let d = self.enter_box_counters(&child);
+                                let d = self.enter_box_counters(child);
                                 self.layout_paragraph_box(
-                                    &child,
+                                    child,
                                     SemanticTag::Paragraph,
                                     indent_pt + 16.0,
                                     false,

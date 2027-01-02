@@ -547,6 +547,7 @@ impl Paginator<'_> {
                         )
                         .unwrap_or(crate::font::FontId(0));
                     let mut unwrapped = 0.0_f32;
+                    let mut shaping = self.shaping.borrow_mut();
                     for ch in trimmed.chars() {
                         let c_fid = self
                             .fonts
@@ -554,11 +555,21 @@ impl Paginator<'_> {
                             .unwrap_or(fid);
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
-                        unwrapped += self.fonts.shape_run(c_fid, s, cell_fs).advance_pt;
+                        unwrapped += shaping.measure_run_advance_full(
+                            c_fid,
+                            s,
+                            cell_fs,
+                            false,
+                            &[],
+                            &[],
+                            None,
+                            0.0,
+                        );
                         if unwrapped + h_pad + 4.0 >= max_single {
                             break;
                         }
                     }
+                    drop(shaping);
                     natural_w = (unwrapped + h_pad + 4.0).min(max_single);
                 }
 
@@ -692,7 +703,7 @@ impl Paginator<'_> {
         caption_id: BoxId,
         table_w: f32,
     ) -> Vec<ShapedLine> {
-        let cap_box = self.tree.get(caption_id).clone();
+        let cap_box = self.tree.get(caption_id);
         let align = match cap_box.style.text_align {
             TextAlign::Start => TextAlign::Center,
             other => other,
@@ -750,7 +761,7 @@ impl Paginator<'_> {
         cursor_y: &mut f32,
         items: &mut Vec<TableCellFlowItem>,
     ) {
-        let block = self.tree.get(block_id).clone();
+        let block = self.tree.get(block_id);
         if matches!(&block.kind, BoxKind::Text(t) if t.trim().is_empty()) {
             return;
         }
@@ -836,7 +847,7 @@ impl Paginator<'_> {
             let ordered = tag == Some("ol");
             let mut idx = 1usize;
             for &child_id in &block.children {
-                let child = self.tree.get(child_id).clone();
+                let child = self.tree.get(child_id);
                 if child.tag.as_deref() != Some("li")
                     && !matches!(child.style.display, crate::style::Display::ListItem)
                 {
@@ -1088,7 +1099,7 @@ impl Paginator<'_> {
             let row_explicit_fs = row_ids
                 .get(rc.row)
                 .is_some_and(|&rid| self.tree.get(rid).style.has_explicit_font_size());
-            let cell = self.tree.get(rc.box_id).clone();
+            let cell = self.tree.get(rc.box_id);
             let (pad_top, pad_right, pad_bottom, pad_left) =
                 resolve_cell_padding_pt(&cell.style, pad);
             let available = (cell_w - pad_left - pad_right).max(16.0);
@@ -1105,15 +1116,16 @@ impl Paginator<'_> {
                     BoxKind::Replaced(ReplacedKind::Svg { .. } | ReplacedKind::Image { .. })
                 )
             });
-            let blocks = if has_rich_blocks {
-                cell.children.clone()
+            let single_block = [rc.box_id];
+            let blocks: &[BoxId] = if has_rich_blocks {
+                &cell.children
             } else {
-                vec![rc.box_id]
+                &single_block
             };
 
             let mut items = Vec::new();
             let mut cursor_y = 0.0_f32;
-            for block_id in blocks {
+            for &block_id in blocks {
                 self.layout_table_cell_block(
                     block_id,
                     rc.is_header,
@@ -1226,11 +1238,11 @@ impl Paginator<'_> {
             let end_row = (cell.row + cell.rowspan).min(rows.end);
             let cell_h: f32 = section.row_heights[cell.row..end_row].iter().sum::<f32>()
                 + v_gap * end_row.saturating_sub(cell.row + 1) as f32;
-            let cell_box = self.tree.get(cell.box_id).clone();
+            let cell_box = self.tree.get(cell.box_id);
             if !band.repeated && cell_box.html_id.is_some() {
                 let saved_y = self.current.cursor_y;
                 self.current.cursor_y = cell_y;
-                self.record_anchor(&cell_box);
+                self.record_anchor(cell_box);
                 self.current.cursor_y = saved_y;
             }
 

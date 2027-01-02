@@ -18,7 +18,8 @@ use crate::layout::{
     types::{
         DecodedImageData, DrawItem, ImageFormat, RectPt, SemanticTag, TaggedDrawItem,
         compute_cover_or_contain_rect, decode_image_data_uri, detect_raster_dimensions,
-        emit_math_box, make_rect_item, measure_svg_intrinsic_size, resolve_horizontal_box_bounds,
+        effective_replaced_radius, emit_math_box, make_rect_item, measure_svg_intrinsic_size,
+        resolve_horizontal_box_bounds,
     },
 };
 
@@ -319,10 +320,6 @@ impl Paginator<'_> {
         (x_offset, w, h, mt, mb)
     }
 
-    fn effective_replaced_radius(style: &ComputedStyle) -> f32 {
-        crate::layout::types::effective_replaced_radius(style)
-    }
-
     fn compute_replaced_draw_rect(
         style: &ComputedStyle,
         frame: RectPt,
@@ -405,7 +402,7 @@ impl Paginator<'_> {
         if style.visibility() == crate::style::Visibility::Visible {
             let fs = style.font_size_pt.clamp(6.0, 48.0);
             let frame = RectPt { x, y, w, h };
-            let radius_pt = Self::effective_replaced_radius(style);
+            let radius_pt = effective_replaced_radius(style);
             let (draw_rect, fit_clips) = Self::compute_replaced_draw_rect(style, frame, iw, ih);
             let needs_clip = fit_clips || radius_pt > 0.05;
             let clip_path = style
@@ -505,7 +502,7 @@ impl Paginator<'_> {
         if style.visibility() == crate::style::Visibility::Visible {
             let fs = style.font_size_pt.clamp(6.0, 48.0);
             let frame = RectPt { x, y, w, h };
-            let radius_pt = Self::effective_replaced_radius(style);
+            let radius_pt = effective_replaced_radius(style);
             let (draw_rect, fit_clips) = Self::compute_replaced_draw_rect(style, frame, iw, ih);
             let needs_clip = fit_clips || radius_pt > 0.05;
             let clip_path = style

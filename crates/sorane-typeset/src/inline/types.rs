@@ -229,7 +229,7 @@ impl InlineSpan {
 /// A single font-homogeneous positioned glyph run within a [`ShapedLine`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PositionedRun {
-    /// Font face identifier inside [`FontBundle`].
+    /// Font face identifier inside [`crate::font::FontBundle`].
     pub font_id: FontId,
     /// Font size in points (`pt`).
     pub font_size_pt: f32,
