@@ -281,6 +281,85 @@ nav#toc ol ol {
   padding: 0;
   text-align: center;
 }
+
+/* Canonical soraneMark v2 callout containers */
+aside.callout, details.callout {
+  margin: 1em 0;
+  padding: 0.65em 0.9em;
+  border-inline-start: 4px solid #2563eb;
+  background-color: #f2f6fd;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.callout-title, .callout > summary {
+  font-weight: 700;
+  margin-block-end: 0.35em;
+}
+
+.callout-note {
+  border-inline-start-color: #2563eb;
+  background-color: #f2f6fd;
+}
+
+.callout-tip {
+  border-inline-start-color: #16a34a;
+  background-color: #f0fdf4;
+}
+
+.callout-important {
+  border-inline-start-color: #7c3aed;
+  background-color: #f5f3ff;
+}
+
+.callout-warning {
+  border-inline-start-color: #d97706;
+  background-color: #fffbeb;
+}
+
+.callout-caution {
+  border-inline-start-color: #dc2626;
+  background-color: #fef2f2;
+}
+
+/* CJK inline helpers in horizontal EPUB */
+.sorane-emphasis {
+  -webkit-text-emphasis: filled dot;
+  text-emphasis: filled dot;
+}
+
+.sorane-tcy {
+  text-combine-upright: all;
+}
+
+.sorane-warichu {
+  font-size: 0.72em;
+}
+
+/* Sidenotes, bibliographies, and endnotes */
+.sorane-sidenote {
+  font-size: 0.88em;
+  color: #475569;
+  background-color: #f4f6f8;
+  border-inline-start: 2px solid #94a3b8;
+  padding: 0.15em 0.5em;
+  margin-inline: 0.35em;
+}
+
+aside.sorane-sidenote {
+  display: block;
+  margin: 0.8em 0;
+  padding: 0.5em 0.75em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-bibliography, .sorane-endnotes {
+  margin-block-start: 1.8em;
+  padding-block-start: 0.8em;
+  border-block-start: 1px solid #d0d7de;
+  font-size: 0.9em;
+}
 "#;
 
 /// Base stylesheet tailored for Japanese vertical writing (`vertical-rl`) EPUB 3.3 books,
@@ -588,6 +667,72 @@ nav#toc ol ol {
   margin: 0;
   padding: 0;
   text-align: center;
+}
+
+/* Canonical soraneMark v2 callout containers */
+aside.callout, details.callout {
+  margin-block: 1em;
+  padding: 0.65em 0.9em;
+  border-inline-start: 4px solid #2563eb;
+  background-color: #f2f6fd;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.callout-title, .callout > summary {
+  font-weight: 700;
+  margin-block-end: 0.35em;
+  text-indent: 0;
+}
+
+.callout-note {
+  border-inline-start-color: #2563eb;
+  background-color: #f2f6fd;
+}
+
+.callout-tip {
+  border-inline-start-color: #16a34a;
+  background-color: #f0fdf4;
+}
+
+.callout-important {
+  border-inline-start-color: #7c3aed;
+  background-color: #f5f3ff;
+}
+
+.callout-warning {
+  border-inline-start-color: #d97706;
+  background-color: #fffbeb;
+}
+
+.callout-caution {
+  border-inline-start-color: #dc2626;
+  background-color: #fef2f2;
+}
+
+/* Sidenotes, bibliographies, and endnotes */
+.sorane-sidenote {
+  font-size: 0.88em;
+  color: #475569;
+  background-color: #f4f6f8;
+  border-inline-start: 2px solid #94a3b8;
+  padding: 0.15em 0.5em;
+  margin-inline: 0.35em;
+}
+
+aside.sorane-sidenote {
+  display: block;
+  margin-block: 0.8em;
+  padding: 0.5em 0.75em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.sorane-bibliography, .sorane-endnotes {
+  margin-block-start: 1.8em;
+  padding-block-start: 0.8em;
+  border-block-start: 1px solid #ccc;
+  font-size: 0.9em;
 }
 "#;
 

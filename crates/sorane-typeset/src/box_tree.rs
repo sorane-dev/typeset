@@ -676,7 +676,17 @@ impl BoxBuilder<'_> {
         let mut inline_run: Vec<BoxId> = Vec::new();
 
         for cid in raw_children {
-            if self.boxes[cid.0].kind.is_block_level() {
+            let is_floated_inline = matches!(
+                self.boxes[cid.0].kind,
+                BoxKind::Inline | BoxKind::InlineBlock
+            ) && !matches!(
+                self.boxes[cid.0].style.float,
+                FloatValue::None | FloatValue::Footnote | FloatValue::Sidenote
+            );
+            if self.boxes[cid.0].kind.is_block_level() || is_floated_inline {
+                if is_floated_inline && matches!(self.boxes[cid.0].kind, BoxKind::Inline) {
+                    self.boxes[cid.0].kind = BoxKind::Block;
+                }
                 if !inline_run.is_empty() {
                     let all_ws = inline_run.iter().all(|&id| match &self.boxes[id.0].kind {
                         BoxKind::Text(t) => t.chars().all(char::is_whitespace),

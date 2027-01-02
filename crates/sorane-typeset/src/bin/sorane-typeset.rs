@@ -52,8 +52,8 @@ use sorane_typeset::{
     },
     prepare_document,
     webpub::{
-        WebPubLink, WebPubManifest, inline_local_images_in_html, parse_webpub_manifest,
-        render_webpub_chapters_to_pdf_with_prepress,
+        WebPubLink, WebPubManifest, WebPubPrepress, inline_local_images_in_html,
+        parse_webpub_manifest, render_webpub_chapters_to_pdf_with_prepress,
         render_webpub_manifest_file_with_transform_and_prepress, resolve_contained_file_under,
         resolve_css_imports_from_file,
     },
@@ -184,6 +184,7 @@ struct LoadedProject<'a> {
     render_opts: RenderOptions,
     theme: Option<Theme>,
     pub_theme_css: Option<String>,
+    prepress: Option<WebPubPrepress>,
 }
 
 fn load_project_config<'a>(
@@ -213,7 +214,8 @@ fn load_project_config<'a>(
     let canon_toml = resolve_contained_file_under(&canon_dir, project_dir, toml_rel, "config")
         .map_err(|e| e.to_string())?;
     let toml_text = read_bounded_string_cli(&canon_toml, MAX_CLI_TEXT_BYTES, "config")?;
-    let project = ProjectConfig::from_toml(&toml_text).map_err(|e| e.to_string())?;
+    let (stripped_toml, prepress) = parse_and_strip_toml_prepress(&toml_text);
+    let project = ProjectConfig::from_toml(&stripped_toml).map_err(|e| e.to_string())?;
     let pub_cfg = project
         .publication
         .ok_or_else(|| "sorane-mark.toml is missing [publication] section".to_owned())?;
@@ -280,6 +282,7 @@ fn load_project_config<'a>(
         render_opts,
         theme,
         pub_theme_css,
+        prepress,
     })
 }
 
@@ -297,6 +300,7 @@ fn run_project_config_mode(
         render_opts,
         theme,
         pub_theme_css,
+        prepress,
     } = load_project_config(input_path, cfg, false)?;
     if let Some(title) = &pub_cfg.title {
         standalone_opts.title = Some(title.clone());
@@ -508,7 +512,7 @@ fn run_project_config_mode(
         }),
         reading_order,
         resources: Vec::new(),
-        prepress: None,
+        prepress,
     };
 
     let mut merged_css: Vec<String> = Vec::new();
@@ -777,6 +781,7 @@ fn run_epub_project_config_mode(
         render_opts,
         theme,
         pub_theme_css,
+        prepress: _,
     } = load_project_config(input_path, cfg, true)?;
     let lang = pub_cfg
         .lang
@@ -1469,6 +1474,124 @@ fn paginate_baseline_for_diff(
     }
 }
 
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'"') if b == b'\\' && i + 1 < bytes.len() => i += 2,
+            Some(q) if b == q => {
+                quote = None;
+                i += 1;
+            }
+            Some(_) => i += 1,
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            None if b == b'#' => return &line[..i],
+            None => i += 1,
+        }
+    }
+    line
+}
+
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    _ => return None,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        return Some(inner.to_owned());
+    }
+    None
+}
+
+fn parse_and_strip_toml_prepress(toml_text: &str) -> (String, Option<WebPubPrepress>) {
+    let mut stripped = String::with_capacity(toml_text.len());
+    let mut in_prepress = false;
+    let mut saw_prepress = false;
+    let mut prepress = WebPubPrepress::default();
+
+    for line in toml_text.split_inclusive('\n') {
+        let clean = strip_toml_inline_comment(line.trim_end_matches(['\r', '\n'])).trim();
+        if let Some(inner) = clean.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let table_name = inner.trim();
+            if table_name == "prepress" {
+                in_prepress = true;
+                saw_prepress = true;
+                continue;
+            }
+            in_prepress = false;
+        }
+        if !in_prepress {
+            stripped.push_str(line);
+            continue;
+        }
+        let Some((raw_k, raw_v)) = clean.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim();
+        let val = raw_v.trim();
+        match key {
+            "bleed" => prepress.bleed = parse_toml_string_value(val),
+            "marks" => prepress.marks = parse_toml_string_value(val),
+            "marks_style" => prepress.marks_style = parse_toml_string_value(val),
+            "imposition" => prepress.imposition = parse_toml_string_value(val),
+            "binding" => prepress.binding = parse_toml_string_value(val),
+            "signature_pages" => {
+                prepress.signature_pages = val.replace('_', "").parse::<u16>().ok();
+            }
+            "collation_marks" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    prepress.collation_marks = b;
+                }
+            }
+            "color_bars" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    prepress.color_bars = b;
+                }
+            }
+            "page_info" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    prepress.page_info = b;
+                }
+            }
+            "pdf_standard" => prepress.pdf_standard = parse_toml_string_value(val),
+            "cmyk_profile" => prepress.cmyk_profile = parse_toml_string_value(val),
+            "output_intent_name" => prepress.output_intent_name = parse_toml_string_value(val),
+            "convert_rgb_to_cmyk" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    prepress.convert_rgb_to_cmyk = b;
+                }
+            }
+            "overprint_black_text" => {
+                prepress.overprint_black_text = val.parse::<bool>().ok();
+            }
+            _ => {}
+        }
+    }
+
+    (stripped, saw_prepress.then_some(prepress))
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -1476,5 +1599,122 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod prepress_toml_tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_strips_prepress_section_for_mark_14_compat() {
+        let toml = r#"
+[publication]
+title = "Parity Book"
+entries = ["ch1.md"]
+
+[prepress]
+bleed = "3mm" # offset bleed
+marks = 'crop cross'
+marks_style = "japanese"
+imposition = "booklet"
+binding = "right"
+signature_pages = 16
+collation_marks = true
+color_bars = true
+page_info = true
+pdf_standard = "pdfx-4"
+cmyk_profile = "profiles/japan.icc"
+output_intent_name = "Japan Color 2011 Coated"
+convert_rgb_to_cmyk = true
+overprint_black_text = false
+
+[standalone]
+page_size = "A5"
+"#;
+        let (stripped, prepress_opt) = parse_and_strip_toml_prepress(toml);
+        assert!(!stripped.contains("[prepress]"));
+        let project = ProjectConfig::from_toml(&stripped).expect("ProjectConfig parses stripped");
+        assert_eq!(
+            project.publication.unwrap().title.as_deref(),
+            Some("Parity Book")
+        );
+        let prepress = prepress_opt.expect("parsed [prepress]");
+        assert_eq!(prepress.bleed.as_deref(), Some("3mm"));
+        assert_eq!(prepress.marks.as_deref(), Some("crop cross"));
+        assert_eq!(prepress.marks_style.as_deref(), Some("japanese"));
+        assert_eq!(prepress.imposition.as_deref(), Some("booklet"));
+        assert_eq!(prepress.binding.as_deref(), Some("right"));
+        assert_eq!(prepress.signature_pages, Some(16));
+        assert!(prepress.collation_marks);
+        assert!(prepress.color_bars);
+        assert!(prepress.page_info);
+        assert_eq!(prepress.pdf_standard.as_deref(), Some("pdfx-4"));
+        assert_eq!(prepress.cmyk_profile.as_deref(), Some("profiles/japan.icc"));
+        assert_eq!(
+            prepress.output_intent_name.as_deref(),
+            Some("Japan Color 2011 Coated")
+        );
+        assert!(prepress.convert_rgb_to_cmyk);
+        assert_eq!(prepress.overprint_black_text, Some(false));
+        assert_eq!(
+            prepress.to_page_css().as_deref(),
+            Some("@page { bleed: 3mm; marks: crop cross; }\n")
+        );
+    }
+
+    #[test]
+    fn project_config_prepress_emits_trimbox_and_bleedbox() {
+        let toml = r#"
+[publication]
+title = "Prepress PDF"
+entries = ["ch1.md"]
+size = "A5"
+margin = "15mm"
+
+[prepress]
+bleed = "3mm"
+marks = "crop cross"
+marks_style = "japanese"
+"#;
+        let (stripped, prepress) = parse_and_strip_toml_prepress(toml);
+        let project = ProjectConfig::from_toml(&stripped).expect("parse project");
+        let pub_cfg = project.publication.unwrap();
+        let manifest = WebPubManifest {
+            name: pub_cfg.title,
+            in_language: Some("ja".to_owned()),
+            reading_progression: Some("ltr".to_owned()),
+            reading_order: vec![WebPubLink {
+                url: "ch1.html".to_owned(),
+                name: Some("Ch 1".to_owned()),
+                rel: Vec::new(),
+                page_break_before: None,
+            }],
+            resources: Vec::new(),
+            prepress,
+        };
+        let mut fonts = FontBundle::new();
+        let bytes = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap();
+        fonts
+            .add_font(sorane_typeset::font::FontRole::Regular, bytes, 0)
+            .unwrap();
+        let chapters = vec![(
+            "ch1.html".to_owned(),
+            "<html><body><h1>Chapter 1</h1><p>Body text.</p></body></html>".to_owned(),
+        )];
+        let (tree, pdf_bytes) = render_webpub_chapters_to_pdf_with_prepress(
+            &manifest,
+            &chapters,
+            &["@page { size: A5; margin: 15mm; }"],
+            &fonts,
+            &sorane_typeset::pdf::PdfOptions::default(),
+            &PdfMetadata::default(),
+            &sorane_typeset::pdf::PrepressOptions::default(),
+        )
+        .expect("render PDF with [prepress]");
+        assert!(tree.pages[0].bleed_pt > 0.0);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("/TrimBox"));
+        assert!(pdf_str.contains("/BleedBox"));
     }
 }

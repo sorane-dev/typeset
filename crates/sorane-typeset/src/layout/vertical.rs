@@ -442,7 +442,7 @@ impl Paginator<'_> {
                     let level = tag[1..].parse::<u8>().unwrap_or(1);
                     self.layout_vertical_heading(b, level, top_indent_pt);
                 }
-                "blockquote" | "aside" => {
+                "blockquote" | "aside" | "details" => {
                     let is_quote = tag == "blockquote";
                     self.layout_vertical_chrome_container(b, is_quote, top_indent_pt);
                 }
@@ -558,13 +558,20 @@ impl Paginator<'_> {
         let inner_top_indent = outer_top_indent_pt + 12.0;
 
         let start_x = self.current.cursor_x;
+        let callout_defaults = if is_quote {
+            None
+        } else {
+            super::types::default_callout_chrome_colors(&self.doc.dom, b.dom_node)
+        };
         let bg_fill = b
             .style
             .background_color
             .as_deref()
             .and_then(parse_css_paint_color)
             .unwrap_or_else(|| {
-                if is_quote {
+                if let Some((_, bg)) = callout_defaults.as_ref() {
+                    bg.clone()
+                } else if is_quote {
                     PaintColor::rgb(250, 250, 252)
                 } else {
                     PaintColor::rgb(242, 246, 253)
@@ -577,7 +584,9 @@ impl Paginator<'_> {
             .or(b.style.border_color.as_deref())
             .and_then(parse_css_paint_color)
             .unwrap_or_else(|| {
-                if is_quote {
+                if let Some((accent, _)) = callout_defaults.as_ref() {
+                    accent.clone()
+                } else if is_quote {
                     PaintColor::rgb(160, 170, 185)
                 } else {
                     PaintColor::rgb(66, 133, 244)
@@ -1333,7 +1342,19 @@ impl Paginator<'_> {
                 let fs = b.style.font_size_pt.clamp(6.0, 36.0);
                 if !full_base.is_empty() {
                     if !readings.is_empty() {
-                        let (sec_text, sec_pos) = rtcs.remove(0);
+                        let (sec_text, raw_sec_pos) = rtcs.remove(0);
+                        let sec_pos = if raw_sec_pos == b.style.ruby_position {
+                            match b.style.ruby_position {
+                                crate::style::RubyPosition::Over => {
+                                    crate::style::RubyPosition::Under
+                                }
+                                crate::style::RubyPosition::Under => {
+                                    crate::style::RubyPosition::Over
+                                }
+                            }
+                        } else {
+                            raw_sec_pos
+                        };
                         let item = wrap_vertical_prepress(
                             VerticalInlineItem::DoubleRuby {
                                 base: full_base,
@@ -1357,7 +1378,19 @@ impl Paginator<'_> {
                     } else {
                         let (pri_text, pri_pos) = rtcs.remove(0);
                         if !rtcs.is_empty() {
-                            let (sec_text, sec_pos) = rtcs.remove(0);
+                            let (sec_text, raw_sec_pos) = rtcs.remove(0);
+                            let sec_pos = if raw_sec_pos == pri_pos {
+                                match pri_pos {
+                                    crate::style::RubyPosition::Over => {
+                                        crate::style::RubyPosition::Under
+                                    }
+                                    crate::style::RubyPosition::Under => {
+                                        crate::style::RubyPosition::Over
+                                    }
+                                }
+                            } else {
+                                raw_sec_pos
+                            };
                             let item = wrap_vertical_prepress(
                                 VerticalInlineItem::DoubleRuby {
                                     base: full_base,
