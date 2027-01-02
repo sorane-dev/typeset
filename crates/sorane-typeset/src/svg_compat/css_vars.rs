@@ -899,214 +899,23 @@ fn parse_static_color(s: &str) -> Option<Rgba> {
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
-    let b = hex.as_bytes();
-    let hex_digit = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let pair = |hi: u8, lo: u8| Some((hex_digit(hi)? << 4) | hex_digit(lo)?);
-    match b.len() {
-        3 => Some([
-            f64::from(pair(b[0], b[0])?),
-            f64::from(pair(b[1], b[1])?),
-            f64::from(pair(b[2], b[2])?),
-            1.0,
-        ]),
-        4 => Some([
-            f64::from(pair(b[0], b[0])?),
-            f64::from(pair(b[1], b[1])?),
-            f64::from(pair(b[2], b[2])?),
-            f64::from(pair(b[3], b[3])?) / 255.0,
-        ]),
-        6 => Some([
-            f64::from(pair(b[0], b[1])?),
-            f64::from(pair(b[2], b[3])?),
-            f64::from(pair(b[4], b[5])?),
-            1.0,
-        ]),
-        8 => Some([
-            f64::from(pair(b[0], b[1])?),
-            f64::from(pair(b[2], b[3])?),
-            f64::from(pair(b[4], b[5])?),
-            f64::from(pair(b[6], b[7])?) / 255.0,
-        ]),
-        _ => None,
-    }
+    crate::css::color::parse_hex_rgba_f64(hex)
 }
 
 fn parse_rgb_fn(inner: &str) -> Option<Rgba> {
-    let parse_ch = |tok: &str| -> Option<f64> {
-        let t = tok.trim();
-        if let Some(p) = t.strip_suffix('%') {
-            Some((p.trim().parse::<f64>().ok()? * 2.55).clamp(0.0, 255.0))
-        } else {
-            Some(t.parse::<f64>().ok()?.clamp(0.0, 255.0))
-        }
-    };
-    let parse_alpha = |tok: &str| -> Option<f64> {
-        let t = tok.trim();
-        if let Some(p) = t.strip_suffix('%') {
-            Some((p.trim().parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
-        } else {
-            Some(t.parse::<f64>().ok()?.clamp(0.0, 1.0))
-        }
-    };
-    if inner.contains(',') {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() != 3 && parts.len() != 4 {
-            return None;
-        }
-        let a = if parts.len() == 4 {
-            parse_alpha(parts[3])?
-        } else {
-            1.0
-        };
-        return Some([
-            parse_ch(parts[0])?,
-            parse_ch(parts[1])?,
-            parse_ch(parts[2])?,
-            a,
-        ]);
-    }
-    let (channels, alpha) = split_top_level_slash(inner);
-    let parts = split_top_level_ws(channels);
-    if parts.len() != 3 {
-        return None;
-    }
-    let a = match alpha {
-        Some(tok) => parse_alpha(tok)?,
-        None => 1.0,
-    };
-    Some([
-        parse_ch(parts[0])?,
-        parse_ch(parts[1])?,
-        parse_ch(parts[2])?,
-        a,
-    ])
+    crate::css::color::parse_rgb_fn_f64(inner)
 }
 
 fn parse_hsl_fn(inner: &str) -> Option<Rgba> {
-    let parse_angle = |tok: &str| -> Option<f64> {
-        let t = tok.trim();
-        let num = t
-            .strip_suffix("deg")
-            .or_else(|| t.strip_suffix("DEG"))
-            .unwrap_or(t);
-        num.trim().parse::<f64>().ok()
-    };
-    let parse_pct = |tok: &str| -> Option<f64> {
-        let t = tok.trim().strip_suffix('%').unwrap_or(tok.trim());
-        Some(t.trim().parse::<f64>().ok()?.clamp(0.0, 100.0))
-    };
-    let parse_alpha = |tok: &str| -> Option<f64> {
-        let t = tok.trim();
-        if let Some(p) = t.strip_suffix('%') {
-            Some((p.trim().parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
-        } else {
-            Some(t.parse::<f64>().ok()?.clamp(0.0, 1.0))
-        }
-    };
-    if inner.contains(',') {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() != 3 && parts.len() != 4 {
-            return None;
-        }
-        let a = if parts.len() == 4 {
-            parse_alpha(parts[3])?
-        } else {
-            1.0
-        };
-        return Some(hsl_to_rgb(
-            parse_angle(parts[0])?,
-            parse_pct(parts[1])?,
-            parse_pct(parts[2])?,
-            a,
-        ));
-    }
-    let (channels, alpha) = split_top_level_slash(inner);
-    let parts = split_top_level_ws(channels);
-    if parts.len() != 3 {
-        return None;
-    }
-    let a = match alpha {
-        Some(tok) => parse_alpha(tok)?,
-        None => 1.0,
-    };
-    Some(hsl_to_rgb(
-        parse_angle(parts[0])?,
-        parse_pct(parts[1])?,
-        parse_pct(parts[2])?,
-        a,
-    ))
+    crate::css::color::parse_hsl_fn_f64(inner)
 }
 
 fn rgb_to_hsl(rgba: Rgba) -> (f64, f64, f64) {
-    let r = (rgba[0] / 255.0).clamp(0.0, 1.0);
-    let g = (rgba[1] / 255.0).clamp(0.0, 1.0);
-    let b = (rgba[2] / 255.0).clamp(0.0, 1.0);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let l = (max + min) * 0.5;
-    if d <= 1e-12 {
-        return (0.0, 0.0, l * 100.0);
-    }
-    let s = if l > 0.5 {
-        d / (2.0 - max - min)
-    } else {
-        d / (max + min)
-    };
-    let h = if (max - r).abs() <= 1e-12 {
-        (g - b) / d + if g < b { 6.0 } else { 0.0 }
-    } else if (max - g).abs() <= 1e-12 {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    ((h * 60.0).rem_euclid(360.0), s * 100.0, l * 100.0)
+    crate::css::color::rgb_to_hsl_f64(rgba)
 }
 
 fn hsl_to_rgb(h: f64, s: f64, l: f64, a: f64) -> Rgba {
-    let h = h.rem_euclid(360.0) / 360.0;
-    let s = (s / 100.0).clamp(0.0, 1.0);
-    let l = (l / 100.0).clamp(0.0, 1.0);
-    if s <= 1e-12 {
-        let v = l * 255.0;
-        return [v, v, v, a];
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    let hue2rgb = |mut t: f64| -> f64 {
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    [
-        hue2rgb(h + 1.0 / 3.0) * 255.0,
-        hue2rgb(h) * 255.0,
-        hue2rgb(h - 1.0 / 3.0) * 255.0,
-        a,
-    ]
+    crate::css::color::hsl_to_rgb_f64(h, s, l, a)
 }
 
 fn format_rgba(rgba: Rgba) -> String {
@@ -1210,43 +1019,15 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return None;
-    }
-    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+    crate::util::find_ascii_ci(haystack, needle)
 }
 
 fn find_matching_paren(s: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    for (idx, b) in s.bytes().enumerate() {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::util::find_matching_paren(s)
 }
 
 fn find_tag_end(s: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (idx, b) in s.bytes().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if matches!(b, b'"' | b'\'') => quote = Some(b),
-            None if b == b'>' => return Some(idx),
-            None => {}
-        }
-    }
-    None
+    crate::util::find_html_tag_end(s)
 }
 
 fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
@@ -1263,26 +1044,7 @@ fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
 }
 
 fn split_top_level_delim(s: &str, delim: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut start = 0usize;
-    for (idx, b) in s.bytes().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if matches!(b, b'"' | b'\'') => quote = Some(b),
-            None if b == b'(' => depth += 1,
-            None if b == b')' => depth = depth.saturating_sub(1),
-            None if depth == 0 && b as char == delim => {
-                out.push(&s[start..idx]);
-                start = idx + 1;
-            }
-            None => {}
-        }
-    }
-    out.push(&s[start..]);
-    out
+    crate::util::split_top_level_delim(s, delim)
 }
 
 fn split_top_level_slash(s: &str) -> (&str, Option<&str>) {

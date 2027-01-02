@@ -2,14 +2,13 @@
 
 //! Horizontal inline layout with UAX #14 line wrapping via `icu_segmenter`.
 
-mod color;
 mod optimal;
 mod ruby;
 
 use icu_segmenter::LineSegmenter;
 use serde::Serialize;
 
-pub use color::{ColorRgba, PaintColor, parse_css_color, parse_css_paint_color};
+pub use crate::css::color::{ColorRgba, PaintColor, parse_css_color, parse_css_paint_color};
 pub use ruby::{
     HorizontalEmphasisMark, HorizontalRubyBox, HorizontalRubyRun, HorizontalWarichuBox, InlineRuby,
     InlineWarichu, layout_horizontal_double_ruby, layout_horizontal_ruby,
@@ -222,53 +221,9 @@ impl InlineSpan {
         paint: PaintColor,
     ) -> Self {
         let color = paint.to_rgba_fallback();
-        Self {
-            text,
-            font_size_pt,
-            font_weight: if bold { 700 } else { 400 },
-            bold,
-            italic: false,
-            mono,
-            font_family: None,
-            font_features: Vec::new(),
-            font_variations: Vec::new(),
-            optical_sizing: FontOpticalSizing::Auto,
-            direction: Direction::Ltr,
-            unicode_bidi: UnicodeBidi::Normal,
-            bidi_level: 0,
-            lang: None,
-            color,
-            paint: Some(paint),
-            href: None,
-            preserve_whitespace: false,
-            no_wrap: false,
-            superscript: false,
-            subscript: false,
-            underline: false,
-            line_through: false,
-            inline_bg: None,
-            inline_border: None,
-            letter_spacing_pt: 0.0,
-            word_spacing_pt: 0.0,
-            underline_offset_pt: None,
-            decoration_thickness_pt: None,
-            decoration_style: TextDecorationStyle::Solid,
-            decoration_color: None,
-            underline_position: TextUnderlinePosition::Auto,
-            footnote_call: None,
-            leader_pattern: None,
-            inline_math: None,
-            inline_ruby: None,
-            secondary_ruby: None,
-            ruby_overhang: RubyOverhang::Auto,
-            inline_warichu: None,
-            emphasis_mark: None,
-            emphasis_position: TextEmphasisPosition::OverRight,
-            emphasis_color: None,
-            overprint: OverprintMode::Auto,
-            processing_step: None,
-            text_shadow: None,
-        }
+        let mut span = Self::plain(text, font_size_pt, bold, mono, color);
+        span.paint = Some(paint);
+        span
     }
 
     /// Return the print-aware [`PaintColor`] for this span, falling back to `self.color`.

@@ -353,9 +353,7 @@ impl BoxBuilder<'_> {
         pseudo_set: &crate::style::PseudoStyles,
         raw_children: &mut Vec<BoxId>,
     ) {
-        let has_raw_content = gen_style
-            .custom_properties
-            .contains_key("--sorane-content-raw");
+        let has_raw_content = gen_style.content_raw().is_some();
         if !has_raw_content {
             let ContentValue::Items(ref items) = gen_style.content else {
                 return;

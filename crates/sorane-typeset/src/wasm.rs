@@ -87,35 +87,12 @@ struct WasmPdfOptionsPayload {
 /// `regular`, `bold`, `italic`, `bold-italic` (`bold_italic`), `mono`,
 /// and `cjk` (`cjk-fallback`, `cjk_fallback`).
 pub fn parse_font_role(role: &str) -> Result<FontRole, String> {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "regular" => Ok(FontRole::Regular),
-        "bold" => Ok(FontRole::Bold),
-        "italic" => Ok(FontRole::Italic),
-        "bold-italic" | "bold_italic" | "bolditalic" => Ok(FontRole::BoldItalic),
-        "mono" | "monospace" => Ok(FontRole::Mono),
-        "cjk" | "cjk-fallback" | "cjk_fallback" => Ok(FontRole::CjkFallback),
-        other => Err(format!(
-            "unknown font role {other:?}; expected regular, bold, italic, bold-italic, mono, or cjk-fallback"
-        )),
-    }
+    FontRole::parse(role)
 }
 
 /// Parse a PDF conformance standard identifier into a [`PdfStandard`].
 pub fn parse_pdf_standard(raw: &str) -> Result<PdfStandard, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "default" => Ok(PdfStandard::Default),
-        "pdf-a2b" | "pdf/a-2b" | "pdfa2b" => Ok(PdfStandard::PdfA2b),
-        "pdf-a3b" | "pdf/a-3b" | "pdfa3b" => Ok(PdfStandard::PdfA3b),
-        "pdf-a4" | "pdf/a-4" | "pdfa4" => Ok(PdfStandard::PdfA4),
-        "pdf-x4" | "pdf/x-4" | "pdfx4" => Ok(PdfStandard::PdfX4),
-        "pdf-x6" | "pdf/x-6" | "pdfx6" => Ok(PdfStandard::PdfX6),
-        "pdf-ua1" | "pdf/ua-1" | "pdfua1" => Ok(PdfStandard::PdfUa1),
-        "pdf-a2b-ua1" | "pdf/a-2b+ua-1" | "pdfa2b-ua1" | "pdfa2bua1" => Ok(PdfStandard::PdfA2bUa1),
-        "pdf-a3b-ua1" | "pdf/a-3b+ua-1" | "pdfa3b-ua1" | "pdfa3bua1" => Ok(PdfStandard::PdfA3bUa1),
-        other => Err(format!(
-            "unknown PDF standard {other:?}; expected default, pdf-a2b, pdf-a3b, pdf-a4, pdf-x4, pdf-x6, pdf-ua1, pdf-a2b-ua1, or pdf-a3b-ua1"
-        )),
-    }
+    PdfStandard::parse(raw)
 }
 
 /// Parse optional JSON [`WasmPdfOptions`] into [`PdfOptions`].
@@ -247,18 +224,7 @@ struct WasmEpubOptionsPayload {
 
 /// Parse an EPUB writing mode identifier into an [`EpubWritingMode`].
 pub fn parse_epub_writing_mode(raw: &str) -> Result<EpubWritingMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => Ok(EpubWritingMode::Auto),
-        "horizontal" | "horizontal-ltr" | "horizontal-tb" | "ltr" => {
-            Ok(EpubWritingMode::HorizontalLtr)
-        }
-        "horizontal-rtl" | "rtl" => Ok(EpubWritingMode::HorizontalRtl),
-        "vertical" | "vertical-rl" | "vrtl" => Ok(EpubWritingMode::VerticalRl),
-        "vertical-lr" | "vltr" => Ok(EpubWritingMode::VerticalLr),
-        other => Err(format!(
-            "unknown EPUB writing mode {other:?}; expected auto, horizontal, vertical-rl, vertical-lr, or horizontal-rtl"
-        )),
-    }
+    EpubWritingMode::parse(raw)
 }
 
 /// Parse optional JSON EPUB export options into [`EpubOptions`].

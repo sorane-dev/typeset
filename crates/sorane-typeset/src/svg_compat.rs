@@ -33,10 +33,7 @@ const MAX_SVG_XML_DEPTH: usize = 512;
 
 /// Returns `true` if `c` is a legal XML 1.0 character.
 pub(crate) fn is_valid_xml_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
-    )
+    crate::util::is_valid_xml_char(c)
 }
 
 /// Resolve Mermaid v13 CSS custom properties / CSS Color 5 functions and convert HTML
@@ -869,15 +866,15 @@ fn convert_foreign_object(attrs: &str, inner_html: &str) -> Option<String> {
 }
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    crate::css::values::find_ascii_ci(haystack, needle_lower).is_some()
+    crate::util::find_ascii_ci(haystack, needle_lower).is_some()
 }
 
 fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
-    crate::css::values::find_ascii_ci(haystack, needle_lower)
+    crate::util::find_ascii_ci(haystack, needle_lower)
 }
 
 fn find_tag_close(s: &str) -> Option<usize> {
-    crate::webpub::find_html_tag_end(s)
+    crate::util::find_html_tag_end(s)
 }
 
 fn parse_attr_f32(attrs: &str, name: &str) -> Option<f32> {

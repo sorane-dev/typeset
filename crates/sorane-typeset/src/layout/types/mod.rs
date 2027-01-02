@@ -70,17 +70,7 @@ pub enum PathCommand {
     Close,
 }
 
-/// Supported embedded raster image formats.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum ImageFormat {
-    /// PNG bitmap.
-    Png,
-    /// JPEG bitmap.
-    Jpeg,
-    /// WebP bitmap.
-    Webp,
-}
+pub use crate::util::image_probe::ImageFormat;
 
 /// The axis covered by a semantic table header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -924,35 +914,36 @@ pub(super) fn resolve_horizontal_box_bounds(
     avail_w: f32,
 ) -> (f32, f32) {
     let fs = style.font_size_pt.clamp(6.0, 48.0);
+    let root_fs = style.root_font_size_pt();
     let safe_avail = avail_w.max(24.0);
     let ml_auto = matches!(style.margin.inline_start, LengthPercentage::Auto);
     let mr_auto = matches!(style.margin.inline_end, LengthPercentage::Auto);
     let ml_pt = style
         .margin
         .inline_start
-        .to_pt(fs, 12.0, Some(safe_avail))
+        .to_pt(fs, root_fs, Some(safe_avail))
         .unwrap_or(0.0)
         .max(0.0);
     let mr_pt = style
         .margin
         .inline_end
-        .to_pt(fs, 12.0, Some(safe_avail))
+        .to_pt(fs, root_fs, Some(safe_avail))
         .unwrap_or(0.0)
         .max(0.0);
 
     let mut w = style
         .inline_size
-        .to_pt(fs, 12.0, Some(safe_avail))
+        .to_pt(fs, root_fs, Some(safe_avail))
         .unwrap_or_else(|| (safe_avail - ml_pt - mr_pt).max(24.0));
     if let Some(max_w) = style
         .max_inline_size
-        .and_then(|lp| lp.to_pt(fs, 12.0, Some(safe_avail)))
+        .and_then(|lp| lp.to_pt(fs, root_fs, Some(safe_avail)))
     {
         w = w.min(max_w);
     }
     if let Some(min_w) = style
         .min_inline_size
-        .and_then(|lp| lp.to_pt(fs, 12.0, Some(safe_avail)))
+        .and_then(|lp| lp.to_pt(fs, root_fs, Some(safe_avail)))
     {
         w = w.max(min_w);
     }
@@ -2103,36 +2094,20 @@ pub(super) fn make_box_chrome_items_with_bg(
 
 /// Split a CSS value on top-level commas (outside `(...)` and quoted strings).
 pub(super) fn split_top_level_commas(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut start = 0usize;
-    for (i, ch) in input.char_indices() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                let slice = input[start..i].trim();
-                if !slice.is_empty() {
-                    parts.push(slice);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
+    crate::util::split_top_level_commas_non_empty(input)
+}
+
+/// Effective uniform corner radius (`pt`) applied when clipping/stroking a replaced element.
+pub(in crate::layout) fn effective_replaced_radius(style: &ComputedStyle) -> f32 {
+    if style.border_radii_pt.iter().any(|&r| r > 0.05) {
+        style
+            .border_radii_pt
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+    } else {
+        style.border_radius_pt.max(0.0)
     }
-    let tail = input[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
 }
 
 /// Parse a CSS `object-position` / `background-position` value into normalized `(px, py)` fractions

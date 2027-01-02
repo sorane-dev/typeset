@@ -320,15 +320,7 @@ impl Paginator<'_> {
     }
 
     fn effective_replaced_radius(style: &ComputedStyle) -> f32 {
-        if style.border_radii_pt.iter().any(|&r| r > 0.05) {
-            style
-                .border_radii_pt
-                .iter()
-                .copied()
-                .fold(0.0_f32, f32::max)
-        } else {
-            style.border_radius_pt.max(0.0)
-        }
+        crate::layout::types::effective_replaced_radius(style)
     }
 
     fn compute_replaced_draw_rect(

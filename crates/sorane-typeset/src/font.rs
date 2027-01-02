@@ -323,6 +323,32 @@ pub enum FontRole {
     CjkFallback,
 }
 
+impl FontRole {
+    /// Parse a case-insensitive font role name (`regular`, `bold`, `italic`, `bold-italic`,
+    /// `mono`, or `cjk-fallback`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "regular" => Ok(Self::Regular),
+            "bold" => Ok(Self::Bold),
+            "italic" => Ok(Self::Italic),
+            "bold-italic" | "bold_italic" | "bolditalic" => Ok(Self::BoldItalic),
+            "mono" | "monospace" => Ok(Self::Mono),
+            "cjk" | "cjk-fallback" | "cjk_fallback" => Ok(Self::CjkFallback),
+            other => Err(format!(
+                "unknown font role {other:?}; expected regular, bold, italic, bold-italic, mono, or cjk-fallback"
+            )),
+        }
+    }
+}
+
+impl std::str::FromStr for FontRole {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Scaled vertical font metrics in typographic points (`pt`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct FontMetrics {
@@ -449,6 +475,8 @@ type SimpleShapeLangBuckets = HashMap<Option<String>, SimpleShapeMap>;
 /// Maximum text byte length eligible for memoization in `FontCache` to bound memory.
 const MAX_CACHED_SHAPE_TEXT_BYTES: usize = 4096;
 
+type CachedFontTable = Option<Arc<dyn std::any::Any + Send + Sync>>;
+
 #[derive(Default)]
 struct FontCache {
     charmap: HashMap<(usize, char), Option<u32>>,
@@ -456,7 +484,7 @@ struct FontCache {
     vert_sub: HashMap<(usize, char), bool>,
     shapes: HashMap<ShapeCacheKey, Arc<[CachedRawGlyph]>>,
     simple_shapes: HashMap<(FontId, u8), SimpleShapeLangBuckets>,
-    math_tables: HashMap<usize, Option<Arc<crate::math::OpenTypeMathTable>>>,
+    table_cache: HashMap<(usize, std::any::TypeId), CachedFontTable>,
     simple_shape_count: usize,
     shape_hits: usize,
     shape_misses: usize,
@@ -469,7 +497,7 @@ impl FontCache {
         self.vert_sub.clear();
         self.shapes.clear();
         self.simple_shapes.clear();
-        self.math_tables.clear();
+        self.table_cache.clear();
         self.simple_shape_count = 0;
     }
 }
@@ -2600,20 +2628,27 @@ impl FontBundle {
             .is_some_and(|fr| fr.data_for_tag(skrifa::Tag::new(&tag)).is_some())
     }
 
-    /// Return a lazily cached parsed OpenType `MATH` table for `id`, avoiding repeated full-table
-    /// copies and parses during recursive MathML layout.
-    pub(crate) fn cached_math_table(
+    /// Lazily cache a parsed per-face OpenType table (e.g. `MATH`) without coupling `font`
+    /// to higher-level layout modules.
+    pub(crate) fn get_or_init_table_cache<T: Send + Sync + 'static>(
         &self,
         id: FontId,
-    ) -> Option<Arc<crate::math::OpenTypeMathTable>> {
+        init: impl FnOnce() -> Option<T>,
+    ) -> Option<Arc<T>> {
+        let key = (id.0, std::any::TypeId::of::<T>());
         if let Ok(cache) = self.cache.lock()
-            && let Some(cached) = cache.math_tables.get(&id.0)
+            && let Some(entry) = cache.table_cache.get(&key)
         {
-            return cached.clone();
+            return entry
+                .as_ref()
+                .and_then(|any| Arc::clone(any).downcast::<T>().ok());
         }
-        let parsed = crate::math::OpenTypeMathTable::from_font(self, id).map(Arc::new);
+        let parsed = init().map(Arc::new);
+        let erased: CachedFontTable = parsed
+            .as_ref()
+            .map(|arc| Arc::clone(arc) as Arc<dyn std::any::Any + Send + Sync>);
         if let Ok(mut cache) = self.cache.lock() {
-            cache.math_tables.insert(id.0, parsed.clone());
+            cache.table_cache.insert(key, erased);
         }
         parsed
     }

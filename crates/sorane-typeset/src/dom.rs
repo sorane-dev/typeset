@@ -350,19 +350,7 @@ fn is_valid_xml_name(name: &str) -> bool {
 }
 
 fn push_xml_escaped(raw: &str, out: &mut String) {
-    for ch in raw.chars() {
-        if !crate::svg_compat::is_valid_xml_char(ch) {
-            continue;
-        }
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
+    crate::util::push_xml_escaped(raw, out);
 }
 
 /// Parse an HTML5 document string into a deterministic arena [`Dom`].

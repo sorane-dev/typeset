@@ -133,10 +133,7 @@ impl VerticalStyleCtx {
                     let collapsed = seg.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
                     let mut single = b.clone();
                     single.style.white_space = "normal".to_owned();
-                    single
-                        .style
-                        .custom_properties
-                        .remove("--sorane-text-transform");
+                    single.style.clear_text_transform();
                     self.push_text(&collapsed, &single, fs, &eff_paint, out, item_langs);
                 }
                 if segs.peek().is_some() {
@@ -1094,15 +1091,10 @@ impl Paginator<'_> {
             },
             lang: b.style.lang.clone().or_else(|| ctx.lang.clone()),
             decoration: crate::vertical::VerticalDecorationStyle {
-                decoration_style: if b
+                decoration_style: b
                     .style
-                    .custom_properties
-                    .contains_key("--sorane-local-text-decoration-style")
-                {
-                    b.style.text_decoration_style()
-                } else {
-                    ctx.decoration.decoration_style
-                },
+                    .explicit_text_decoration_style()
+                    .unwrap_or(ctx.decoration.decoration_style),
                 decoration_color: b
                     .style
                     .text_decoration_color()
@@ -1166,10 +1158,7 @@ impl Paginator<'_> {
         {
             if matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
                 let gen_fs = b.style.font_size_pt.clamp(6.0, 36.0);
-                if b.style
-                    .custom_properties
-                    .contains_key("--sorane-content-raw")
-                {
+                if b.style.content_raw().is_some() {
                     let mut depth = self.quote_depth;
                     let res = self.resolve_generated_quote_text(b, &mut depth);
                     self.quote_depth = depth;

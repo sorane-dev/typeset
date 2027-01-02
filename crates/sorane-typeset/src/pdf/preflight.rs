@@ -14,7 +14,7 @@ use crate::{
     layout::{DrawItem, FragmentTree, ImageFormat, ImpositionMode, RectPt, impose_fragment_tree},
     pdf::{
         ColorRenderContext, PdfOptions, PdfStandard, PrepressOptions, color_transform,
-        is_white_paint, pdfx4,
+        is_white_paint, raw_pdf,
     },
     style::{OverprintMode, ProcessingStep},
 };
@@ -153,128 +153,7 @@ impl PreflightReport {
     }
 }
 
-/// Color-space classification extracted from raster image headers without full decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RasterColorSpace {
-    Gray,
-    Rgb,
-    Cmyk,
-}
-
-/// Lightweight metadata extracted from PNG, JPEG, or WebP headers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RasterImageInfo {
-    width: u32,
-    height: u32,
-    color_space: RasterColorSpace,
-}
-
-/// Extract pixel dimensions and color space from PNG, JPEG, or WebP headers without full decode.
-fn raster_image_info(format: ImageFormat, data: &[u8]) -> Option<RasterImageInfo> {
-    match format {
-        ImageFormat::Png => {
-            if data.len() >= 26 && &data[0..8] == b"\x89PNG\r\n\x1a\n" && &data[12..16] == b"IHDR" {
-                let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-                let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-                let color_space = match data[25] {
-                    0 | 4 => RasterColorSpace::Gray,
-                    _ => RasterColorSpace::Rgb,
-                };
-                return (width > 0 && height > 0).then_some(RasterImageInfo {
-                    width,
-                    height,
-                    color_space,
-                });
-            }
-            None
-        }
-        ImageFormat::Jpeg => {
-            if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-                return None;
-            }
-            let mut i = 2usize;
-            while i + 3 < data.len() {
-                while i < data.len() && data[i] != 0xFF {
-                    i += 1;
-                }
-                while i < data.len() && data[i] == 0xFF {
-                    i += 1;
-                }
-                if i >= data.len() {
-                    break;
-                }
-                let marker = data[i];
-                i += 1;
-                if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
-                    continue;
-                }
-                if i + 1 >= data.len() {
-                    break;
-                }
-                let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
-                if seg_len < 2 || i + seg_len > data.len() {
-                    break;
-                }
-                // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
-                let is_sof = matches!(
-                    marker,
-                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-                );
-                if is_sof && seg_len >= 8 && i + 8 <= data.len() {
-                    let height = u32::from(u16::from_be_bytes([data[i + 3], data[i + 4]]));
-                    let width = u32::from(u16::from_be_bytes([data[i + 5], data[i + 6]]));
-                    let color_space = match data[i + 7] {
-                        1 => RasterColorSpace::Gray,
-                        4 => RasterColorSpace::Cmyk,
-                        _ => RasterColorSpace::Rgb,
-                    };
-                    return (width > 0 && height > 0).then_some(RasterImageInfo {
-                        width,
-                        height,
-                        color_space,
-                    });
-                }
-                i += seg_len;
-            }
-            None
-        }
-        ImageFormat::Webp => {
-            if data.len() < 30 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
-                return None;
-            }
-            let dims = match &data[12..16] {
-                b"VP8 " if data.len() >= 30 => {
-                    let w = u32::from(u16::from_le_bytes([data[26], data[27]]) & 0x3FFF);
-                    let h = u32::from(u16::from_le_bytes([data[28], data[29]]) & 0x3FFF);
-                    (w > 0 && h > 0).then_some((w, h))
-                }
-                b"VP8L" if data.len() >= 25 => {
-                    let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
-                    let w = (bits & 0x3FFF) + 1;
-                    let h = ((bits >> 14) & 0x3FFF) + 1;
-                    Some((w, h))
-                }
-                b"VP8X" if data.len() >= 30 => {
-                    let w = 1
-                        + (u32::from(data[24])
-                            | (u32::from(data[25]) << 8)
-                            | (u32::from(data[26]) << 16));
-                    let h = 1
-                        + (u32::from(data[27])
-                            | (u32::from(data[28]) << 8)
-                            | (u32::from(data[29]) << 16));
-                    Some((w, h))
-                }
-                _ => None,
-            };
-            dims.map(|(width, height)| RasterImageInfo {
-                width,
-                height,
-                color_space: RasterColorSpace::Rgb,
-            })
-        }
-    }
-}
+use crate::util::image_probe::{RasterColorSpace, probe_raster_image as raster_image_info};
 
 fn cmyk_tac_pct(c: u8, m: u8, y: u8, k: u8) -> u16 {
     let sum = f32::from(c) + f32::from(m) + f32::from(y) + f32::from(k);
@@ -565,7 +444,10 @@ pub(super) fn preflight_fragment_tree_raw(
                 message: "PdfStandard::PdfX4/PdfX6 requires a 4-channel CMYK 'prtr' ICC profile in PdfOptions::cmyk_profile".to_owned(),
             }),
             Some(icc) => {
-                if let Err(err) = pdfx4::validate_cmyk_output_profile_for_pdfx(icc, options.standard.is_pdfx6()) {
+                if let Err(err) = crate::pdf::pdfx4::validate_cmyk_output_profile_for_pdfx(
+                    icc,
+                    options.standard.is_pdfx6(),
+                ) {
                     state.findings.push(PreflightFinding {
                         code: "X4-11".to_owned(),
                         severity: PreflightSeverity::Error,
@@ -953,7 +835,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
         );
     }
 
-    let Some(startxref_pos) = pdfx4::find_bytes_rpos(pdf, b"startxref") else {
+    let Some(startxref_pos) = raw_pdf::find_bytes_rpos(pdf, b"startxref") else {
         push_err(
             &mut findings,
             "X4-03",
@@ -962,7 +844,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
         );
         return findings;
     };
-    let Some(xref_off) = pdfx4::parse_pdf_usize_after(&pdf[startxref_pos..], b"startxref") else {
+    let Some(xref_off) = raw_pdf::parse_pdf_usize_after(&pdf[startxref_pos..], b"startxref") else {
         push_err(
             &mut findings,
             "X4-03",
@@ -971,7 +853,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
         );
         return findings;
     };
-    let Some(trailer_pos) = pdfx4::find_bytes_rpos(&pdf[..startxref_pos], b"trailer") else {
+    let Some(trailer_pos) = raw_pdf::find_bytes_rpos(&pdf[..startxref_pos], b"trailer") else {
         push_err(
             &mut findings,
             "X4-03",
@@ -980,7 +862,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
         );
         return findings;
     };
-    let Some(trailer_dict) = pdfx4::extract_balanced_dict(pdf, trailer_pos) else {
+    let Some(trailer_dict) = raw_pdf::extract_balanced_dict(pdf, trailer_pos) else {
         push_err(
             &mut findings,
             "X4-03",
@@ -990,7 +872,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
         return findings;
     };
 
-    if pdfx4::dict_has_top_level_key(trailer_dict, b"/Encrypt").is_some() {
+    if raw_pdf::dict_has_top_level_key(trailer_dict, b"/Encrypt").is_some() {
         push_err(
             &mut findings,
             "X4-02",
@@ -998,7 +880,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
             "PDF/X-4 forbids encryption (/Encrypt in trailer)".to_owned(),
         );
     }
-    if pdfx4::dict_has_top_level_key(trailer_dict, b"/ID").is_none() {
+    if raw_pdf::dict_has_top_level_key(trailer_dict, b"/ID").is_none() {
         push_err(
             &mut findings,
             "X4-03",
@@ -1007,7 +889,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
         );
     }
 
-    let offsets = pdfx4::parse_xref_table_offsets(pdf, xref_off);
+    let offsets = raw_pdf::parse_xref_table_offsets(pdf, xref_off);
     if offsets.is_empty() {
         push_err(
             &mut findings,
@@ -1019,10 +901,10 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
     }
 
     // Catalog checks.
-    if let Some(root_obj) = pdfx4::parse_pdf_usize_after(trailer_dict, b"/Root") {
-        if let Some(cat) = pdfx4::find_indirect_obj_dict(pdf, &offsets, root_obj) {
-            if pdfx4::dict_has_top_level_key(cat, b"/AF").is_some()
-                || pdfx4::dict_has_top_level_key(cat, b"/EmbeddedFiles").is_some()
+    if let Some(root_obj) = raw_pdf::parse_pdf_usize_after(trailer_dict, b"/Root") {
+        if let Some(cat) = raw_pdf::find_indirect_obj_dict(pdf, &offsets, root_obj) {
+            if raw_pdf::dict_has_top_level_key(cat, b"/AF").is_some()
+                || raw_pdf::dict_has_top_level_key(cat, b"/EmbeddedFiles").is_some()
             {
                 push_err(
                     &mut findings,
@@ -1031,10 +913,10 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     "PDF/X-4 forbids embedded files (/EmbeddedFiles / /AF)".to_owned(),
                 );
             }
-            if let Some(names_val) = pdfx4::dict_has_top_level_key(cat, b"/Names")
-                && let Some(names_obj) = pdfx4::parse_pdf_usize_after(&names_val, b"")
-                && let Some(names_dict) = pdfx4::find_indirect_obj_dict(pdf, &offsets, names_obj)
-                && pdfx4::dict_has_top_level_key(names_dict, b"/EmbeddedFiles").is_some()
+            if let Some(names_val) = raw_pdf::dict_has_top_level_key(cat, b"/Names")
+                && let Some(names_obj) = raw_pdf::parse_pdf_usize_after(&names_val, b"")
+                && let Some(names_dict) = raw_pdf::find_indirect_obj_dict(pdf, &offsets, names_obj)
+                && raw_pdf::dict_has_top_level_key(names_dict, b"/EmbeddedFiles").is_some()
             {
                 push_err(
                     &mut findings,
@@ -1043,7 +925,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     "PDF/X-4 forbids /Names /EmbeddedFiles".to_owned(),
                 );
             }
-            if pdfx4::dict_has_top_level_key(cat, b"/OpenAction").is_some() {
+            if raw_pdf::dict_has_top_level_key(cat, b"/OpenAction").is_some() {
                 push_err(
                     &mut findings,
                     "X4-05",
@@ -1053,7 +935,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
             }
 
             // OutputIntents
-            match pdfx4::dict_has_top_level_key(cat, b"/OutputIntents") {
+            match raw_pdf::dict_has_top_level_key(cat, b"/OutputIntents") {
                 None => push_err(
                     &mut findings,
                     "X4-10",
@@ -1061,10 +943,11 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     "missing /OutputIntents in /Catalog".to_owned(),
                 ),
                 Some(oi_arr) => {
-                    if let Some(oi_obj) = pdfx4::parse_pdf_usize_after(&oi_arr, b"[")
-                        && let Some(oi_dict) = pdfx4::find_indirect_obj_dict(pdf, &offsets, oi_obj)
+                    if let Some(oi_obj) = raw_pdf::parse_pdf_usize_after(&oi_arr, b"[")
+                        && let Some(oi_dict) =
+                            raw_pdf::find_indirect_obj_dict(pdf, &offsets, oi_obj)
                     {
-                        if pdfx4::dict_has_top_level_key(oi_dict, b"/S").as_deref()
+                        if raw_pdf::dict_has_top_level_key(oi_dict, b"/S").as_deref()
                             != Some(b"/GTS_PDFX")
                         {
                             push_err(
@@ -1074,7 +957,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                                 "OutputIntent missing /S /GTS_PDFX".to_owned(),
                             );
                         }
-                        if pdfx4::dict_has_top_level_key(oi_dict, b"/OutputConditionIdentifier")
+                        if raw_pdf::dict_has_top_level_key(oi_dict, b"/OutputConditionIdentifier")
                             .is_none()
                         {
                             push_err(
@@ -1084,8 +967,8 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                                 "OutputIntent missing /OutputConditionIdentifier".to_owned(),
                             );
                         }
-                        match pdfx4::dict_has_top_level_key(oi_dict, b"/DestOutputProfile")
-                            .and_then(|v| pdfx4::parse_pdf_usize_after(&v, b""))
+                        match raw_pdf::dict_has_top_level_key(oi_dict, b"/DestOutputProfile")
+                            .and_then(|v| raw_pdf::parse_pdf_usize_after(&v, b""))
                         {
                             None => push_err(
                                 &mut findings,
@@ -1095,9 +978,9 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                             ),
                             Some(icc_obj) => {
                                 if let Some(icc_dict) =
-                                    pdfx4::find_indirect_obj_dict(pdf, &offsets, icc_obj)
+                                    raw_pdf::find_indirect_obj_dict(pdf, &offsets, icc_obj)
                                 {
-                                    if pdfx4::dict_has_top_level_key(icc_dict, b"/N").as_deref()
+                                    if raw_pdf::dict_has_top_level_key(icc_dict, b"/N").as_deref()
                                         != Some(b"4")
                                     {
                                         push_err(
@@ -1130,8 +1013,8 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
             }
 
             // XMP Metadata
-            match pdfx4::dict_has_top_level_key(cat, b"/Metadata")
-                .and_then(|v| pdfx4::parse_pdf_usize_after(&v, b""))
+            match raw_pdf::dict_has_top_level_key(cat, b"/Metadata")
+                .and_then(|v| raw_pdf::parse_pdf_usize_after(&v, b""))
             {
                 None => push_err(
                     &mut findings,
@@ -1141,10 +1024,10 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 ),
                 Some(meta_obj) => {
                     if let Some(meta_slice) =
-                        pdfx4::read_indirect_obj_slice(pdf, &offsets, meta_obj)
+                        raw_pdf::read_indirect_obj_slice(pdf, &offsets, meta_obj)
                     {
-                        if let Some(meta_dict) = pdfx4::extract_balanced_dict(meta_slice, 0)
-                            && pdfx4::dict_has_top_level_key(meta_dict, b"/Filter").is_some()
+                        if let Some(meta_dict) = raw_pdf::extract_balanced_dict(meta_slice, 0)
+                            && raw_pdf::dict_has_top_level_key(meta_dict, b"/Filter").is_some()
                         {
                             push_err(
                                 &mut findings,
@@ -1194,11 +1077,11 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
     }
 
     // Info dictionary checks.
-    if let Some(info_obj) = pdfx4::parse_pdf_usize_after(trailer_dict, b"/Info")
-        && let Some(info_dict) = pdfx4::find_indirect_obj_dict(pdf, &offsets, info_obj)
+    if let Some(info_obj) = raw_pdf::parse_pdf_usize_after(trailer_dict, b"/Info")
+        && let Some(info_dict) = raw_pdf::find_indirect_obj_dict(pdf, &offsets, info_obj)
     {
         let expected_info_ver: &[u8] = if is_pdfx6 { b"(PDF/X-6)" } else { b"(PDF/X-4)" };
-        if pdfx4::dict_has_top_level_key(info_dict, b"/GTS_PDFXVersion").as_deref()
+        if raw_pdf::dict_has_top_level_key(info_dict, b"/GTS_PDFXVersion").as_deref()
             != Some(expected_info_ver)
         {
             push_err(
@@ -1211,7 +1094,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 ),
             );
         }
-        let trapped = pdfx4::dict_has_top_level_key(info_dict, b"/Trapped");
+        let trapped = raw_pdf::dict_has_top_level_key(info_dict, b"/Trapped");
         if !matches!(trapped.as_deref(), Some(b"/False") | Some(b"/True")) {
             push_err(
                 &mut findings,
@@ -1220,7 +1103,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 "/Info /Trapped must be /False or /True".to_owned(),
             );
         }
-        if pdfx4::dict_has_top_level_key(info_dict, b"/ModDate").is_none() {
+        if raw_pdf::dict_has_top_level_key(info_dict, b"/ModDate").is_none() {
             push_err(
                 &mut findings,
                 "X4-22",
@@ -1228,7 +1111,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 "/Info missing /ModDate".to_owned(),
             );
         }
-        if pdfx4::dict_has_top_level_key(info_dict, b"/Title").is_none() {
+        if raw_pdf::dict_has_top_level_key(info_dict, b"/Title").is_none() {
             push_err(
                 &mut findings,
                 "X4-22",
@@ -1248,13 +1131,13 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
     // Object-level scans across all active xref entries.
     let mut page_seq = 0usize;
     for &obj_num in offsets.keys() {
-        let Some(slice) = pdfx4::read_indirect_obj_slice(pdf, &offsets, obj_num) else {
+        let Some(slice) = raw_pdf::read_indirect_obj_slice(pdf, &offsets, obj_num) else {
             continue;
         };
-        let Some(dict) = pdfx4::extract_balanced_dict(slice, 0) else {
+        let Some(dict) = raw_pdf::extract_balanced_dict(slice, 0) else {
             continue;
         };
-        if pdfx4::dict_has_top_level_key(dict, b"/Filter")
+        if raw_pdf::dict_has_top_level_key(dict, b"/Filter")
             .is_some_and(|v| v.windows(10).any(|w| w == b"/LZWDecode"))
         {
             push_err(
@@ -1264,7 +1147,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 format!("object {obj_num} uses forbidden /LZWDecode filter"),
             );
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/OPI").is_some() {
+        if raw_pdf::dict_has_top_level_key(dict, b"/OPI").is_some() {
             push_err(
                 &mut findings,
                 "X4-18",
@@ -1272,8 +1155,8 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 format!("object {obj_num} contains forbidden /OPI external reference"),
             );
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/JavaScript").is_some()
-            || pdfx4::dict_has_top_level_key(dict, b"/JS").is_some()
+        if raw_pdf::dict_has_top_level_key(dict, b"/JavaScript").is_some()
+            || raw_pdf::dict_has_top_level_key(dict, b"/JS").is_some()
         {
             push_err(
                 &mut findings,
@@ -1282,7 +1165,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 format!("object {obj_num} contains forbidden JavaScript"),
             );
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/Subtype").as_deref() == Some(b"/Link") {
+        if raw_pdf::dict_has_top_level_key(dict, b"/Subtype").as_deref() == Some(b"/Link") {
             push_err(
                 &mut findings,
                 "X4-19",
@@ -1292,7 +1175,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 ),
             );
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/ColorSpace").as_deref() == Some(b"/DeviceRGB") {
+        if raw_pdf::dict_has_top_level_key(dict, b"/ColorSpace").as_deref() == Some(b"/DeviceRGB") {
             push_err(
                 &mut findings,
                 "X4-12",
@@ -1300,8 +1183,8 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 format!("object {obj_num} uses uncalibrated /DeviceRGB under CMYK OutputIntent"),
             );
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/OCG") {
-            if pdfx4::dict_has_top_level_key(dict, b"/Name").is_none() {
+        if raw_pdf::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/OCG") {
+            if raw_pdf::dict_has_top_level_key(dict, b"/Name").is_none() {
                 push_err(
                     &mut findings,
                     "X4-24",
@@ -1311,9 +1194,9 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     ),
                 );
             }
-            if let Some(gts_raw) = pdfx4::dict_has_top_level_key(dict, b"/GTS_Metadata")
-                && let Some(gts_dict) = pdfx4::extract_balanced_dict(&gts_raw, 0)
-                && pdfx4::dict_has_top_level_key(gts_dict, b"/GTS_ProcStepsGroup").is_none()
+            if let Some(gts_raw) = raw_pdf::dict_has_top_level_key(dict, b"/GTS_Metadata")
+                && let Some(gts_dict) = raw_pdf::extract_balanced_dict(&gts_raw, 0)
+                && raw_pdf::dict_has_top_level_key(gts_dict, b"/GTS_ProcStepsGroup").is_none()
             {
                 push_err(
                     &mut findings,
@@ -1325,8 +1208,8 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 );
             }
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/ExtGState")
-            && let Some(opm_raw) = pdfx4::dict_has_top_level_key(dict, b"/OPM")
+        if raw_pdf::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/ExtGState")
+            && let Some(opm_raw) = raw_pdf::dict_has_top_level_key(dict, b"/OPM")
             && opm_raw.as_slice() != b"0"
             && opm_raw.as_slice() != b"1"
         {
@@ -1340,11 +1223,11 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 ),
             );
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/Catalog")
-            && let Some(ocp_raw) = pdfx4::dict_has_top_level_key(dict, b"/OCProperties")
-            && let Some(ocp_dict) = pdfx4::extract_balanced_dict(&ocp_raw, 0)
+        if raw_pdf::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/Catalog")
+            && let Some(ocp_raw) = raw_pdf::dict_has_top_level_key(dict, b"/OCProperties")
+            && let Some(ocp_dict) = raw_pdf::extract_balanced_dict(&ocp_raw, 0)
         {
-            if pdfx4::dict_has_top_level_key(ocp_dict, b"/OCGs").is_none() {
+            if raw_pdf::dict_has_top_level_key(ocp_dict, b"/OCGs").is_none() {
                 push_err(
                     &mut findings,
                     "X4-24",
@@ -1352,8 +1235,8 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     "/Catalog /OCProperties missing required /OCGs array".to_owned(),
                 );
             }
-            match pdfx4::dict_has_top_level_key(ocp_dict, b"/D")
-                .and_then(|d| pdfx4::extract_balanced_dict(&d, 0).map(|s| s.to_vec()))
+            match raw_pdf::dict_has_top_level_key(ocp_dict, b"/D")
+                .and_then(|d| raw_pdf::extract_balanced_dict(&d, 0).map(|s| s.to_vec()))
             {
                 None => push_err(
                     &mut findings,
@@ -1362,7 +1245,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     "/Catalog /OCProperties missing required default configuration /D".to_owned(),
                 ),
                 Some(d_dict) => {
-                    if pdfx4::dict_has_top_level_key(&d_dict, b"/Order").is_none() {
+                    if raw_pdf::dict_has_top_level_key(&d_dict, b"/Order").is_none() {
                         push_err(
                             &mut findings,
                             "X4-24",
@@ -1370,7 +1253,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                             "/Catalog /OCProperties /D missing /Order array".to_owned(),
                         );
                     }
-                    if let Some(bs) = pdfx4::dict_has_top_level_key(&d_dict, b"/BaseState")
+                    if let Some(bs) = raw_pdf::dict_has_top_level_key(&d_dict, b"/BaseState")
                         && bs.as_slice() != b"/ON"
                     {
                         push_err(
@@ -1386,12 +1269,12 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                 }
             }
         }
-        if pdfx4::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/Page") {
+        if raw_pdf::dict_has_top_level_key(dict, b"/Type").as_deref() == Some(b"/Page") {
             page_seq += 1;
-            let trim_raw = pdfx4::dict_has_top_level_key(dict, b"/TrimBox");
-            let art_raw = pdfx4::dict_has_top_level_key(dict, b"/ArtBox");
-            let bleed_raw = pdfx4::dict_has_top_level_key(dict, b"/BleedBox");
-            let media_raw = pdfx4::dict_has_top_level_key(dict, b"/MediaBox");
+            let trim_raw = raw_pdf::dict_has_top_level_key(dict, b"/TrimBox");
+            let art_raw = raw_pdf::dict_has_top_level_key(dict, b"/ArtBox");
+            let bleed_raw = raw_pdf::dict_has_top_level_key(dict, b"/BleedBox");
+            let media_raw = raw_pdf::dict_has_top_level_key(dict, b"/MediaBox");
 
             if trim_raw.is_none() {
                 push_err(
@@ -1450,7 +1333,7 @@ fn audit_pdfx_bytes_inner(pdf: &[u8], is_pdfx6: bool) -> Vec<PreflightFinding> {
                     }
                 }
             }
-            match pdfx4::dict_has_top_level_key(dict, b"/Group") {
+            match raw_pdf::dict_has_top_level_key(dict, b"/Group") {
                 None => push_err(
                     &mut findings,
                     "X4-23",
@@ -1514,18 +1397,7 @@ pub fn preflight_pdf(
 }
 
 fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    crate::util::escape_html_text(s)
 }
 
 /// Render a [`PreflightReport`] as a deterministic, self-contained HTML press-readiness certificate

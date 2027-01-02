@@ -3,28 +3,7 @@
 use super::*;
 
 pub(in crate::layout) fn find_matching_paren(s: &str, open_paren_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    for (rel, ch) in s[open_paren_idx..].char_indices() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(open_paren_idx + rel);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::util::find_matching_paren_at(s, open_paren_idx)
 }
 
 /// Emit one or more comma-separated CSS `background-image` layers (painted back-to-front per CSS
@@ -2060,81 +2039,7 @@ pub(in crate::layout) fn detect_raster_dimensions(
     data: &[u8],
     format: ImageFormat,
 ) -> Option<(u32, u32)> {
-    match format {
-        ImageFormat::Png => {
-            const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-            if data.len() < 24 || &data[0..8] != SIG {
-                return None;
-            }
-            let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-            let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-            (w > 0 && h > 0).then_some((w, h))
-        }
-        ImageFormat::Jpeg => {
-            if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-                return None;
-            }
-            let mut pos = 2usize;
-            while pos + 4 < data.len() {
-                if data[pos] != 0xFF {
-                    pos += 1;
-                    continue;
-                }
-                while pos < data.len() && data[pos] == 0xFF {
-                    pos += 1;
-                }
-                if pos >= data.len() {
-                    break;
-                }
-                let marker = data[pos];
-                pos += 1;
-                if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
-                    continue;
-                }
-                if pos + 2 > data.len() {
-                    break;
-                }
-                let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-                if seg_len < 2 || pos + seg_len > data.len() {
-                    break;
-                }
-                if matches!(marker, 0xC0..=0xC2) && pos + 7 <= data.len() {
-                    let h = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as u32;
-                    let w = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
-                    return (w > 0 && h > 0).then_some((w, h));
-                }
-                pos += seg_len;
-            }
-            None
-        }
-        ImageFormat::Webp => {
-            if data.len() < 30 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
-                return None;
-            }
-            match &data[12..16] {
-                b"VP8X" if data.len() >= 30 => {
-                    let w = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
-                    let h = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
-                    (w > 0 && h > 0).then_some((w, h))
-                }
-                b"VP8L" if data.len() >= 25 && data[20] == 0x2F => {
-                    let b0 = u32::from(data[21]);
-                    let b1 = u32::from(data[22]);
-                    let b2 = u32::from(data[23]);
-                    let b3 = u32::from(data[24]);
-                    let w = 1 + (((b1 & 0x3F) << 8) | b0);
-                    let h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6));
-                    (w > 0 && h > 0).then_some((w, h))
-                }
-                b"VP8 " if data.len() >= 30 => {
-                    let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
-                    let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
-                    (w > 0 && h > 0).then_some((w, h))
-                }
-                _ => None,
-            }
-        }
-    }
+    crate::util::image_probe::detect_raster_dimensions(data, format)
 }
 
 /// Shared SVG font database handle (`()` when built without the `svg` feature).
