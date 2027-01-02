@@ -1864,7 +1864,7 @@ impl<'a> Paginator<'a> {
             return;
         }
 
-        // Handle page floats (`float: top | bottom | block-start | block-end`).
+        // Handle page floats (`float: top | bottom | block-start | block-end | snap-block`).
         if !self.doc.reading_progression.is_vertical()
             && matches!(
                 b.style.float,
@@ -1872,10 +1872,42 @@ impl<'a> Paginator<'a> {
                     | FloatValue::BlockStart
                     | FloatValue::Bottom
                     | FloatValue::BlockEnd
+                    | FloatValue::SnapBlock
             )
         {
-            let is_top = matches!(b.style.float, FloatValue::Top | FloatValue::BlockStart);
             let mut fl = self.prepare_page_float(b);
+            if b.style.float == FloatValue::SnapBlock {
+                let content_h = self.current.content_h();
+                let snap_zone = (content_h * 0.25).max(36.0);
+                let top_extra = fl.height_pt + 8.0;
+                let bot_extra = fl.height_pt + 6.0;
+                if (!self.current.has_content
+                    || self.current.cursor_y <= self.current.content_y() + snap_zone)
+                    && self.current.remaining_h() >= fl.height_pt
+                {
+                    shift_draw_items_y(&mut fl.items, self.current.cursor_y);
+                    self.current.items.extend(fl.items);
+                    self.current.cursor_y += top_extra;
+                    self.current.col_top_y = self.current.cursor_y;
+                    self.current.col_max_y = self.current.cursor_y;
+                    self.current.has_content = true;
+                } else if self.current.remaining_h() >= bot_extra
+                    && self.current.remaining_h() <= bot_extra + snap_zone
+                {
+                    self.current.bottom_float_h += bot_extra;
+                    self.current.bottom_floats.push(fl);
+                    self.current.has_content = true;
+                } else if self.current.remaining_h() >= fl.height_pt {
+                    shift_draw_items_y(&mut fl.items, self.current.cursor_y);
+                    self.current.items.extend(fl.items);
+                    self.current.cursor_y += top_extra;
+                    self.current.has_content = true;
+                } else {
+                    self.deferred_top_floats.push(fl);
+                }
+                return;
+            }
+            let is_top = matches!(b.style.float, FloatValue::Top | FloatValue::BlockStart);
             if is_top {
                 let extra = fl.height_pt + 8.0;
                 if (!self.current.has_content

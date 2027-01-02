@@ -508,6 +508,7 @@ fn run_project_config_mode(
         }),
         reading_order,
         resources: Vec::new(),
+        prepress: None,
     };
 
     let mut merged_css: Vec<String> = Vec::new();
@@ -856,6 +857,7 @@ fn run_epub_project_config_mode(
         }),
         reading_order,
         resources: Vec::new(),
+        prepress: None,
     };
 
     let mut merged_css: Vec<String> = Vec::new();

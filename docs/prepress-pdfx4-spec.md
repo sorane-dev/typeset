@@ -253,3 +253,11 @@ When `PrepressOptions::convert_rgb_to_cmyk` (`--convert-rgb-to-cmyk`) is enabled
 - Embeds `/OutputIntents` with `/S /GTS_PDFX`, `/DestOutputProfile`, and `/OutputConditionIdentifier`, writes `PDF/X-6` XMP metadata (`pdfxid:GTS_PDFXVersion`) + `/Info /GTS_PDFXVersion (PDF/X-6)`, and strips forbidden interactive/encryption features.
 - Verified structurally by `audit_pdfx6_bytes(&[u8]) -> Vec<PreflightFinding>` (`X6-*` conformance checks).
 
+### 8.4 WebPub Manifest `"sorane:prepress"` Propagation
+
+`WebPubManifest::prepress` (`"sorane:prepress"` in `publication.json`, emitted from `sorane-mark` `[publication.prepress]`) accepts `bleed`, `marks`, `marks_style`, `imposition`, `binding`, `signature_pages`, `collation_marks`, `color_bars`, `page_info`, `pdf_standard`, `cmyk_profile`, `output_intent_name`, `convert_rgb_to_cmyk`, and `overprint_black_text`.
+
+- **CSS defaults**: `WebPubPrepress::to_page_css()` strictly sanitizes `bleed` (`0` or non-negative length with `mm|cm|in|pt|pc|px|Q`, max 24 chars) and `marks` (`none | crop | cross | crop cross | cross crop`) and injects `@page { ... }` before `resource_css`, so stylesheet/chapter rules can override manifest defaults.
+- **CLI / API precedence**: `WebPubPrepress::apply_defaults()` populates only unset/default fields on `PrepressOptions` and `PdfOptions`; explicit caller or CLI flags always take precedence.
+
+

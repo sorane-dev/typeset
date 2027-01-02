@@ -686,6 +686,8 @@ pub enum FloatValue {
     InlineStart,
     /// Logical inline-end float (`inline-end`).
     InlineEnd,
+    /// Page float snapping to nearest block edge (`snap-block`).
+    SnapBlock,
 }
 
 /// CSS `border-style` keyword.

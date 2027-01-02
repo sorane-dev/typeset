@@ -631,6 +631,7 @@ fn webpub_propagates_chapter_meta_and_embeds_pdf_a3_attachments() {
             },
         ],
         resources: Vec::new(),
+        prepress: None,
     };
     let chapters = vec![
         (

@@ -195,6 +195,7 @@ fn technical_book_epub_multichapter_code_tables_svg_math_images_footnotes() {
             },
         ],
         resources: Vec::new(),
+        prepress: None,
     };
 
     let ch1 = format!(
@@ -344,6 +345,7 @@ fn japanese_vertical_book_epub_rtl_ruby_tcy_bouten_ivs_and_code_island() {
             },
         ],
         resources: Vec::new(),
+        prepress: None,
     };
 
     let ch1 = r#"<!doctype html><html lang="ja"><head><title>第一章　縦組の基礎</title></head><body>

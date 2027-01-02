@@ -64,6 +64,170 @@ pub struct WebPubLink {
     pub page_break_before: Option<String>,
 }
 
+/// Optional `"sorane:prepress"` metadata block emitted by `sorane-mark` in `publication.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebPubPrepress {
+    /// CSS `@page` bleed width (e.g. `"3mm"`, `"8.5pt"`).
+    pub bleed: Option<String>,
+    /// CSS `@page` printer marks (`"none"`, `"crop"`, `"cross"`, `"crop cross"`, `"cross crop"`).
+    pub marks: Option<String>,
+    /// Print mark geometry style (`"western"` or `"japanese"`).
+    pub marks_style: Option<String>,
+    /// Sheetfed imposition mode (`"none"`, `"spread"`, `"booklet"`).
+    pub imposition: Option<String>,
+    /// Physical binding side (`"left"` or `"right"`).
+    pub binding: Option<String>,
+    /// Pages per signature for booklet imposition (折り丁).
+    pub signature_pages: Option<u16>,
+    /// Emit stepped spine collation marks (背丁).
+    #[serde(default)]
+    pub collation_marks: bool,
+    /// Emit print color bars.
+    #[serde(default)]
+    pub color_bars: bool,
+    /// Emit page info slug outside `/BleedBox`.
+    #[serde(default)]
+    pub page_info: bool,
+    /// Target PDF conformance standard (`"pdfa-2b"`, `"pdfx-4"`, etc.).
+    pub pdf_standard: Option<String>,
+    /// Path or identifier of CMYK ICC OutputIntent profile.
+    pub cmyk_profile: Option<String>,
+    /// OutputIntent condition identifier string.
+    pub output_intent_name: Option<String>,
+    /// Convert sRGB paints to CMYK via the ICC CMM.
+    #[serde(default)]
+    pub convert_rgb_to_cmyk: bool,
+    /// Optional override for automatic K100% black text overprint.
+    #[serde(default)]
+    pub overprint_black_text: Option<bool>,
+}
+
+fn sanitize_manifest_bleed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return None;
+    }
+    if trimmed == "0" {
+        return Some("0".to_owned());
+    }
+    let unit_start = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|&idx| idx > 0)?;
+    let (num, unit) = trimmed.split_at(unit_start);
+    if num.starts_with('.') || num.ends_with('.') || num.matches('.').count() > 1 {
+        return None;
+    }
+    let norm_unit = if unit.eq_ignore_ascii_case("q") {
+        "Q"
+    } else {
+        match unit.to_ascii_lowercase().as_str() {
+            "mm" => "mm",
+            "cm" => "cm",
+            "in" => "in",
+            "pt" => "pt",
+            "pc" => "pc",
+            "px" => "px",
+            _ => return None,
+        }
+    };
+    Some(format!("{num}{norm_unit}"))
+}
+
+fn sanitize_manifest_marks(raw: &str) -> Option<String> {
+    let normalized = raw
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    match normalized.as_str() {
+        "none" | "crop" | "cross" | "crop cross" | "cross crop" => Some(normalized),
+        _ => None,
+    }
+}
+
+impl WebPubPrepress {
+    /// Emit a strictly sanitized default `@page { bleed: ...; marks: ...; }` stylesheet snippet.
+    pub fn to_page_css(&self) -> Option<String> {
+        let mut decls = Vec::new();
+        if let Some(bleed) = self.bleed.as_deref().and_then(sanitize_manifest_bleed) {
+            decls.push(format!("bleed: {bleed};"));
+        }
+        if let Some(marks) = self.marks.as_deref().and_then(sanitize_manifest_marks) {
+            decls.push(format!("marks: {marks};"));
+        }
+        (!decls.is_empty()).then(|| format!("@page {{ {} }}\n", decls.join(" ")))
+    }
+
+    /// Apply manifest prepress defaults onto `prepress` and `pdf_options` without overriding
+    /// explicit caller/CLI settings.
+    pub fn apply_defaults(&self, prepress: &mut PrepressOptions, pdf_options: &mut PdfOptions) {
+        if prepress.marks_style.is_none()
+            && let Some(raw) = self.marks_style.as_deref()
+        {
+            prepress.marks_style = match raw.trim().to_ascii_lowercase().as_str() {
+                "western" => Some(crate::style::MarkStyle::Western),
+                "japanese" => Some(crate::style::MarkStyle::Japanese),
+                _ => None,
+            };
+        }
+        if prepress.imposition.is_none()
+            && let Some(raw) = self.imposition.as_deref()
+        {
+            let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                "spread" => Some(crate::layout::ImpositionMode::Spread),
+                "booklet" => Some(crate::layout::ImpositionMode::Booklet),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                let binding = match self
+                    .binding
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("right") => crate::layout::BindingSide::Right,
+                    _ => crate::layout::BindingSide::Left,
+                };
+                let mut imp = crate::layout::ImpositionOptions::new(mode)
+                    .with_binding(binding)
+                    .with_collation_marks(self.collation_marks);
+                if let Some(sig) = self.signature_pages
+                    && sig >= 4
+                {
+                    imp = imp.with_signature_pages(usize::from(sig));
+                }
+                prepress.imposition = Some(imp);
+            }
+        }
+        prepress.color_bars |= self.color_bars;
+        prepress.page_info |= self.page_info;
+        prepress.convert_rgb_to_cmyk |= self.convert_rgb_to_cmyk;
+        if let Some(v) = self.overprint_black_text
+            && prepress.overprint_black_text
+        {
+            prepress.overprint_black_text = v;
+        }
+        if pdf_options.standard == crate::pdf::PdfStandard::Default
+            && let Some(raw) = self.pdf_standard.as_deref()
+        {
+            pdf_options.standard = match raw.trim().to_ascii_lowercase().as_str() {
+                "pdfa-2b" | "pdf/a-2b" => crate::pdf::PdfStandard::PdfA2b,
+                "pdfa-3b" | "pdf/a-3b" => crate::pdf::PdfStandard::PdfA3b,
+                "pdfa-4" | "pdf/a-4" => crate::pdf::PdfStandard::PdfA4,
+                "pdfx-4" | "pdf/x-4" => crate::pdf::PdfStandard::PdfX4,
+                "pdfx-6" | "pdf/x-6" => crate::pdf::PdfStandard::PdfX6,
+                "pdfua-1" | "pdf/ua-1" => crate::pdf::PdfStandard::PdfUa1,
+                _ => crate::pdf::PdfStandard::Default,
+            };
+        }
+        if pdf_options.output_intent_name.is_none() && self.output_intent_name.is_some() {
+            pdf_options.output_intent_name = self.output_intent_name.clone();
+        }
+    }
+}
+
 /// Parsed W3C / Vivliostyle Web Publication Manifest (`publication.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebPubManifest {
@@ -82,6 +246,13 @@ pub struct WebPubManifest {
     /// Shared auxiliary resources such as CSS stylesheets (`resources`).
     #[serde(default)]
     pub resources: Vec<WebPubLink>,
+    /// Optional `sorane-mark` prepress metadata (`sorane:prepress`).
+    #[serde(
+        default,
+        rename = "sorane:prepress",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prepress: Option<WebPubPrepress>,
 }
 
 /// Parse a `publication.json` Web Publication Manifest string into a [`WebPubManifest`].
@@ -594,6 +765,13 @@ pub fn combine_webpub_chapters(
         .collect();
 
     let mut merged_css: Vec<String> = Vec::new();
+    if let Some(page_css) = manifest
+        .prepress
+        .as_ref()
+        .and_then(WebPubPrepress::to_page_css)
+    {
+        push_unique_css(&mut merged_css, &page_css);
+    }
     for css in resource_css {
         push_unique_css(&mut merged_css, css);
     }
@@ -787,6 +965,10 @@ pub fn render_webpub_chapters_to_pdf_with_prepress(
     let tree = paginate_document(&doc, &effective_fonts)?;
 
     let mut effective_opts = pdf_options.clone();
+    let mut effective_prepress = prepress.clone();
+    if let Some(ref manifest_prepress) = manifest.prepress {
+        manifest_prepress.apply_defaults(&mut effective_prepress, &mut effective_opts);
+    }
     if effective_opts.title.is_none() {
         effective_opts.title = manifest.name.clone();
     }
@@ -801,7 +983,7 @@ pub fn render_webpub_chapters_to_pdf_with_prepress(
         &effective_fonts,
         &effective_opts,
         &effective_meta,
-        prepress,
+        &effective_prepress,
     )?;
     Ok((tree, pdf_bytes))
 }
