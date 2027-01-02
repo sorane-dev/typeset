@@ -90,9 +90,7 @@ pub fn parse_webpub_manifest(json_str: &str) -> Result<WebPubManifest, TypesetEr
         .map_err(|e| TypesetError::WebPub(format!("failed to parse publication.json: {e}")))
 }
 
-fn escape_html_attr(raw: &str) -> String {
-    crate::util::escape_html_text(raw)
-}
+use crate::util::escape_html_text as escape_html_attr;
 
 fn extract_body_inner_html(html: &str) -> &str {
     let bytes = html.as_bytes();
@@ -473,7 +471,7 @@ fn rewrite_chapter_html_attrs(
         // Skip raw text bodies (`<script>`, `<style>`, `<textarea>`).
         if matches!(tag_name_lower.as_str(), "script" | "style" | "textarea") {
             let close_pat = format!("</{tag_name_lower}");
-            let raw_end = crate::css::values::find_ascii_ci(&body[i..], &close_pat)
+            let raw_end = crate::util::find_ascii_ci(&body[i..], &close_pat)
                 .map(|p| i + p)
                 .unwrap_or(body.len());
             out.push_str(&body[i..raw_end]);
@@ -984,7 +982,7 @@ pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Pat
                 || tag_name.eq_ignore_ascii_case("title")
             {
                 let close_pat = format!("</{}", tag_name.to_ascii_lowercase());
-                let raw_end = crate::css::values::find_ascii_ci(&html[cursor..], &close_pat)
+                let raw_end = crate::util::find_ascii_ci(&html[cursor..], &close_pat)
                     .map(|p| cursor + p)
                     .unwrap_or(bytes.len());
                 out.push_str(&html[cursor..raw_end]);
@@ -1031,8 +1029,7 @@ pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Pat
                 break;
             };
             let css_start = lt + 6 + gt_rel + 1;
-            let Some(close_rel) = crate::css::values::find_ascii_ci(&out[css_start..], "</style>")
-            else {
+            let Some(close_rel) = crate::util::find_ascii_ci(&out[css_start..], "</style>") else {
                 final_out.push_str(&out[lt..]);
                 break;
             };
@@ -1054,9 +1051,7 @@ pub fn inline_local_images_in_html(html: &str, base_dir: &Path, canon_root: &Pat
     final_out
 }
 
-pub(crate) fn find_html_tag_end(s: &str) -> Option<usize> {
-    crate::util::find_html_tag_end(s)
-}
+pub(crate) use crate::util::find_html_tag_end;
 
 fn rewrite_img_src_tag(
     tag: &str,
@@ -1215,7 +1210,7 @@ fn inline_local_images_in_css_with_budget(
     cache: &mut BTreeMap<PathBuf, Option<String>>,
     total_bytes: &mut usize,
 ) -> String {
-    if crate::css::values::find_ascii_ci(css, "url(").is_none() {
+    if crate::util::find_ascii_ci(css, "url(").is_none() {
         return css.to_owned();
     }
 

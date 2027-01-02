@@ -663,9 +663,7 @@ fn parse_content_items_from_parser(parser: &mut Parser<'_>) -> Vec<ContentItem> 
     items
 }
 
-fn split_top_level_commas(raw: &str) -> Vec<&str> {
-    crate::util::split_top_level_commas(raw)
-}
+use crate::util::split_top_level_commas;
 
 fn unquote_css_str(raw: &str) -> String {
     let t = raw.trim();
@@ -1015,10 +1013,6 @@ fn resolve_vars_inner<'a>(
 }
 
 /// ASCII case-insensitive substring search returning the byte offset of the first match.
-pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    crate::util::find_ascii_ci(haystack, needle)
-}
+use crate::util::find_ascii_ci;
 
-fn find_matching_paren(raw: &str) -> Option<usize> {
-    crate::util::find_matching_paren(raw)
-}
+use crate::util::find_matching_paren;

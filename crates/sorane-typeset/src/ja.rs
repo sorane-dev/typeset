@@ -970,3 +970,60 @@ pub fn ja_gojuon_group_heading(raw: &str) -> (u8, &'static str) {
         _ => (10, "英数・記号"),
     }
 }
+
+/// Partition warichu (割注) text into `(first_half, second_half, full_chunk)` slices bounded by
+/// `first_capacity` (grapheme clusters per sub-line on the first chunk) and `next_capacity`
+/// (on subsequent chunks), respecting JLREQ strict kinsoku and inseparable pairs.
+pub(crate) fn split_warichu_chunks(
+    text: &str,
+    first_capacity: usize,
+    next_capacity: usize,
+) -> Vec<(&str, &str, &str)> {
+    let boundaries: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new()
+        .segment_str(text)
+        .collect();
+    let count = boundaries.len().saturating_sub(1);
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let legal = |idx: usize| {
+        let (a, b) = text.split_at(boundaries[idx]);
+        let (Some(l), Some(r)) = (a.chars().next_back(), b.chars().next()) else {
+            return true;
+        };
+        !is_kinsoku_no_end(l)
+            && !is_kinsoku_no_start(r, LineBreak::Strict)
+            && !is_inseparable_pair(l, r)
+    };
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < count {
+        let capacity = if out.is_empty() {
+            first_capacity
+        } else {
+            next_capacity
+        };
+        let max_end = (start + 2 * capacity).min(count);
+        let end = (start + 1..=max_end)
+            .rev()
+            .find(|&idx| legal(idx))
+            .unwrap_or(max_end);
+        let mid = start + (end - start).div_ceil(2);
+        let split = if end - start <= 1 {
+            end
+        } else {
+            ((start + 1).max(end.saturating_sub(capacity))..=(start + capacity).min(end - 1))
+                .filter(|&idx| legal(idx))
+                .min_by_key(|idx| idx.abs_diff(mid))
+                .unwrap_or(mid)
+        };
+        let first = &text[boundaries[start]..boundaries[split]];
+        let second = &text[boundaries[split]..boundaries[end]];
+        let full = &text[boundaries[start]..boundaries[end]];
+        out.push((first, second, full));
+        start = end;
+    }
+    out
+}

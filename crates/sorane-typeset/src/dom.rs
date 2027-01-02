@@ -349,9 +349,7 @@ fn is_valid_xml_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
-fn push_xml_escaped(raw: &str, out: &mut String) {
-    crate::util::push_xml_escaped(raw, out);
-}
+use crate::util::push_xml_escaped;
 
 /// Parse an HTML5 document string into a deterministic arena [`Dom`].
 pub fn parse_html(html: &str) -> Dom {

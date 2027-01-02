@@ -2,9 +2,7 @@
 
 use super::*;
 
-pub(in crate::layout) fn find_matching_paren(s: &str, open_paren_idx: usize) -> Option<usize> {
-    crate::util::find_matching_paren_at(s, open_paren_idx)
-}
+pub(in crate::layout) use crate::util::find_matching_paren_at as find_matching_paren;
 
 /// Emit one or more comma-separated CSS `background-image` layers (painted back-to-front per CSS
 /// Backgrounds & Borders) clipped to `(rect, radius_pt)` when needed.

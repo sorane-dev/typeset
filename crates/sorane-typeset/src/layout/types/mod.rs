@@ -2093,9 +2093,7 @@ pub(super) fn make_box_chrome_items_with_bg(
 }
 
 /// Split a CSS value on top-level commas (outside `(...)` and quoted strings).
-pub(super) fn split_top_level_commas(input: &str) -> Vec<&str> {
-    crate::util::split_top_level_commas_non_empty(input)
-}
+pub(super) use crate::util::split_top_level_commas_non_empty as split_top_level_commas;
 
 /// Effective uniform corner radius (`pt`) applied when clipping/stroking a replaced element.
 pub(in crate::layout) fn effective_replaced_radius(style: &ComputedStyle) -> f32 {
