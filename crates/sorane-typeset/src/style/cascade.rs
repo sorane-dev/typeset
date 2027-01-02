@@ -11,7 +11,7 @@ use crate::{
             ComplexSelector, DomSiblingIndex, PseudoElement, SimpleSelector, Specificity,
             matches_selector_with_index,
         },
-        values::resolve_vars,
+        values::resolve_vars_cow,
     },
     dom::{Dom, NodeId},
 };
@@ -124,17 +124,23 @@ impl<'a> RuleBucket<'a> {
         };
         // Deduplicate matched rules per element (keyed by rule pointer) keeping only the
         // highest-specificity matching selector per rule, preventing S * D amplification.
-        let mut winning_rules: HashMap<usize, IndexedSelector<'a>> = HashMap::new();
+        // Most elements match only a handful of rules, so a flat Vec avoids per-element HashMap hashing.
+        let mut winning_rules: Vec<(usize, IndexedSelector<'a>)> = Vec::new();
         let mut visit = |candidates: &[IndexedSelector<'a>]| {
             for &item in candidates {
                 let rule_key = item.rule as *const StyleRule as usize;
-                if let Some(existing) = winning_rules.get(&rule_key)
-                    && existing.sel.specificity >= item.sel.specificity
+                let existing_pos = winning_rules.iter().position(|(k, _)| *k == rule_key);
+                if let Some(pos) = existing_pos
+                    && winning_rules[pos].1.sel.specificity >= item.sel.specificity
                 {
                     continue;
                 }
                 if matches_selector_with_index(dom, sib_index, node_id, item.sel) {
-                    winning_rules.insert(rule_key, item);
+                    if let Some(pos) = existing_pos {
+                        winning_rules[pos].1 = item;
+                    } else {
+                        winning_rules.push((rule_key, item));
+                    }
                 }
             }
         };
@@ -158,10 +164,12 @@ impl<'a> RuleBucket<'a> {
             visit(&self.universal);
         }
 
+        if winning_rules.is_empty() {
+            return;
+        }
         // Emit pre-deduplicated effective declarations for each matched rule.
-        let mut rules: Vec<IndexedSelector<'a>> = winning_rules.into_values().collect();
-        rules.sort_by_key(|r| (r.is_ua, r.rule.source_order));
-        for item in rules {
+        winning_rules.sort_by_key(|(_, r)| (r.is_ua, r.rule.source_order));
+        for (_, item) in winning_rules {
             let decls = rule_decls
                 .get(item.effective_decls_idx)
                 .map(Vec::as_slice)
@@ -566,12 +574,11 @@ fn apply_matched_decls(
     const MAX_TOTAL_CUSTOM_PROP_BYTES: usize = 32 * 1024;
 
     let mut style = ComputedStyle::inherit_from(parent_style);
+    if matched.is_empty() {
+        return style;
+    }
     let mut winners: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
-    let mut custom_bytes: usize = style
-        .custom_properties
-        .iter()
-        .map(|(k, v)| k.len() + v.len())
-        .sum();
+    let mut custom_bytes: Option<usize> = None;
 
     // Collapse to winning declaration per property name in ascending cascade priority order.
     for m in matched {
@@ -582,22 +589,29 @@ fn apply_matched_decls(
             if m.decl.value.len() > MAX_CUSTOM_PROP_VALUE_BYTES {
                 continue;
             }
+            let total_bytes = *custom_bytes.get_or_insert_with(|| {
+                style
+                    .custom_properties
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum()
+            });
             let entry_bytes = m.decl.name.len() + m.decl.value.len();
             if let Some(prev) = style.custom_properties.get(&m.decl.name) {
                 let prev_bytes = m.decl.name.len() + prev.len();
-                let next_total = custom_bytes
+                let next_total = total_bytes
                     .saturating_sub(prev_bytes)
                     .saturating_add(entry_bytes);
                 if next_total <= MAX_TOTAL_CUSTOM_PROP_BYTES {
-                    custom_bytes = next_total;
+                    custom_bytes = Some(next_total);
                     style
                         .custom_properties
                         .insert(m.decl.name.clone(), m.decl.value.clone());
                 }
             } else if style.custom_properties.len() < MAX_CUSTOM_PROPS_PER_ELEMENT
-                && custom_bytes.saturating_add(entry_bytes) <= MAX_TOTAL_CUSTOM_PROP_BYTES
+                && total_bytes.saturating_add(entry_bytes) <= MAX_TOTAL_CUSTOM_PROP_BYTES
             {
-                custom_bytes += entry_bytes;
+                custom_bytes = Some(total_bytes + entry_bytes);
                 style
                     .custom_properties
                     .insert(m.decl.name.clone(), m.decl.value.clone());
@@ -618,7 +632,7 @@ fn apply_matched_decls(
             .rev()
             .filter(|(_, m)| m.decl.name == "font")
         {
-            let value = resolve_vars(&m.decl.value, &style.custom_properties);
+            let value = resolve_vars_cow(&m.decl.value, &style.custom_properties);
             let Some(fields) =
                 super::font_shorthand::expand(&value, parent_style.font_size_pt, root_font_size_pt)
             else {
@@ -644,7 +658,7 @@ fn apply_matched_decls(
 
     // Pass 1: resolve font-size and writing-mode before dependent/physical-to-logical mappings.
     if let Some(&(raw_fs, is_author)) = winners.get("font-size") {
-        let resolved = resolve_vars(raw_fs, &style.custom_properties);
+        let resolved = resolve_vars_cow(raw_fs, &style.custom_properties);
         if let Some(pt) =
             resolve_font_size_pt(&resolved, parent_style.font_size_pt, root_font_size_pt)
             && pt.is_finite()
@@ -657,7 +671,7 @@ fn apply_matched_decls(
         }
     }
     if let Some(&(raw_wm, _)) = winners.get("writing-mode") {
-        let resolved = resolve_vars(raw_wm, &style.custom_properties);
+        let resolved = resolve_vars_cow(raw_wm, &style.custom_properties);
         style.writing_mode = parse_writing_mode(&resolved, style.writing_mode);
     }
 
@@ -673,18 +687,26 @@ fn apply_matched_decls(
             && name != "border-collapse"
             && name != "border-spacing"
     };
-    let mut last_mb_pos: HashMap<&str, usize> = HashMap::new();
+    let mut last_mb_pos: Vec<(&str, usize)> = Vec::new();
     for (idx, m) in matched.iter().enumerate() {
-        if is_margin(&m.decl.name) || is_border(&m.decl.name) {
-            last_mb_pos.insert(m.decl.name.as_str(), idx);
+        let name = m.decl.name.as_str();
+        if is_margin(name) || is_border(name) {
+            if let Some(slot) = last_mb_pos.iter_mut().find(|(k, _)| *k == name) {
+                slot.1 = idx;
+            } else {
+                last_mb_pos.push((name, idx));
+            }
         }
     }
-    for (idx, m) in matched.iter().enumerate() {
-        if (is_margin(&m.decl.name) || is_border(&m.decl.name))
-            && last_mb_pos.get(m.decl.name.as_str()) == Some(&idx)
-        {
-            let val = resolve_vars(&m.decl.value, &style.custom_properties);
-            apply_property(&mut style, &m.decl.name, &val, wm, fs, root_font_size_pt);
+    if !last_mb_pos.is_empty() {
+        for (idx, m) in matched.iter().enumerate() {
+            let name = m.decl.name.as_str();
+            if (is_margin(name) || is_border(name))
+                && last_mb_pos.iter().any(|&(k, pos)| k == name && pos == idx)
+            {
+                let val = resolve_vars_cow(&m.decl.value, &style.custom_properties);
+                apply_property(&mut style, name, &val, wm, fs, root_font_size_pt);
+            }
         }
     }
 
@@ -696,14 +718,14 @@ fn apply_matched_decls(
             continue;
         }
         if is_shorthand(name) {
-            let val = resolve_vars(raw_val, &style.custom_properties);
+            let val = resolve_vars_cow(raw_val, &style.custom_properties);
             apply_property(&mut style, name, &val, wm, fs, root_font_size_pt);
         } else {
             deferred_longhands.push((name, raw_val));
         }
     }
     for (name, raw_val) in deferred_longhands {
-        let val = resolve_vars(raw_val, &style.custom_properties);
+        let val = resolve_vars_cow(raw_val, &style.custom_properties);
         apply_property(&mut style, name, &val, wm, fs, root_font_size_pt);
     }
 

@@ -870,8 +870,17 @@ const MAX_VAR_EXPANSIONS: usize = 256;
 ///
 /// Properly ignores `var(` inside CSS quoted strings, comments, and compound identifiers.
 pub fn resolve_vars(raw: &str, custom_props: &BTreeMap<String, String>) -> String {
+    resolve_vars_cow(raw, custom_props).into_owned()
+}
+
+/// Like [`resolve_vars`], returning [`std::borrow::Cow::Borrowed`] without heap allocation
+/// when `raw` contains no `var(` reference.
+pub(crate) fn resolve_vars_cow<'a>(
+    raw: &'a str,
+    custom_props: &BTreeMap<String, String>,
+) -> std::borrow::Cow<'a, str> {
     if find_ascii_ci(raw, "var(").is_none() {
-        return raw.to_owned();
+        return std::borrow::Cow::Borrowed(raw);
     }
     let mut active: Vec<&str> = Vec::new();
     let mut budget = MAX_RESOLVED_VAR_BYTES;
@@ -886,7 +895,7 @@ pub fn resolve_vars(raw: &str, custom_props: &BTreeMap<String, String>) -> Strin
         &mut steps,
         &mut out,
     );
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn push_bounded(out: &mut String, s: &str, budget: &mut usize) -> bool {

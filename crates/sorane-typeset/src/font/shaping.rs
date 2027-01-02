@@ -323,21 +323,64 @@ impl FontBundle {
         let Some(entry) = self.faces.get(id.0) else {
             return 0.0;
         };
+        if text.is_empty() {
+            return 0.0;
+        }
+        let scale = font_size_pt / entry.units_per_em;
+        let compute_advance = |raw: &[CachedRawGlyph]| -> f32 {
+            if letter_spacing_pt.abs() <= 0.001 {
+                let mut advance_pt = 0.0_f32;
+                for g in raw {
+                    advance_pt += g.x_advance as f32 * scale;
+                }
+                advance_pt
+            } else {
+                raw.iter()
+                    .map(|g| (g.x_advance as f32 * scale + letter_spacing_pt).max(0.0))
+                    .sum()
+            }
+        };
+
+        // Fast path: on a simple-shaping cache hit, compute advance directly from the
+        // borrowed slice without atomic Arc::clone / Arc::drop overhead.
+        if params.features.is_empty()
+            && params.variations.is_empty()
+            && text.len() <= MAX_CACHED_SHAPE_TEXT_BYTES
+        {
+            let flags = u8::from(params.vertical) | (u8::from(params.rtl) << 1);
+            let trimmed_lang = params.lang.map(str::trim).filter(|s| !s.is_empty());
+            let mut lang_stack = [0u8; 32];
+            let lang_heap: String;
+            let lang_str: &str = match trimmed_lang {
+                None => "",
+                Some(s) if s.is_ascii() && s.len() <= lang_stack.len() => {
+                    for (dst, &src) in lang_stack.iter_mut().zip(s.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&lang_stack[..s.len()]).unwrap_or("")
+                }
+                Some(s) => {
+                    lang_heap = s.to_ascii_lowercase();
+                    lang_heap.as_str()
+                }
+            };
+            if let Ok(mut cache) = self.cache.lock()
+                && let Some(raw) = cache
+                    .simple_shapes
+                    .get(&(id, flags))
+                    .and_then(|buckets| buckets.get(lang_str))
+                    .and_then(|m| m.get(text))
+            {
+                let adv = compute_advance(raw);
+                cache.shape_hits += 1;
+                return adv;
+            }
+        }
+
         let Some(raw) = self.shape_raw_cached(id, text, params, preparsed_shaper) else {
             return 0.0;
         };
-        let scale = font_size_pt / entry.units_per_em;
-        if letter_spacing_pt.abs() <= 0.001 {
-            let mut advance_pt = 0.0_f32;
-            for g in raw.iter() {
-                advance_pt += g.x_advance as f32 * scale;
-            }
-            advance_pt
-        } else {
-            raw.iter()
-                .map(|g| (g.x_advance as f32 * scale + letter_spacing_pt).max(0.0))
-                .sum()
-        }
+        compute_advance(&raw)
     }
 
     /// Shape a font-homogeneous UTF-8 string using `harfrust` (with deterministic memoization).
